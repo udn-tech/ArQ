@@ -1,0 +1,28 @@
+# Builds and test output (made by scripts)
+/sdcpp/
+/sdcpp21/
+/work/
+# Per-machine values (ARQ_MODEL_DIR etc., read by scripts/env.bat)
+/scripts/local.bat
+# Packed zips (made by scripts/package.bat in dist/OS/VERSION/, never committed)
+/dist/
+# Images and records
+*.png
+*.jpg
+*.webp
+*.csv
+*.dgl
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+# Made by tools
+.claude/
+.DS_Store
+# ArQ UI (dotnet builds)
+ui/**/bin/
+ui/**/obj/
+# Temporary files of the work folder
+.makimura-tmp/

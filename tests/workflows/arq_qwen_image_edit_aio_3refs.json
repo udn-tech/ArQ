@@ -1,0 +1,222 @@
+{
+ "1": {
+  "inputs": {
+   "image": "person.png"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "Load Image 1"
+  }
+ },
+ "2": {
+  "inputs": {
+   "image": "hat.png"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "Load Image 2"
+  }
+ },
+ "3": {
+  "inputs": {
+   "image": "background.png"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "Load Image 3"
+  }
+ },
+ "4": {
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ]
+  },
+  "class_type": "FluxKontextImageScale",
+  "_meta": {
+   "title": "FluxKontextImageScale"
+  }
+ },
+ "5": {
+  "inputs": {
+   "ckpt_name": "Qwen-Rapid-AIO-example.safetensors"
+  },
+  "class_type": "CheckpointLoaderSimple",
+  "_meta": {
+   "title": "Load Checkpoint"
+  }
+ },
+ "6": {
+  "inputs": {
+   "shift": 3.0,
+   "model": [
+    "5",
+    0
+   ]
+  },
+  "class_type": "ModelSamplingAuraFlow",
+  "_meta": {
+   "title": "ModelSamplingAuraFlow"
+  }
+ },
+ "7": {
+  "inputs": {
+   "strength": 1.0,
+   "pre_cfg": false,
+   "model": [
+    "6",
+    0
+   ]
+  },
+  "class_type": "CFGNorm",
+  "_meta": {
+   "title": "CFGNorm"
+  }
+ },
+ "8": {
+  "inputs": {
+   "prompt": "The person in image 1 wears the hat from image 2, standing in front of the background from image 3.",
+   "clip": [
+    "5",
+    1
+   ],
+   "vae": [
+    "5",
+    2
+   ],
+   "image1": [
+    "4",
+    0
+   ],
+   "image2": [
+    "2",
+    0
+   ],
+   "image3": [
+    "3",
+    0
+   ]
+  },
+  "class_type": "TextEncodeQwenImageEditPlus",
+  "_meta": {
+   "title": "Positive"
+  }
+ },
+ "9": {
+  "inputs": {
+   "prompt": "",
+   "clip": [
+    "5",
+    1
+   ],
+   "vae": [
+    "5",
+    2
+   ],
+   "image1": [
+    "4",
+    0
+   ],
+   "image2": [
+    "2",
+    0
+   ],
+   "image3": [
+    "3",
+    0
+   ]
+  },
+  "class_type": "TextEncodeQwenImageEditPlus",
+  "_meta": {
+   "title": "Negative"
+  }
+ },
+ "10": {
+  "inputs": {
+   "pixels": [
+    "4",
+    0
+   ],
+   "vae": [
+    "5",
+    2
+   ]
+  },
+  "class_type": "VAEEncode",
+  "_meta": {
+   "title": "VAEEncode"
+  }
+ },
+ "11": {
+  "inputs": {
+   "value": 8
+  },
+  "class_type": "PrimitiveInt",
+  "_meta": {
+   "title": "Steps"
+  }
+ },
+ "12": {
+  "inputs": {
+   "seed": 42,
+   "steps": [
+    "11",
+    0
+   ],
+   "cfg": 1.0,
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "denoise": 1.0,
+   "model": [
+    "7",
+    0
+   ],
+   "positive": [
+    "8",
+    0
+   ],
+   "negative": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "10",
+    0
+   ]
+  },
+  "class_type": "KSampler",
+  "_meta": {
+   "title": "KSampler"
+  }
+ },
+ "13": {
+  "inputs": {
+   "samples": [
+    "12",
+    0
+   ],
+   "vae": [
+    "5",
+    2
+   ]
+  },
+  "class_type": "VAEDecode",
+  "_meta": {
+   "title": "VAEDecode"
+  }
+ },
+ "14": {
+  "inputs": {
+   "filename_prefix": "qwen_edit_3refs",
+   "images": [
+    "13",
+    0
+   ]
+  },
+  "class_type": "SaveImage",
+  "_meta": {
+   "title": "SaveImage"
+  }
+ }
+}

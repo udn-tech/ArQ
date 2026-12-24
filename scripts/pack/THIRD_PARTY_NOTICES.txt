@@ -1,0 +1,160 @@
+ArQ - Third-party notices
+=========================
+
+ArQ is licensed under the MIT License (licenses/ArQ-LICENSE.txt).
+The archive also contains software from other people. Each part keeps its own
+license. This file lists every program file in the archive, where it comes from,
+and which license applies. The full license texts are in licenses/.
+
+No file in this archive is under the GPL, LGPL or any other license that
+requires the distribution of source code.
+
+Model weights are NOT included. Download them yourself; they come with their
+own licenses (for example, Qwen-Image models are published under Apache-2.0).
+
+
+1. sd-server.exe, sd-cli.exe, sd-server-qwen21.exe, sd-cli-qwen21.exe
+   (bin/ in the engine zip, engine/ in the ArQ UI zip)
+----------------------------------------------------------------------
+
+Built from stable-diffusion.cpp and ggml with the ArQ patches (patches/).
+The -qwen21 files are the runtime for Qwen-Image 2.1, built from a newer
+commit of the same two projects (patches/qwen21/). RUNTIMES.json lists the
+commits and patches of each. All four contain the parts listed below.
+
+  stable-diffusion.cpp   MIT        Copyright (c) 2023 leejet
+                                    licenses/stable-diffusion.cpp-LICENSE.txt
+  ggml                   MIT        Copyright (c) 2023-2026 The ggml authors
+                                    licenses/ggml-LICENSE.txt
+  ArQ patches            MIT        Copyright (c) 2026 ArQ contributors
+                                    licenses/ArQ-LICENSE.txt
+
+Compiled into these executables:
+
+  ggml SYCL backend helpers (src/ggml-sycl/dpct)
+                         Apache-2.0 WITH LLVM-exception
+                                    Copyright (C) Intel Corporation
+                                    licenses/intel-umf-LICENSE.txt (same license text)
+  nlohmann/json 3.11.2   MIT        Copyright (c) 2013-2022 Niels Lohmann
+  cpp-httplib 0.28.0     MIT        Copyright (c) 2025 Yuji Hirose
+  stb_image, stb_image_write, stb_image_resize
+                         MIT        Copyright (c) 2017 Sean Barrett
+                                    (or public domain, at your choice)
+  miniz                  MIT        Copyright 2013-2014 RAD Game Tools and Valve Software
+                                    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+  kuba--/zip             Unlicense  (public domain)
+  darts-clone            BSD-2-Clause
+                                    Copyright (c) 2008-2011, Susumu Yata
+                                    licenses/darts-clone-LICENSE.txt
+  Oniguruma 6.9.10       BSD-2-Clause
+                                    Copyright (c) 2002-2021 K.Kosako
+                                    licenses/oniguruma-COPYING.txt
+  utf8proc               MIT and Unicode data license
+                                    Copyright (c) 2014-2021 Steven G. Johnson, Jiahao Chen,
+                                    Tony Kelman, Jonas Fonseca, and other contributors
+                                    licenses/utf8proc-LICENSE.md
+  libwebp                BSD-3-Clause with an additional patent grant
+                                    Copyright (c) 2010, Google Inc.
+                                    licenses/libwebp-COPYING.txt, licenses/libwebp-PATENTS.txt
+
+The MIT license text (for the MIT parts above without their own file):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+
+2. Intel oneAPI runtime libraries (DLLs next to sd-server.exe)
+--------------------------------------------------------------
+
+These are redistributable runtime files of the Intel oneAPI toolkits, copied
+unmodified, so that ArQ runs without installing oneAPI. Copyright (C) Intel
+Corporation. The general Intel license terms are in
+licenses/intel-oneapi-license.htm.
+
+  sycl9.dll, ur_loader.dll, ur_adapter_level_zero.dll,
+  ur_adapter_level_zero_v2.dll, ur_win_proxy_loader.dll,
+  libmmd.dll, svml_dispmd.dll
+      Intel oneAPI DPC++/C++ Compiler runtime. Redistributables of the
+      Intel End User License Agreement for Developer Tools (listed in
+      licenses/intel-compiler-redist.txt). The SYCL runtime and the
+      Unified Runtime are based on the open source intel/llvm project
+      (Apache-2.0 WITH LLVM-exception).
+      licenses/intel-oneapi-license.htm,
+      licenses/intel-compiler-third-party-programs.txt
+  umf.dll
+      Intel Unified Memory Framework. Apache-2.0 WITH LLVM-exception.
+      licenses/intel-umf-LICENSE.txt, licenses/intel-umf-third-party-programs.txt
+  tbb12.dll, tbbmalloc.dll
+      Intel oneAPI Threading Building Blocks (oneTBB). The oneAPI binaries
+      are under the Intel Simplified Software License (the oneTBB source
+      code is Apache-2.0).
+      licenses/intel-tbb-license.txt, licenses/intel-tbb-third-party-programs.txt
+  tcm.dll
+      Intel Thread Composability Manager. Intel Simplified Software License.
+      licenses/intel-tcm-license.txt, licenses/intel-tcm-third-party-programs.txt
+  libhwloc-15.dll
+      Portable Hardware Locality (hwloc), shipped with the Thread
+      Composability Manager. BSD-3-Clause.
+      Copyright (c) 2004-2006 The Trustees of Indiana University and others
+      (full notice in licenses/intel-tcm-third-party-programs.txt)
+  dnnl.dll
+      Intel oneAPI Deep Neural Network Library (oneDNN). Apache-2.0.
+      licenses/intel-dnnl-LICENSE.txt, licenses/intel-dnnl-third-party-programs.txt
+  mkl_core.3.dll, mkl_sycl_blas.6.dll, mkl_tbb_thread.3.dll
+      Intel oneAPI Math Kernel Library (oneMKL). Intel Simplified Software
+      License. licenses/intel-mkl-license.rtf,
+      licenses/intel-mkl-third-party-programs.txt
+
+Conditions that come with the Intel files: they are provided in executable
+form only. You may not reverse engineer, decompile or disassemble them, or
+modify them. ArQ is not certified, guaranteed or endorsed by Intel. Intel,
+Arc and oneAPI are trademarks of Intel Corporation or its subsidiaries.
+
+The Level Zero loader (ze_loader.dll) is NOT included. It is installed by the
+Intel GPU driver.
+
+
+3. Microsoft Visual C++ runtime (DLLs next to sd-server.exe)
+------------------------------------------------------------
+
+  MSVCP140.dll, MSVCP140_CODECVT_IDS.dll, VCRUNTIME140.dll, VCRUNTIME140_1.dll
+      Microsoft Visual C++ 2015-2022 Redistributable (x64), copied unmodified
+      from the Visual Studio 2022 redistributable folder.
+      Copyright (c) Microsoft Corporation. Distributed under the Microsoft
+      Software License Terms for Visual Studio ("Distributable Code"), not
+      under the MIT license. The same files are installed by Microsoft's
+      vc_redist.x64.exe.
+
+
+4. ArQ-UI.exe (ArQ UI zip only)
+-------------------------------
+
+  ArQ UI                 MIT        Copyright (c) 2026 ArQ contributors
+                                    licenses/ArQ-LICENSE.txt
+  .NET runtime and Windows Desktop runtime (Windows Forms), bundled into the
+  single self-contained executable
+                         MIT        Copyright (c) .NET Foundation and Contributors
+                                    licenses/dotnet-LICENSE.txt,
+                                    licenses/dotnet-THIRD-PARTY-NOTICES.txt
+
+
+5. Other files
+--------------
+
+  *.bat, README.txt, SHA256SUMS.txt, RUNTIMES.json, patches/, source/
+      Part of ArQ. MIT (licenses/ArQ-LICENSE.txt).

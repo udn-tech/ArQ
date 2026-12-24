@@ -1,0 +1,892 @@
+diff --git a/src/ggml-impl.h b/src/ggml-impl.h
+index c091c710..f76cf5fb 100644
+--- a/src/ggml-impl.h
++++ b/src/ggml-impl.h
+@@ -617,7 +617,8 @@ static inline uint8_t ggml_fp32_to_f8_e4m3(float x) {
+     }
+ 
+     int exp;
+-    const float mantissa = frexpf(x, &exp) * 2.0f;
++    // frexp (double) instead of frexpf: MSVC's inline frexpf clashes with Intel's libmmd when linking with icx.
++    const float mantissa = (float) frexp((double) x, &exp) * 2.0f;
+     int encoded_exp = exp + 6;
+     int encoded_man = ggml_round_to_nearest_even((mantissa - 1.0f) * 8.0f);
+     if (encoded_man == 8) {
+diff --git a/src/ggml-sycl/CMakeLists.txt b/src/ggml-sycl/CMakeLists.txt
+index 8312a830..dbad6bd4 100644
+--- a/src/ggml-sycl/CMakeLists.txt
++++ b/src/ggml-sycl/CMakeLists.txt
+@@ -104,6 +104,8 @@ else()
+ endif()
+ 
+ target_compile_options(ggml-sycl PRIVATE "-Wno-narrowing")
++# ArQ: turned off because the nd_range of im2col_3d in the VAE at 1 MP does not fit in an int
++target_compile_options(ggml-sycl PRIVATE "-fno-sycl-id-queries-fit-in-int")
+ 
+ message(STATUS "GGML_SYCL_SUPPORT_LEVEL_ZERO_API ${GGML_SYCL_SUPPORT_LEVEL_ZERO_API}")
+ if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
+diff --git a/src/ggml-sycl/common.cpp b/src/ggml-sycl/common.cpp
+index 44cfede0..34c58524 100644
+--- a/src/ggml-sycl/common.cpp
++++ b/src/ggml-sycl/common.cpp
+@@ -11,7 +11,10 @@
+ //
+ 
+ #include "common.hpp"
++#include <algorithm>
++#include <atomic>
+ #include <mutex>
++#include <vector>
+ #include <unordered_map>
+ #include <sycl/backend.hpp>
+ #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+@@ -103,7 +106,12 @@ static bool ggml_sycl_use_level_zero_device_alloc(sycl::queue &q) {
+ // Device bytes allocated through ggml_sycl_malloc_device, per device and per pointer
+ static std::mutex g_ggml_sycl_dev_alloc_mutex;
+ static std::unordered_map<void *, std::pair<int, size_t>> g_ggml_sycl_dev_allocs;
+-static size_t g_ggml_sycl_dev_alloc_bytes[GGML_SYCL_MAX_DEVICES] = {};
++static std::atomic<size_t> g_ggml_sycl_dev_alloc_bytes[GGML_SYCL_MAX_DEVICES] = {};
++
++size_t ggml_sycl_device_alloc_bytes(int device) {
++    return device >= 0 && device < GGML_SYCL_MAX_DEVICES ? g_ggml_sycl_dev_alloc_bytes[device].load() : 0;
++}
++
+ // free memory reported when we had nothing allocated (0 = not taken yet)
+ static size_t g_ggml_sycl_dev_free_baseline[GGML_SYCL_MAX_DEVICES] = {};
+ 
+@@ -150,7 +158,7 @@ static void * ggml_sycl_malloc_device_impl(size_t size, sycl::queue &q, ggml_syc
+ }
+ 
+ // caller holds g_ggml_sycl_dev_alloc_mutex
+-static bool ggml_sycl_free_mem_enough(int device, size_t size, ggml_sycl_mem_type type) {
++static bool ggml_sycl_free_mem_enough(int device, size_t size, ggml_sycl_mem_type type, bool log_error = true) {
+     const size_t allocated = g_ggml_sycl_dev_alloc_bytes[device];
+ 
+     // TODO: remove once zeMemAllocDevice refuses allocations beyond VRAM on BMG
+@@ -176,7 +184,7 @@ static bool ggml_sycl_free_mem_enough(int device, size_t size, ggml_sycl_mem_typ
+         const size_t unwritten = baseline && allocated > written ? allocated - written : 0;
+         const size_t usable    = free_mem > unwritten ? free_mem - unwritten : 0;
+         if (allocated + size > total_mem || size > usable) {
+-            GGML_LOG_ERROR("%s: SYCL%d: cannot allocate %zu MiB: %zu MiB already allocated, %zu MiB usable "
++            if (log_error) GGML_LOG_ERROR("%s: SYCL%d: cannot allocate %zu MiB: %zu MiB already allocated, %zu MiB usable "
+                            "(%zu MiB free of %zu MiB), set GGML_SYCL_BMG_VRAM_CHECK=0 to disable this check\n",
+                            __func__, device, size >> 20, allocated >> 20, usable >> 20, free_mem >> 20, total_mem >> 20);
+             return false;
+@@ -194,17 +202,65 @@ void * ggml_sycl_malloc_device(size_t size, sycl::queue &q, ggml_sycl_mem_type t
+     const int device = (int) dpct::dev_mgr::instance().get_device_id(q.get_device());
+     GGML_ASSERT(device >= 0 && device < GGML_SYCL_MAX_DEVICES);
+ 
+-    std::lock_guard<std::mutex> lock(g_ggml_sycl_dev_alloc_mutex);
+-    if (!ggml_sycl_free_mem_enough(device, size, type)) {
+-        ggml_sycl_memtrace_fail(type, size);
+-        return nullptr;
++    // ArQ: pools cache device memory after big ops (the VAE at 1MP needs several GiB) and never give it
++    // back, so later weight staging buffers fail. On failure, ask the idle pools of this device to release and retry once.
++    // Pool allocations themselves never trigger this (a pool calls in here while holding its own lock).
++    const bool can_release = type != GGML_SYCL_MEM_POOL_LEG;
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        const bool last = attempt == 1 || !can_release;
++        {
++            std::lock_guard<std::mutex> lock(g_ggml_sycl_dev_alloc_mutex);
++            if (ggml_sycl_free_mem_enough(device, size, type, last)) {
++                void * ptr = ggml_sycl_malloc_device_impl(size, q, type);
++                if (ptr) {
++                    ggml_sycl_dev_alloc_record(ptr, device, size);
++                    return ptr;
++                }
++            } else if (last) {
++                ggml_sycl_memtrace_fail(type, size);
++            }
++        }
++        if (last) {
++            break;
++        }
++        const size_t released = ggml_sycl_release_device_pools(device);
++        if (released == 0) {
++            // nothing to release: report the failure with the usual message
++            std::lock_guard<std::mutex> lock(g_ggml_sycl_dev_alloc_mutex);
++            ggml_sycl_free_mem_enough(device, size, type, true);
++            ggml_sycl_memtrace_fail(type, size);
++            break;
++        }
++        GGML_LOG_INFO("%s: SYCL%d: released %zu MiB of idle pool memory, retrying %zu MiB\n", __func__, device,
++                      released >> 20, size >> 20);
+     }
++    return nullptr;
++}
++
++static std::mutex                     g_ggml_sycl_pool_reg_mutex;
++static std::vector<ggml_sycl_pool *>  g_ggml_sycl_pools[GGML_SYCL_MAX_DEVICES];
++
++void ggml_sycl_pool_register(int device, ggml_sycl_pool * pool) {
++    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) return;
++    std::lock_guard<std::mutex> lock(g_ggml_sycl_pool_reg_mutex);
++    g_ggml_sycl_pools[device].push_back(pool);
++}
++
++void ggml_sycl_pool_unregister(int device, ggml_sycl_pool * pool) {
++    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) return;
++    std::lock_guard<std::mutex> lock(g_ggml_sycl_pool_reg_mutex);
++    auto & pools = g_ggml_sycl_pools[device];
++    pools.erase(std::remove(pools.begin(), pools.end(), pool), pools.end());
++}
+ 
+-    void * ptr = ggml_sycl_malloc_device_impl(size, q, type);
+-    if (ptr) {
+-        ggml_sycl_dev_alloc_record(ptr, device, size);
++size_t ggml_sycl_release_device_pools(int device) {
++    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) return 0;
++    std::lock_guard<std::mutex> lock(g_ggml_sycl_pool_reg_mutex);
++    size_t released = 0;
++    for (auto * pool : g_ggml_sycl_pools[device]) {
++        released += pool->release_unused();
+     }
+-    return ptr;
++    return released;
+ }
+ 
+ void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
+diff --git a/src/ggml-sycl/common.hpp b/src/ggml-sycl/common.hpp
+index f19b0631..bd194d0b 100644
+--- a/src/ggml-sycl/common.hpp
++++ b/src/ggml-sycl/common.hpp
+@@ -143,6 +143,7 @@ extern int g_ggml_sycl_enable_flash_attention;
+ extern int g_ggml_sycl_dev2dev_memcpy;
+ extern int g_ggml_sycl_fa_onednn;
+ extern int g_ggml_sycl_fa_onednn_max_kv;
++extern int g_ggml_sycl_fa_onednn_nomask;
+ extern int g_ggml_sycl_enable_mkl_fa;
+ extern int g_ggml_sycl_fa_dpas;
+ extern int g_ggml_sycl_memtrace;
+@@ -375,8 +376,19 @@ struct ggml_sycl_pool {
+ 
+     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
++    // ArQ: give idle cached device memory back to the driver; returns the bytes released
++    virtual size_t release_unused() { return 0; }
+ };
+ 
++// ArQ: device pools register themselves so that a failed buffer allocation can
++// ask every pool of that device to release idle memory and then retry once
++void ggml_sycl_pool_register(int device, ggml_sycl_pool * pool);
++void ggml_sycl_pool_unregister(int device, ggml_sycl_pool * pool);
++size_t ggml_sycl_release_device_pools(int device);
++
++// ArQ: device bytes this process has allocated through ggml_sycl_malloc_device (buffers and pools)
++size_t ggml_sycl_device_alloc_bytes(int device);
++
+ template<typename T>
+ struct ggml_sycl_pool_alloc {
+     ggml_sycl_pool * pool = nullptr;
+@@ -502,6 +514,10 @@ struct ggml_backend_sycl_context {
+ 
+     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
+ 
++    // ArQ: set by ggml_backend_sycl_use_transfer_queue. A backend that only uploads weights then queues
++    // its copies here instead of on the device's shared default queue, so they run beside the kernels.
++    std::unique_ptr<sycl::queue> transfer_queue;
++
+     explicit ggml_backend_sycl_context(int device) :
+         device(device),
+         name(GGML_SYCL_NAME + std::to_string(device)) {
+diff --git a/src/ggml-sycl/cpy.cpp b/src/ggml-sycl/cpy.cpp
+index 8e1f1d50..31bc630e 100644
+--- a/src/ggml-sycl/cpy.cpp
++++ b/src/ggml-sycl/cpy.cpp
+@@ -4,6 +4,7 @@
+ #include <vector>
+ 
+ #include "dequantize.hpp"
++#include "fp8.hpp"
+ #include "ggml-sycl/common.hpp"
+ #include "ggml-sycl/presets.hpp"
+ #include "ggml.h"
+@@ -1248,6 +1249,32 @@ static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, c
+ }
+ #endif
+ 
++// FP8 E4M3 -> F32 / F16 / BF16 (ArQ)
++static void cpy_1_f8_e4m3_f32(const char * cxi, char * cdsti) {
++    *(float *) cdsti = ggml_sycl_f8_e4m3_to_f32(*(const uint8_t *) cxi);
++}
++
++static void cpy_1_f8_e4m3_f16(const char * cxi, char * cdsti) {
++    *(sycl::half *) cdsti = sycl::half(ggml_sycl_f8_e4m3_to_f32(*(const uint8_t *) cxi));
++}
++
++#ifdef GGML_SYCL_HAS_BF16
++static void cpy_1_f8_e4m3_bf16(const char * cxi, char * cdsti) {
++    *(sycl::ext::oneapi::bfloat16 *) cdsti = sycl::ext::oneapi::bfloat16(ggml_sycl_f8_e4m3_to_f32(*(const uint8_t *) cxi));
++}
++#endif
++
++// F32 -> FP8 E4M3 (LoRA merge writes the merged weight back into the FP8 tensor)
++static void cpy_1_f32_f8_e4m3(const char * cxi, char * cdsti) {
++    *(uint8_t *) cdsti = ggml_sycl_f32_to_f8_e4m3(*(const float *) cxi);
++}
++
++template <cpy_kernel_t cpy_1>
++static void ggml_cpy_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
++                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
++                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
++                                  const int nb12, const int nb13, queue_ptr stream);
++
+ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) try {
+     // Unlike other operators ggml_sycl_cpy takes 2 distinct tensors instead of a dst ggml_tensor and rely on its src field
+     GGML_SYCL_DEBUG("ggml_sycl_cpy: src0->type=%s, src1->type=%s\n",
+@@ -1418,6 +1445,20 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
+     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F16) {
+         ggml_cpy_bf16_f16_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
+                               nb11, nb12, nb13, main_stream);
++#endif
++    } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F8_E4M3) {
++        ggml_cpy_f8_e4m3_sycl<cpy_1_f32_f8_e4m3>(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10,
++                                                 ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
++    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32) {
++        ggml_cpy_f8_e4m3_sycl<cpy_1_f8_e4m3_f32>(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10,
++                                                 ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
++    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F16) {
++        ggml_cpy_f8_e4m3_sycl<cpy_1_f8_e4m3_f16>(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10,
++                                                 ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
++#ifdef GGML_SYCL_HAS_BF16
++    } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_BF16) {
++        ggml_cpy_f8_e4m3_sycl<cpy_1_f8_e4m3_bf16>(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10,
++                                                  ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+ #endif
+     } else {
+         GGML_LOG_ERROR("%s: unsupported type combination (%s to %s)\n", __func__, ggml_type_name(src0->type),
+@@ -1429,6 +1470,21 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
+     std::exit(1);
+ }
+ 
++template <cpy_kernel_t cpy_1>
++static void ggml_cpy_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
++                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
++                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
++                                  const int nb12, const int nb13, queue_ptr stream) {
++    const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
++    stream->parallel_for(
++        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
++                          sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
++        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++            cpy_f32_f16<cpy_1>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11,
++                               nb12, nb13, item_ct1);
++        });
++}
++
+ void ggml_sycl_dup(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+     ggml_sycl_cpy(ctx, dst->src[0], dst);
+diff --git a/src/ggml-sycl/fattn-onednn.cpp b/src/ggml-sycl/fattn-onednn.cpp
+index 66ff32f1..c7cf3ad5 100644
+--- a/src/ggml-sycl/fattn-onednn.cpp
++++ b/src/ggml-sycl/fattn-onednn.cpp
+@@ -91,11 +91,20 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+         return false;
+     }
+     // gate for the following cases
+-    // 1. if the oneDNN graph Add node has no input --> skip
+-    // 2. types other than f16 need different logical_tensor declaration
+-    // 3. the mask must be shape [1, 1, q, seq]
+-    // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
+-    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 || sinks) {
++    // 1. types other than f16 need different logical_tensor declaration
++    // 2. the mask must be shape [1, 1, q, seq]
++    // 3. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
++    if (sinks) {
++        return false;
++    }
++    if (mask) {
++        if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1) {
++            return false;
++        }
++    } else if (!g_ggml_sycl_fa_onednn_nomask) {
++        // ArQ: without a mask the graph simply drops the Add node (the SDPA pattern allows it).
++        // Diffusion models (Qwen-Image) call FA without a mask; GGML_SYCL_FA_ONEDNN_NOMASK=0 sends
++        // them back to the TILE kernel as before.
+         return false;
+     }
+     float max_bias = 0.0f, logit_softcap = 0.0f;
+@@ -109,6 +118,11 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     if (V->ne[0] != d || Q->ne[3] != 1) {
+         return false;
+     }
++    // ArQ: keep the mask-less path to the head sizes the fused SDPA kernel is tuned for, so the
++    // single-head VAE attention (d = 384) stays on its old kernel.
++    if (!mask && d > 256) {
++        return false;
++    }
+     // GQA must divide evenly.
+     if (K->ne[2] == 0 || Q->ne[2] % K->ne[2] != 0) {
+         return false;
+@@ -163,7 +177,8 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
+ 
+ // Build + compile the contiguous-input GQA SDPA graph (MatMul->Divide->Add->SoftMax->MatMul), f32 out.
+ // Mirrors the hardware-verified scratch/onednn_sdpa_probe.cpp build_gqa (partitions=1, sdp_primitive_kernel_t).
+-static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d,
++// has_mask = false drops the Add node: scaled scores feed the SoftMax directly.
++static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
+                                  const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str) try {
+     using ltype = logical_tensor::layout_type;
+     using dt    = logical_tensor::data_type;
+@@ -197,7 +212,7 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int
+     auto smax   = op(id++, op::kind::SoftMax, "softmax");
+     smax.set_attr<int64_t>(op::attr::axis, -1);
+     smax.set_attr<std::string>(op::attr::mode, "inf_as_zero");
+-    smax.add_inputs({masked}); smax.add_outputs({probs});
++    smax.add_inputs({has_mask ? masked : scaled}); smax.add_outputs({probs});
+ 
+     auto value  = logical_tensor(id++, t,  kv_sz, v_st);
+     // f16 output is REQUIRED to hit sdp_primitive_kernel_t (the systolic micro-kernel); an f32 output
+@@ -208,7 +223,11 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int
+     bmm2.add_inputs({probs, value}); bmm2.add_outputs({output});
+ 
+     dnnl::graph::graph g(eng.get_kind());
+-    g.add_op(bmm1); g.add_op(sdiv); g.add_op(madd); g.add_op(smax); g.add_op(bmm2);
++    g.add_op(bmm1); g.add_op(sdiv);
++    if (has_mask) {
++        g.add_op(madd);
++    }
++    g.add_op(smax); g.add_op(bmm2);
+     g.finalize();
+ 
+     auto parts = g.get_partitions();
+@@ -221,7 +240,7 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int
+     E.cp       = parts[0].compile(E.ins, {E.out}, eng);
+     E.out      = E.cp.query_logical_tensor(E.out.get_id());
+     E.id_q     = query.get_id(); E.id_k = key.get_id(); E.id_v = value.get_id();
+-    E.id_scale = scale.get_id(); E.id_mask = mask.get_id();
++    E.id_scale = scale.get_id(); E.id_mask = has_mask ? mask.get_id() : SIZE_MAX;
+     E.ok       = true;
+     return E;
+ }
+@@ -371,13 +390,13 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
+     // compile once per (shape, KV strides) in this device's context, reuse across layers/calls. Stride 2
+     // always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
+     char keyb[256];
+-    snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
+-             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d,
++    snprintf(keyb, sizeof(keyb), "%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld",
++             mask ? 1 : 0, (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d,
+              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
+              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
+     auto it = ctx.sdpa_partitions.find(keyb);
+     if (it == ctx.sdpa_partitions.end()) {
+-        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, k_str, v_str)).first;
++        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, mask != nullptr, k_str, v_str)).first;
+     }
+     sdpa_partition & E = it->second;
+     if (!E.ok) {
+@@ -391,7 +410,7 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
+         if (r == E.id_k)     return K_ptr;
+         if (r == E.id_v)     return V_ptr;
+         if (r == E.id_scale) return scale_dev;
+-        if (r == E.id_mask)  return (void *) mask->data;
++        if (r == E.id_mask)  return mask ? (void *) mask->data : nullptr;
+         return nullptr;
+     };
+     std::vector<tensor> ti;
+diff --git a/src/ggml-sycl/fp8.hpp b/src/ggml-sycl/fp8.hpp
+new file mode 100644
+index 00000000..c46ed198
+--- /dev/null
++++ b/src/ggml-sycl/fp8.hpp
+@@ -0,0 +1,69 @@
++// FP8 (OCP E4M3) helpers for the SYCL backend.
++// Added for the ArQ Qwen image-edit SYCL engine: weights stay FP8 in memory
++// and are widened on the device right before use (CPY to F32/F16/BF16, GET_ROWS).
++#pragma once
++
++#include <sycl/sycl.hpp>
++#include <cstdint>
++#include <limits>
++
++// OCP FP8 E4M3: subnormal = M * 2^-9, normal = (1 + M/8) * 2^(E-7); 0x7F / 0xFF are NaN.
++static inline float ggml_sycl_f8_e4m3_to_f32(uint8_t x) {
++    const uint32_t ax = x & 0x7F;
++    if (ax == 0x7F) {
++        return std::numeric_limits<float>::quiet_NaN();
++    }
++    const uint32_t e = ax >> 3;
++    const uint32_t m = ax & 0x7;
++    float v;
++    if (e == 0) {
++        v = (float) m * (1.0f / 512.0f);
++    } else {
++        v = sycl::bit_cast<float>(((e + 120u) << 23) | (m << 20));
++    }
++    return (x & 0x80) ? -v : v;
++}
++
++// F32 -> OCP FP8 E4M3, same rounding as ggml_fp32_to_f8_e4m3 (CPU): round to nearest even,
++// saturate to +/-448 (0x7E), NaN -> 0x7F. Used to write LoRA-merged weights back in FP8.
++static inline uint8_t ggml_sycl_f32_to_f8_e4m3(float x) {
++    const uint32_t bits = sycl::bit_cast<uint32_t>(x);
++    const uint8_t  sign = (uint8_t) ((bits >> 24) & 0x80);
++    const uint32_t ab   = bits & 0x7FFFFFFFu;
++    if (ab > 0x7F800000u) {
++        return 0x7F;  // NaN
++    }
++    if (ab == 0) {
++        return sign;
++    }
++    const float ax = sycl::bit_cast<float>(ab);
++    if (ax >= 448.0f) {
++        return sign | 0x7E;  // includes infinity
++    }
++    if (ax < 0.015625f) {
++        // subnormal: M / 512
++        return sign | (uint8_t) sycl::rint(ax * 512.0f);
++    }
++    int      e  = (int) (ab >> 23) - 127 + 7;
++    uint32_t m  = ab & 0x7FFFFFu;
++    uint32_t m3 = m >> 20;
++    const uint32_t rest = m & 0xFFFFFu;
++    if (rest > 0x80000u || (rest == 0x80000u && (m3 & 1u))) {
++        m3++;
++    }
++    if (m3 == 8) {
++        m3 = 0;
++        e++;
++    }
++    if (e > 15 || (e == 15 && m3 > 6)) {
++        return sign | 0x7E;
++    }
++    return sign | (uint8_t) (e << 3) | (uint8_t) m3;
++}
++
++// A 1-byte element that converts to float, so the generic float kernels (get_rows) can read FP8.
++struct ggml_sycl_fp8_e4m3 {
++    uint8_t bits;
++    operator float() const { return ggml_sycl_f8_e4m3_to_f32(bits); }
++};
++static_assert(sizeof(ggml_sycl_fp8_e4m3) == 1, "fp8 element must be 1 byte");
+diff --git a/src/ggml-sycl/getrows.cpp b/src/ggml-sycl/getrows.cpp
+index 7b53e3dc..f60736f1 100644
+--- a/src/ggml-sycl/getrows.cpp
++++ b/src/ggml-sycl/getrows.cpp
+@@ -14,6 +14,7 @@
+ #include "common.hpp"
+ #include "dequantize.hpp"
+ #include "getrows.hpp"
++#include "fp8.hpp"
+ 
+ 
+ template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+@@ -521,6 +522,10 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const sycl::ext::oneapi::bfloat16 *)dst->src[0]->data,
+                                 src1_i32, (float *)dst->data, ctx.stream());
+             break;
++        case GGML_TYPE_F8_E4M3:
++            get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const ggml_sycl_fp8_e4m3 *)dst->src[0]->data,
++                                src1_i32, (float *)dst->data, ctx.stream());
++            break;
+         case GGML_TYPE_F32:
+             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+             src1_i32, (float *)dst->data, ctx.stream());
+diff --git a/src/ggml-sycl/ggml-sycl.cpp b/src/ggml-sycl/ggml-sycl.cpp
+index f9013ada..af9e2e78 100644
+--- a/src/ggml-sycl/ggml-sycl.cpp
++++ b/src/ggml-sycl/ggml-sycl.cpp
+@@ -24,6 +24,7 @@
+ #include <optional>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <mutex>
+ #include <vector>
+ #include <cmath>
+ #include <cstring>
+@@ -104,6 +105,8 @@ int g_ggml_sycl_enable_graph = 0;
+ int g_ggml_sycl_enable_dnn = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+ int g_ggml_sycl_fa_onednn_max_kv = 0;
++// ArQ: also run mask-less flash attention through the oneDNN SDPA (0 = TILE kernel as before)
++int g_ggml_sycl_fa_onednn_nomask = 1;
+ int g_ggml_sycl_enable_mkl_fa = 1;
+ int g_ggml_sycl_fa_dpas = 1;
+ int g_ggml_sycl_memtrace = 0;
+@@ -151,6 +154,10 @@ int g_ggml_sycl_bmg_vram_check = 1;
+ int g_ggml_sycl_enable_host_pinned_mem = 1;
+ int g_ggml_sycl_host_pinned_mem_2g = 0;
+ int g_ggml_sycl_upload_staging_slots = 4;
++// ArQ: weight uploads of a transfer backend go to their own in-order queue (see ggml_backend_sycl_use_transfer_queue)
++int g_ggml_sycl_transfer_queue = 1;
++// ArQ: GGML_SYCL_OP_STATS=N prints the time spent per op type every N graph computes (waits after every op; for measuring only)
++int g_ggml_sycl_op_stats = 0;
+ int g_ggml_sycl_get_mem_api = MEMORY_API_TYPE_LEVEL_ZERO;
+ int g_ggml_sycl_enable_sparse_fa = 0;
+ int g_ggml_sycl_debug_sparse_fa = 0;
+@@ -437,6 +444,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
+         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
+         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
++        g_ggml_sycl_fa_onednn_nomask = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_NOMASK", 1);
+         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
+         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
+         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
+@@ -485,6 +493,8 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_host_pinned_mem_2g =
+             ggml_sycl_get_env("GGML_SYCL_HOST_PINNED_MEM_2G", 0) & g_ggml_sycl_enable_host_pinned_mem;
+         g_ggml_sycl_upload_staging_slots = std::max(0, ggml_sycl_get_env("GGML_SYCL_UPLOAD_STAGING_SLOTS", 4));
++        g_ggml_sycl_transfer_queue = ggml_sycl_get_env("GGML_SYCL_TRANSFER_QUEUE", 1);
++        g_ggml_sycl_op_stats = std::max(0, ggml_sycl_get_env("GGML_SYCL_OP_STATS", 0));
+ 
+         g_ggml_sycl_enable_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA", 0);
+         g_ggml_sycl_debug_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA_DEBUG", 0);
+@@ -557,6 +567,7 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+ #endif
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
++        GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_NOMASK: %d\n", g_ggml_sycl_fa_onednn_nomask);
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
+         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
+@@ -620,6 +631,8 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_BMG_VRAM_CHECK: %d\n", g_ggml_sycl_bmg_vram_check);
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_HOST_PINNED_MEM: %d\n", g_ggml_sycl_enable_host_pinned_mem);
+         GGML_LOG_INFO("  GGML_SYCL_HOST_PINNED_MEM_2G: %d\n", g_ggml_sycl_host_pinned_mem_2g);
++        GGML_LOG_INFO("  GGML_SYCL_TRANSFER_QUEUE: %d\n", g_ggml_sycl_transfer_queue);
++        GGML_LOG_INFO("  GGML_SYCL_OP_STATS: %d\n", g_ggml_sycl_op_stats);
+ 
+         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA: %d\n", g_ggml_sycl_enable_sparse_fa);
+         GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_DEBUG: %d\n", g_ggml_sycl_debug_sparse_fa);
+@@ -1955,9 +1968,36 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+     ggml_sycl_buffer buffer_pool[MAX_SYCL_BUFFERS] = {};
+     size_t pool_size = 0;
+ 
+-    explicit ggml_sycl_pool_leg(queue_ptr qptr_, int device_) : device(device_), qptr(qptr_) {}
++    std::mutex mutex; // ArQ: release_unused may come from another thread
++
++    explicit ggml_sycl_pool_leg(queue_ptr qptr_, int device_) : device(device_), qptr(qptr_) {
++        ggml_sycl_pool_register(device, this);
++    }
++
++    size_t release_unused() override {
++        std::lock_guard<std::mutex> lock(mutex);
++        size_t released = 0;
++        bool   waited   = false;
++        for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
++            ggml_sycl_buffer & b = buffer_pool[i];
++            if (b.ptr == nullptr) {
++                continue;
++            }
++            if (!waited) {
++                qptr->wait(); // cached buffers may still be read by queued kernels
++                waited = true;
++            }
++            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, *qptr)));
++            pool_size -= b.size;
++            released += b.size;
++            b.ptr  = nullptr;
++            b.size = 0;
++        }
++        return released;
++    }
+ 
+     ~ggml_sycl_pool_leg() {
++        ggml_sycl_pool_unregister(device, this);
+ #ifdef DEBUG_SYCL_POOL
+         int    n_cached    = 0;
+         size_t bytes_cached = 0;
+@@ -2006,6 +2046,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+ #endif
+ 
+     void * alloc(size_t size, size_t * actual_size) override {
++        std::lock_guard<std::mutex> lock(mutex);
+ #ifdef DEBUG_sycl_MALLOC
+         int nnz = 0;
+         size_t max_size = 0;
+@@ -2065,6 +2106,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+     }
+ 
+     void free(void * ptr, size_t size) override {
++        std::lock_guard<std::mutex> lock(mutex);
+         for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
+             ggml_sycl_buffer& b = buffer_pool[i];
+             if (b.ptr == nullptr) {
+@@ -2100,14 +2142,38 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+     };
+     std::vector<mapping> mappings;
+ 
++    queue_ptr  qptr;  // ArQ
++    std::mutex mutex; // ArQ: release_unused may come from another thread
++
+     explicit ggml_sycl_pool_vmm(queue_ptr qptr_, int device_) :
+         device(device_),
+         ctx(qptr_->get_context()),
+         dev(qptr_->get_device()),
+-        granularity(ggml_sycl_info().devices[device_].vmm_granularity) {
++        granularity(ggml_sycl_info().devices[device_].vmm_granularity),
++        qptr(qptr_) {
++        ggml_sycl_pool_register(device, this);
++    }
++
++    // ArQ: when nothing is in use, unmap and free all committed physical memory
++    // (the virtual range stays reserved, so later allocations simply commit again)
++    size_t release_unused() override {
++        std::lock_guard<std::mutex> lock(mutex);
++        if (pool_used != 0 || pool_size == 0) {
++            return 0;
++        }
++        qptr->wait();
++        for (auto & m : mappings) {
++            SYCL_CHECK(CHECK_TRY_ERROR(sycl::ext::oneapi::experimental::unmap(m.map_ptr, m.phys.size(), ctx)));
++            ggml_sycl_memtrace_del(m.map_ptr);
++        }
++        mappings.clear();
++        const size_t released = pool_size;
++        pool_size = 0;
++        return released;
+     }
+ 
+     ~ggml_sycl_pool_vmm() {
++        ggml_sycl_pool_unregister(device, this);
+         if (pool_addr == 0) {
+             return;
+         }
+@@ -2124,6 +2190,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+     }
+ 
+     void * alloc(size_t size, size_t * actual_size) override {
++        std::lock_guard<std::mutex> lock(mutex);
+         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
+         size = GGML_PAD(size, SYCL_BUFFER_ALIGNMENT);
+ 
+@@ -2194,6 +2261,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+         GGML_LOG_INFO("sycl pool[%d]: freed %llu bytes at %p\n", device, (unsigned long long) size, ptr);
+ #endif
+ 
++        std::lock_guard<std::mutex> lock(mutex);
+         pool_used -= size;
+ 
+         // all deallocations must be in reverse order of the allocations
+@@ -6475,6 +6543,15 @@ bool sycl_get_mem_info(int device, size_t * free, size_t * total) {
+ #endif
+     bool res = get_memory_size(dpct::dev_mgr::instance().get_device(device),
+         *free, *total, mem_api_type);
++#ifdef _WIN32
++    // ArQ: the Windows driver counts pinned host memory as used device memory. With the weights of a 2.1 model
++    // read ahead (about 30 GiB pinned) it reports 0 free on an empty B50, and every buffer was refused.
++    // What this process has not allocated itself is the floor of the free memory.
++    const size_t ours = ggml_sycl_device_alloc_bytes(device);
++    if (*total > ours && *free < *total - ours) {
++        *free = *total - ours;
++    }
++#endif
+     GGML_SYCL_DEBUG("[SYCL] [%s] total = %zu free = %zu\n", __func__, *total, *free);
+     return res;
+ }
+@@ -6504,6 +6581,10 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
+ static void ggml_backend_sycl_free(ggml_backend_t backend) {
+     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+ 
++    if (sycl_ctx->transfer_queue) {
++        // ArQ: uploads still in flight write into buffers the caller may free next
++        SYCL_CHECK(CHECK_TRY_ERROR(sycl_ctx->transfer_queue->wait()));
++    }
+     delete sycl_ctx;
+     delete backend;
+ }
+@@ -6672,7 +6753,87 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+     return skip;
+ }
+ 
++// ArQ: GGML_SYCL_OP_STATS=N. Waits for the queue after every op and adds the time to the op's bucket,
++// so it slows compute down a little; it is for measuring where the time goes, not for normal runs.
++// "queued" is the wait for work already on the queue when a graph starts (e.g. uploads queued ahead of it),
++// "CPY F8" is the FP8 -> BF16/F16/F32 widening of weights.
++namespace {
++struct ggml_sycl_op_stats_state {
++    static constexpr int QUEUED = GGML_OP_COUNT;
++    static constexpr int CPY_F8 = GGML_OP_COUNT + 1;
++    static constexpr int N      = GGML_OP_COUNT + 2;
++    std::mutex mutex;
++    double     us[N]    = {};
++    int64_t    count[N] = {};
++    int64_t    graphs   = 0;
++};
++ggml_sycl_op_stats_state g_ggml_sycl_op_stats_state;
++thread_local int64_t     g_ggml_sycl_op_stats_t0     = 0;
++thread_local int         g_ggml_sycl_op_stats_bucket = -1;
++
++const char * ggml_sycl_op_stats_name(int bucket) {
++    if (bucket == ggml_sycl_op_stats_state::QUEUED) return "queued";
++    if (bucket == ggml_sycl_op_stats_state::CPY_F8) return "CPY F8";
++    return ggml_op_name((ggml_op) bucket);
++}
++
++// Closes the running bucket (after the queue drains) and opens the one for node (null: none).
++void ggml_sycl_op_stats_mark(ggml_backend_sycl_context * sycl_ctx, const ggml_tensor * node) {
++    SYCL_CHECK(CHECK_TRY_ERROR(sycl_ctx->stream()->wait()));
++    const int64_t now = ggml_time_us();
++    auto & st = g_ggml_sycl_op_stats_state;
++    if (g_ggml_sycl_op_stats_bucket >= 0) {
++        std::lock_guard<std::mutex> lock(st.mutex);
++        st.us[g_ggml_sycl_op_stats_bucket] += (double) (now - g_ggml_sycl_op_stats_t0);
++        st.count[g_ggml_sycl_op_stats_bucket]++;
++    }
++    g_ggml_sycl_op_stats_t0 = now;
++    if (node == nullptr) {
++        g_ggml_sycl_op_stats_bucket = -1;
++    } else if ((node->op == GGML_OP_CPY || node->op == GGML_OP_DUP) && node->src[0] != nullptr &&
++               node->src[0]->type == GGML_TYPE_F8_E4M3) {
++        g_ggml_sycl_op_stats_bucket = ggml_sycl_op_stats_state::CPY_F8;
++    } else {
++        g_ggml_sycl_op_stats_bucket = node->op;
++    }
++}
++
++void ggml_sycl_op_stats_report() {
++    auto & st = g_ggml_sycl_op_stats_state;
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (++st.graphs % g_ggml_sycl_op_stats != 0) {
++        return;
++    }
++    double total = 0;
++    for (double v : st.us) total += v;
++    std::vector<int> order;
++    for (int b = 0; b < ggml_sycl_op_stats_state::N; ++b) {
++        if (st.count[b] > 0) order.push_back(b);
++    }
++    std::sort(order.begin(), order.end(), [&](int a, int b) { return st.us[a] > st.us[b]; });
++    GGML_LOG_INFO("sycl op stats after %lld graphs: %.3f s in total\n", (long long) st.graphs, total / 1e6);
++    for (int b : order) {
++        GGML_LOG_INFO("  %-16s %10.3f s %6.1f%% %10lld\n", ggml_sycl_op_stats_name(b), st.us[b] / 1e6,
++                      total > 0 ? 100.0 * st.us[b] / total : 0.0, (long long) st.count[b]);
++    }
++}
++}  // namespace
++
++static void ggml_backend_sycl_graph_compute_nodes(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph);
++
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
++    if (g_ggml_sycl_op_stats <= 0) {
++        ggml_backend_sycl_graph_compute_nodes(sycl_ctx, cgraph);
++        return;
++    }
++    g_ggml_sycl_op_stats_t0     = ggml_time_us();
++    g_ggml_sycl_op_stats_bucket = ggml_sycl_op_stats_state::QUEUED;
++    ggml_backend_sycl_graph_compute_nodes(sycl_ctx, cgraph);
++    ggml_sycl_op_stats_mark(sycl_ctx, nullptr);
++    ggml_sycl_op_stats_report();
++}
++
++static void ggml_backend_sycl_graph_compute_nodes(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+         if (ggml_sycl_is_view_or_noop(node)) {
+@@ -6681,6 +6842,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+             continue;
+         }
++        if (g_ggml_sycl_op_stats > 0) {
++            ggml_sycl_op_stats_mark(sycl_ctx, node);  // ArQ
++        }
+ 
+         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+         if (nodes_to_skip != 0) {
+@@ -7354,6 +7518,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+                 ggml_type src0_type = op->src[0]->type;
+ 
++                // FP8 weights have no SYCL matmul: report unsupported so callers widen them first (CPY to BF16/F16).
++                if (src0_type == GGML_TYPE_F8_E4M3 || src0_type == GGML_TYPE_F8_E5M2 ||
++                    b->type == GGML_TYPE_F8_E4M3 || b->type == GGML_TYPE_F8_E5M2) {
++                    return false;
++                }
++
+                 // TODO: The configuration below needs more work to be supported with oneDNN
+                 if (ggml_is_permuted(a) && !ggml_is_contiguous(a) &&
+                     a->ne[2] > 1 && a->ne[3] > 1 && src0_type == GGML_TYPE_F16) {
+@@ -7386,6 +7556,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_GET_ROWS:
+             {
+                 switch (op->src[0]->type) {
++                    case GGML_TYPE_F8_E4M3:
++                        return op->type == GGML_TYPE_F32;
+                     case GGML_TYPE_I32:
+                     case GGML_TYPE_F16:
+                     case GGML_TYPE_BF16:
+@@ -7466,6 +7638,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                 ggml_type src0_type = op->src[0]->type;
+                 ggml_type src1_type = op->src[1]->type;
+ 
++                // FP8: E4M3 widens to F32/F16/BF16, and F32 narrows to E4M3 (LoRA merge write-back) (fp8.hpp).
++                if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F8_E4M3) {
++                    return true;
++                }
++                if (src0_type == GGML_TYPE_F8_E5M2 || src1_type == GGML_TYPE_F8_E5M2 || src1_type == GGML_TYPE_F8_E4M3) {
++                    return false;
++                }
++                if (src0_type == GGML_TYPE_F8_E4M3) {
++                    return src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16
++#ifdef GGML_SYCL_HAS_BF16
++                        || src1_type == GGML_TYPE_BF16
++#endif
++                        ;
++                }
++
+                 if (src0_type == GGML_TYPE_F16) {
+                     if (src1_type == GGML_TYPE_Q2_K ||
+                         src1_type == GGML_TYPE_Q3_K ||
+@@ -8161,9 +8348,60 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
+ catch (const sycl::exception &) { return false; }
+ catch (...)                     { return false; }
+ 
++// ArQ: gives the device memory cached in the scratch pools back. The VAE at 1MP leaves several GiB of im2col
++// scratch there, which no budget of sd.cpp knows about, so the next model's weights did not fit beside it.
++static void ggml_backend_sycl_release_idle_pools(ggml_backend_t backend) {
++    if (backend == nullptr || !ggml_backend_is_sycl(backend)) {
++        return;
++    }
++    const auto * sycl_ctx = (const ggml_backend_sycl_context *) backend->context;
++    const size_t released = ggml_sycl_release_device_pools(sycl_ctx->device);
++    if (released > 0) {
++        GGML_LOG_DEBUG("%s: %s released %zu MiB of scratch\n", __func__, sycl_ctx->name.c_str(), released >> 20);
++    }
++}
++
++// ArQ: turns a backend into a weight-transfer backend with its own in-order queue on the device's
++// context. ggml_backend_sycl_context::stream() normally returns the device's shared default queue for
++// every backend, so a second backend that sd.cpp creates for prefetch uploads queues its copies on the
++// same in-order queue as the kernels: the next segment's upload then runs before (not beside) the
++// current segment's compute. With its own queue the copy runs while the kernels run; ordering is kept
++// by events (ggml_backend_event_record on this backend, waited on by the host before the weights are used).
++// Call it right after the backend is created and before any other use. Returns false if it is disabled
++// (GGML_SYCL_TRANSFER_QUEUE=0) or the queue could not be created; the backend then works as before.
++static bool ggml_backend_sycl_use_transfer_queue(ggml_backend_t backend) try {
++    if (backend == nullptr || !ggml_backend_is_sycl(backend) || !g_ggml_sycl_transfer_queue) {
++        return false;
++    }
++    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
++    if (sycl_ctx->transfer_queue) {
++        return true;
++    }
++    GGML_ASSERT(sycl_ctx->qptrs[sycl_ctx->device][0] == nullptr && "transfer queue must be set before first use");
++    sycl::queue & shared = dpct::get_device(sycl_ctx->device).default_queue();
++    // Same SYCL context as the shared queue, so USM allocations of either queue are valid on both.
++    sycl_ctx->transfer_queue = std::make_unique<sycl::queue>(shared.get_context(), shared.get_device(),
++                                                             sycl::property_list{ sycl::property::queue::in_order() });
++    sycl_ctx->qptrs[sycl_ctx->device][0] = sycl_ctx->transfer_queue.get();
++    GGML_LOG_INFO("%s: %s uploads on a separate in-order queue\n", __func__, sycl_ctx->name.c_str());
++    return true;
++} catch (sycl::exception const & exc) {
++    GGML_LOG_WARN("%s: cannot create a transfer queue: %s\n", __func__, exc.what());
++    return false;
++}
++
+ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
+     GGML_UNUSED(reg);
+ 
++    // ArQ: sd.cpp asks for this when a graph's compute buffer goes (see ggml_backend_sycl_release_idle_pools)
++    if (strcmp(name, "ggml_backend_sycl_release_idle_pools") == 0) {
++        return (void *)ggml_backend_sycl_release_idle_pools;
++    }
++    // ArQ: sd.cpp's weight prefetch asks for this to overlap uploads with compute
++    if (strcmp(name, "ggml_backend_sycl_use_transfer_queue") == 0) {
++        return (void *)ggml_backend_sycl_use_transfer_queue;
++    }
++
+     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+         return (void *)ggml_backend_sycl_split_buffer_type;
+     }

@@ -1,0 +1,179 @@
+{
+  "41": {
+    "inputs": {
+      "image": "image1.png"
+    },
+    "class_type": "LoadImage"
+  },
+  "83": {
+    "inputs": {
+      "image": "image2.png"
+    },
+    "class_type": "LoadImage"
+  },
+  "451": {
+    "inputs": {
+      "unet_name": "qwen_image_2.1_turbo_bf16.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader"
+  },
+  "453": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_bf16.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader"
+  },
+  "454": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader"
+  },
+  "456": {
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage"
+  },
+  "468": {
+    "inputs": {
+      "switch": false,
+      "on_false": [
+        "474",
+        2
+      ],
+      "on_true": [
+        "456",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Custom size"
+    }
+  },
+  "469": {
+    "inputs": {
+      "device": "auto",
+      "dtype": "default",
+      "model": [
+        "451",
+        0
+      ]
+    },
+    "class_type": "QwenImage21Cache"
+  },
+  "474": {
+    "inputs": {
+      "prompt": "Put the hat of <image2> on the cat of <image1>.",
+      "negative_prompt": "",
+      "resolution": 1024,
+      "clip": [
+        "453",
+        0
+      ],
+      "images.image_1": [
+        "41",
+        0
+      ],
+      "images.image_2": [
+        "83",
+        0
+      ],
+      "vae": [
+        "454",
+        0
+      ]
+    },
+    "class_type": "TextEncodeQwenImage21"
+  },
+  "502": {
+    "inputs": {
+      "sigmas": "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
+    },
+    "class_type": "ManualSigmas"
+  },
+  "503": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect"
+  },
+  "504": {
+    "inputs": {
+      "noise_seed": 424242
+    },
+    "class_type": "RandomNoise"
+  },
+  "507": {
+    "inputs": {
+      "cfg": 1,
+      "model": [
+        "469",
+        0
+      ],
+      "positive": [
+        "474",
+        0
+      ],
+      "negative": [
+        "474",
+        1
+      ]
+    },
+    "class_type": "CFGGuider"
+  },
+  "505": {
+    "inputs": {
+      "noise": [
+        "504",
+        0
+      ],
+      "guider": [
+        "507",
+        0
+      ],
+      "sampler": [
+        "503",
+        0
+      ],
+      "sigmas": [
+        "502",
+        0
+      ],
+      "latent_image": [
+        "468",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced"
+  },
+  "457": {
+    "inputs": {
+      "samples": [
+        "505",
+        0
+      ],
+      "vae": [
+        "454",
+        0
+      ]
+    },
+    "class_type": "VAEDecode"
+  },
+  "460": {
+    "inputs": {
+      "filename_prefix": "turbo",
+      "images": [
+        "457",
+        0
+      ]
+    },
+    "class_type": "SaveImage"
+  }
+}

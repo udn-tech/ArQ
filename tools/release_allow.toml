@@ -1,0 +1,141 @@
+# What may appear in the public files and in the documents of the zips. tools/release_checks.py reads this.
+# Anything that is not listed stops tools/release_github.py, with its file and line. Add a name here only when it may be
+# public: no private model names, folders, machines or projects.
+
+[japanese]
+# "*" allows a whole file, a string allows the lines that contain it, from/to allows the lines between the two.
+# Strings are escaped so that this file is ASCII.
+"ui/ArQ.UI.Core/Lang/ja.json" = ["*"]  # the Japanese window text
+# The Japanese part of the README.txt in the ArQ UI zip
+"scripts/package_ui.ps1" = [{ from = "[\u65E5\u672C\u8A9E]", to = "[Build]" }]
+"ArQ-UI.zip/README.txt" = [{ from = "[\u65E5\u672C\u8A9E]", to = "[Build]" }]
+# Prompts of tests, in Japanese on purpose
+"ui/ArQ.UI.Tests/WorkflowBuilderTests.cs" = [
+    "\u732B\u306E\u6C34\u5F69\u753B",
+    "\u5E3D\u5B50\u3092\u304B\u3076\u305B\u3066",
+]
+"tests/arqui/edit_21_turbo_lora.json" = ["\u5E3D\u5B50\u3092\u304B\u3076\u305B\u3066"]
+"tests/arqui/t2i_2512_lightning_lora.json" = [
+    "\u732B\u306E\u6C34\u5F69\u753B",
+    "\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578",
+]
+"tests/arqui/t2i_2512.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+"tests/arqui/preload_t2i_2512.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+# The fixed Chinese negative prompt of the official workflows, and the prompt of an official one
+"ui/ArQ.UI.Core/WorkflowBuilder.cs" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+"tests/workflows/arq_qwen_image_2512_i2i.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+"tests/workflows/official_qwen_image_2512_t2i.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+"tests/workflows/official_qwen_image_t2i.json" = ["\u9D3B\u904B\u8336\u9910\u5EF3"]
+"tests/workflows/reject_official_qwen_image_2512_controlnet.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+# The name of the language, the notice in two languages, and the tests of ja.json
+"ui/ArQ.UI.Core/Localizer.cs" = ["\u65E5\u672C\u8A9E"]
+"ui/ArQ.UI/Program.cs" = ["\u306F\u3082\u3046\u958B\u3044\u3066\u3044\u307E\u3059\u3002"]
+"ui/ArQ.UI.Tests/SettingsAndWordsTests.cs" = [
+    "\uFF08\u304A\u3059\u3059\u3081\u306E\u4E0A\u9650\uFF09",
+    "\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9\u3057\u3066\u304D\u3066\u306D",
+    "\u30E1\u30E2\u30EA\u306E\u7A7A\u304D\u304C\u8DB3\u308A\u306A\u3044\u306E",
+    "\u30C7\u30A3\u30B9\u30AF\u304B\u3089\u8AAD\u307F\u76F4\u3057\u307E\u3059",
+    "\u751F\u6210",
+]
+
+[models]
+# Model and LoRA files. Each must match exactly.
+names = [
+    # Public files of the official workflows and well-known models
+    "Qwen-Image-2512-Fun-Controlnet-Union-2602.safetensors",
+    "Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors",
+    "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
+    "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+    "Qwen-Image-Edit-Lightning-4steps-V1.0-bf16.safetensors", "Qwen-Image-Lightning-4steps-V1.0.safetensors",
+    "Qwen-Image-Lightning-8steps-V1.0.safetensors", "Qwen-Rapid-AIO-*.safetensors", "ae.safetensors",
+    "flux-2-klein-9b-fp8.safetensors", "qwen3vl_4b.safetensors", "qwen3vl_8b_*.safetensors",
+    "qwen3vl_8b_bf16.safetensors", "qwen_2.5_vl_7b_*.safetensors", "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    "qwen_3_4b.safetensors", "qwen_image_2.1*.safetensors", "qwen_image_2.1_bf16.safetensors",
+    "qwen_image_2.1_turbo_bf16.safetensors", "qwen_image_2.1_vae*.safetensors",
+    "qwen_image_2.1_vae_bf16.safetensors", "qwen_image_2512_*.safetensors", "qwen_image_2512_bf16.safetensors",
+    "qwen_image_2512_fp8_e4m3fn.safetensors", "qwen_image_edit_*.safetensors",
+    "qwen_image_edit_2509_fp8_e4m3fn.safetensors", "qwen_image_edit_2511_bf16.safetensors",
+    "qwen_image_edit_2511_fp8mixed.safetensors", "qwen_image_edit_fp8_e4m3fn.safetensors",
+    "qwen_image_fp8_e4m3fn.safetensors", "qwen_image_vae.safetensors", "sd_xl_base_1.0.safetensors",
+    "sd_xl_base_1.0_0.9vae.safetensors", "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "wan2.1_vace_1.3B_fp16.safetensors", "wan_2.1_vae.safetensors", "z_image_turbo_bf16.safetensors",
+    # Made-up example names
+    "Qwen-2.1-Turbo-8steps.safetensors", "Qwen-Image-2.1-Turbo.safetensors", "Qwen-Rapid-AIO-example.safetensors",
+    "a.safetensors", "b.safetensors", "bad.safetensors", "merged.safetensors", "merged21.safetensors",
+    "model.safetensors", "my-finetune.safetensors", "none.safetensors", "nope.safetensors",
+    "qwen-edit-detail.safetensors", "qwen-image-2.1-custom-Q8_0.gguf", "qwen-image-2.1-custom.safetensors",
+    "qwen-image-2.1-finetune-Q8_0.gguf", "qwen-image-2.1-merged-aio.safetensors", "qwen-image-2.1-xxx.safetensors",
+    "qwen-image-2512-Q8_0.gguf", "qwen21-style.safetensors", "qwen25-to_q.safetensors",
+    "qwen3vl_8b_no_vision.safetensors", "qwen_image_2512-Q8_0.gguf", "qwen_image_2512.gguf",
+    "qwen_style_lora.safetensors", "sd15_checkpoint.safetensors", "sdxl_style_lora.safetensors",
+    "style21.safetensors", "style25.safetensors", "te21.safetensors", "te25.safetensors",
+    "wan_style_lora.safetensors", "x.safetensors", "z_image_style_lora.safetensors", "z_turbo.safetensors",
+]
+
+[files]
+# File names that are not in the source (* and ? as in a shell).
+# Example names, and names that tests make up
+examples = [
+    "?.*", "a_2.png", "in.png", "out.png", "wf.json", "script.dgl", "arq_workflow_*.cpp", "image.png", "source.png",
+    "photo.png", "mask.png", "person.png", "hat.png", "background.png", "notes.txt", "ArQ_2026*_seed42_*.png",
+]
+# Made by the build, the packing, the programs or the user
+generated = [
+    "[*]_[*].png", "_seed*_steps*_*x*.png", "ArQ-*windows-x64*.zip", "ArQ.zip", "ArQ-UI.zip", "ArQ-UI.exe", "ArQ.UI.Lang.*.json",
+    "ArQ-engine-README.txt", "README.txt", "RUNTIMES.json", "SHA256SUMS.txt", "sd-server*.exe", "sd-cli*.exe",
+    "-qwen21.exe", "sd-server.log", "arq-ui-error.log", "server.log", "mem.csv", "CMakeCache.txt", "ggml*-tree.diff",
+    "sdcpp*-tree.diff", "local.bat", "settings.json", "preload.json", "summary.json", "graph.json", "nodes.yaml",
+    "sitecustomize.py", "notes.md", "vae_check.dgl", "vae_check.log", "vae_check.png",
+]
+# Internal files that tools/release_github.py leaves out by name
+left_out = [
+    "CLAUDE.md", "AGENTS.md", "makimura-versions.json", "release_private_words.txt",
+]
+# Input pictures of the official workflows
+official = [
+    "image1.png", "image2.png", "image_qwen_image_edit_input_image.png",
+    "image_qwen_image_edit_2509_input_image.png", "leather_sofa.png", "texture_fur.png", "low_angle_shot.png",
+]
+# License texts of others
+licenses = [
+    "*LICENSE.txt", "LICENSE.md", "utf8proc-LICENSE.md", "LICENSE.darts_clone.txt", "license.htm", "license.rtf",
+    "credist.txt", "*-COPYING.txt", "*-PATENTS.txt", "*third-party-programs.txt", "*THIRD-PARTY-NOTICES.TXT",
+    "intel-*-license.*", "intel-compiler-redist.txt",
+]
+# Files of Windows, Visual Studio, oneAPI, ComfyUI and Codex
+others = [
+    "dumpbin.exe", "explorer.exe", "icx.exe", "python.exe", "main.py", "config.toml", "setvars.bat", "vcvars64.bat",
+    "vc_redist.x64.exe", "kernel32.dll", "windows.h", "sycl.hpp", "esimd.hpp", "grf_size_properties.hpp",
+    "dxgi1_4.h", "dxgi.dll", "MSVCP140*.dll", "VCRUNTIME140*.dll", "dnnl.dll", "libhwloc-15.dll", "libmmd.dll",
+    "mkl_*.dll",
+    "svml_dispmd.dll", "sycl9.dll", "tbb12.dll", "tbbmalloc.dll", "tcm.dll", "umf.dll", "ur_*.dll", "ze_loader.dll",
+]
+# Projects, and files of stable-diffusion.cpp and ggml
+upstream = [
+    "sd.cpp", "stable-diffusion.cpp", "context.h", "convert.hpp", "diffusion_model.h", "executor.h", "fattn.hpp",
+    "ggml-ext.h", "ggml_compat.h", "ggml_extend_backend.h", "memory_budget.h", "model_value.h",
+]
+# Only in the README.txt of the zips: DLLs of Windows that the programs load
+zip = ["ADVAPI32.dll", "SHELL32.dll", "SHLWAPI.dll", "WINTRUST.dll", "WS2_32.dll", "dbghelp.dll"]
+
+[urls]
+# localhost, 127.0.0.1, 0.0.0.0, the documentation addresses (RFC 5737) and *.example are always allowed.
+prefixes = [
+    "https://github.com/udn-tech/ArQ", "https://github.com/{GITHUB_REPO}",
+    "https://github.com/leejet/stable-diffusion.cpp", "https://www.intel.com/", "https://pypi.org/simple",
+    "https://files.pythonhosted.org/packages/", "http://h:1",
+]
+# Networks that tools/release_github.py knows as not being a LAN
+addresses = ["192.0.0.0", "198.18.0.0"]
+
+[paths]
+# Written with /, also for Windows paths. The default folders of the tools, and examples.
+prefixes = [
+    "C:/path/to", "C:/Users/<name>", "C:/Program Files (x86)/Intel/oneAPI",
+    "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools", "C:/out/{s}.png", "D:/m/", "/dev/null",
+    "/proc/self/exe", "/usr/bin/env", "~/.codex/config.toml",
+]
+
+[others]
+# Files of other projects, copied unchanged
+prefixes = ["tools/third_party/"]

@@ -1,0 +1,285 @@
+{
+ "102": {
+  "inputs": {
+   "filename": "%time_%basemodelname_%seed",
+   "path": "qwen_t2i",
+   "extension": "webp",
+   "lossless_webp": false,
+   "quality_jpeg_or_webp": 100,
+   "optimize_png": false,
+   "embed_workflow": true,
+   "save_workflow_as_json": false,
+   "counter": 0,
+   "time_format": "%Y-%m-%d-%H%M%S",
+   "show_preview": true,
+   "images": [
+    "138:126",
+    0
+   ],
+   "metadata": [
+    "138:125",
+    0
+   ]
+  },
+  "class_type": "Image Saver Simple",
+  "_meta": {
+   "title": "Image Saver Simple"
+  }
+ },
+ "138:104": {
+  "inputs": {
+   "id": 0,
+   "widget_name": "unet_name",
+   "return_all": false,
+   "node_title": "",
+   "allowed_float_decimals": 2,
+   "any_input": [
+    "138:137",
+    0
+   ]
+  },
+  "class_type": "WidgetToString",
+  "_meta": {
+   "title": "Widget To String"
+  }
+ },
+ "138:131": {
+  "inputs": {
+   "text": "",
+   "clip": [
+    "138:134",
+    1
+   ]
+  },
+  "class_type": "CLIPTextEncode",
+  "_meta": {
+   "title": "CLIP Text Encode (Positive)"
+  }
+ },
+ "138:130": {
+  "inputs": {
+   "text": "ugly, blurry, distorted, artifacts, bad, wrong, low quality, anime, digital art, semirealistic, cartoon, manga, drawing, fake, unreal, ",
+   "clip": [
+    "138:134",
+    1
+   ]
+  },
+  "class_type": "CLIPTextEncode",
+  "_meta": {
+   "title": "CLIP Text Encode (Negative)"
+  }
+ },
+ "138:126": {
+  "inputs": {
+   "samples": [
+    "138:124",
+    1
+   ],
+   "vae": [
+    "138:141",
+    0
+   ]
+  },
+  "class_type": "VAEDecode",
+  "_meta": {
+   "title": "VAE Decode"
+  }
+ },
+ "138:129": {
+  "inputs": {
+   "value": -12434500119097
+  },
+  "class_type": "PrimitiveInt",
+  "_meta": {
+   "title": "Seed"
+  }
+ },
+ "138:137": {
+  "inputs": {
+   "unet_name": "qwen_image_2512_fp8_e4m3fn.safetensors",
+   "weight_dtype": "default"
+  },
+  "class_type": "UNETLoader",
+  "_meta": {
+   "title": "Load Diffusion Model"
+  }
+ },
+ "138:132": {
+  "inputs": {
+   "shift": 3,
+   "model": [
+    "138:134",
+    0
+   ]
+  },
+  "class_type": "ModelSamplingAuraFlow",
+  "_meta": {
+   "title": "ModelSamplingAuraFlow"
+  }
+ },
+ "138:133": {
+  "inputs": {
+   "strength": 1,
+   "pre_cfg": false,
+   "model": [
+    "138:132",
+    0
+   ]
+  },
+  "class_type": "CFGNorm",
+  "_meta": {
+   "title": "CFGNorm"
+  }
+ },
+ "138:127": {
+  "inputs": {
+   "max_gpus": 2,
+   "model": [
+    "138:133",
+    0
+   ]
+  },
+  "class_type": "MultiGPU_WorkUnits",
+  "_meta": {
+   "title": "MultiGPU CFG Split"
+  }
+ },
+ "138:125": {
+  "inputs": {
+   "modelname": [
+    "138:104",
+    0
+   ],
+   "positive": "unknown",
+   "negative": "unknown",
+   "width": 1328,
+   "height": 1328,
+   "seed_value": [
+    "138:129",
+    0
+   ],
+   "steps": [
+    "138:128",
+    0
+   ],
+   "cfg": 4,
+   "sampler_name": "euler",
+   "scheduler_name": "beta57",
+   "denoise": 1,
+   "clip_skip": 0,
+   "additional_hashes": "",
+   "download_civitai_data": false,
+   "easy_remix": false,
+   "custom": ""
+  },
+  "class_type": "Image Saver Metadata",
+  "_meta": {
+   "title": "Image Saver Metadata"
+  }
+ },
+ "138:134": {
+  "inputs": {
+   "PowerLoraLoaderHeaderWidget": {
+    "type": "PowerLoraLoaderHeaderWidget"
+   },
+   "lora_1": {
+    "on": false,
+    "lora": "z_image_style_lora.safetensors",
+    "strength": 1
+   },
+   "➕ Add Lora": "",
+   "model": [
+    "138:137",
+    0
+   ],
+   "clip": [
+    "138:140",
+    0
+   ]
+  },
+  "class_type": "Power Lora Loader (rgthree)",
+  "_meta": {
+   "title": "Power Lora Loader (rgthree)"
+  }
+ },
+ "138:128": {
+  "inputs": {
+   "value": 50
+  },
+  "class_type": "INTConstant",
+  "_meta": {
+   "title": "Steps"
+  }
+ },
+ "138:124": {
+  "inputs": {
+   "eta": 0.5,
+   "sampler_name": "linear/euler",
+   "scheduler": "simple",
+   "steps": [
+    "138:128",
+    0
+   ],
+   "steps_to_run": -1,
+   "denoise": 1,
+   "cfg": 4,
+   "seed": [
+    "138:129",
+    0
+   ],
+   "sampler_mode": "standard",
+   "bongmath": true,
+   "model": [
+    "138:127",
+    0
+   ],
+   "positive": [
+    "138:131",
+    0
+   ],
+   "negative": [
+    "138:130",
+    0
+   ],
+   "latent_image": [
+    "138:142",
+    0
+   ]
+  },
+  "class_type": "ClownsharKSampler_Beta",
+  "_meta": {
+   "title": "ClownsharKSampler"
+  }
+ },
+ "138:142": {
+  "inputs": {
+   "width": 1328,
+   "height": 1328,
+   "batch_size": 1
+  },
+  "class_type": "EmptySD3LatentImage",
+  "_meta": {
+   "title": "EmptySD3LatentImage"
+  }
+ },
+ "138:140": {
+  "inputs": {
+   "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+   "type": "qwen_image",
+   "device": "default"
+  },
+  "class_type": "CLIPLoader",
+  "_meta": {
+   "title": "Load CLIP"
+  }
+ },
+ "138:141": {
+  "inputs": {
+   "vae_name": "qwen_image_vae.safetensors"
+  },
+  "class_type": "VAELoader",
+  "_meta": {
+   "title": "Load VAE"
+  }
+ }
+}

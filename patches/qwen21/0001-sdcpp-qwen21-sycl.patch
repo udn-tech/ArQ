@@ -1,0 +1,2392 @@
+diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
+new file mode 100644
+index 0000000..33c977c
+--- /dev/null
++++ b/examples/server/arq_workflow.hpp
+@@ -0,0 +1,1900 @@
++// ArQ: turn a ComfyUI workflow (API format) for Qwen-Image 2.1 into a DGL program.
++//
++// The Qwen-Image 2.1 runtime's counterpart of the reader in ArQ's 25xx runtime (same request, same
++// answers). It does not translate nodes one by one: it walks back from the save node, checks that the
++// graph has one of the shapes ArQ knows (image edit, text to image, masked inpaint, img2img), reads
++// the values and fills ArQ's DGL template with them. Anything else is rejected before it runs, with
++// the node id, class_type and title of every node that caused it. Models of the 25xx family are
++// rejected too: they belong to the other sd-server.
++//
++// The template produces the same DGL calls as qwen_edit.py (render_script_21) for the same values.
++// This file depends only on nlohmann::json and the C++17 standard library, so tools/workflow_dgl.py
++// can compile it alone (with ARQ_WORKFLOW_CLI) for tests.
++
++#ifndef ARQ_WORKFLOW_HPP
++#define ARQ_WORKFLOW_HPP
++
++#include <json.hpp>
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <optional>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace arq::workflow {
++    using json = nlohmann::json;
++
++    // One reason a workflow cannot run. node is the workflow node id ("" for the request itself).
++    struct Problem {
++        std::string node;
++        std::string class_type;
++        std::string title;
++        std::string reason;
++    };
++
++    class Rejected : public std::runtime_error {
++    public:
++        explicit Rejected(std::vector<Problem> problems)
++            : std::runtime_error(summary(problems)), problems_(std::move(problems)) {}
++
++        const std::vector<Problem>& problems() const { return problems_; }
++
++        json to_json() const {
++            json list = json::array();
++            for (const auto& p : problems_)
++                list.push_back({{"node", p.node}, {"class_type", p.class_type}, {"title", p.title}, {"reason", p.reason}});
++            return list;
++        }
++
++    private:
++        static std::string summary(const std::vector<Problem>& problems) {
++            std::string text = "ArQ cannot run this workflow:";
++            for (const auto& p : problems) {
++                text += " [";
++                if (!p.node.empty())
++                    text += "node " + p.node + " " + p.class_type + (p.title.empty() || p.title == p.class_type ? "" : " \"" + p.title + "\"") + ": ";
++                text += p.reason + "]";
++            }
++            return text;
++        }
++        std::vector<Problem> problems_;
++    };
++
++    // Settings that a workflow does not carry. Defaults are the same as qwen_edit.py.
++    struct Options {
++        int vae_tile              = 512;  // decoding, and encoding above WHOLE_ENCODE_PIXELS
++        std::string multi_gpu     = "none";
++        std::string device        = "SYCL0";
++        std::string device2       = "";
++        std::string params_backend = "cpu";
++        std::string attention     = "flash";
++    };
++
++    struct ImageInput {
++        std::string name;  // DGL input name (image, image2, image3, mask)
++        std::string node;  // LoadImage node id
++        std::string file;  // LoadImage "image" value
++    };
++
++    struct Result {
++        std::string kind;  // edit, t2i, inpaint, i2i
++        std::string source;
++        std::vector<std::pair<std::string, std::string>> strings;  // DGL string inputs
++        std::vector<ImageInput> images;                             // DGL byte inputs
++        std::string preload;  // reads the workflow's weights into RAM (sd-server --arq-preload)
++        json values;
++        std::vector<std::string> warnings;
++    };
++
++    namespace detail {
++        // ---- text helpers -------------------------------------------------------------------
++
++        // Python's repr() of a float, so numbers print as in qwen_edit.py (_num).
++        inline std::string py_float(double v) {
++            if (std::isnan(v))
++                return "nan";
++            if (std::isinf(v))
++                return v > 0 ? "inf" : "-inf";
++            if (v == 0.0)
++                return std::signbit(v) ? "-0.0" : "0.0";
++            char buffer[64];
++            const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), v, std::chars_format::scientific);
++            std::string text(buffer, converted.ptr);
++            std::string sign;
++            if (text[0] == '-') {
++                sign = "-";
++                text.erase(0, 1);
++            }
++            const auto e      = text.find('e');
++            const int exponent = std::stoi(text.substr(e + 1));
++            std::string digits;
++            for (char c : text.substr(0, e))
++                if (c != '.')
++                    digits += c;
++            while (digits.size() > 1 && digits.back() == '0')
++                digits.pop_back();
++            std::string out;
++            if (exponent >= -4 && exponent < 16) {
++                if (exponent >= 0) {
++                    std::string whole = digits.substr(0, std::min(digits.size(), size_t(exponent + 1)));
++                    while (whole.size() < size_t(exponent + 1))
++                        whole += '0';
++                    std::string fraction = digits.size() > size_t(exponent + 1) ? digits.substr(exponent + 1) : "0";
++                    out = whole + "." + fraction;
++                } else {
++                    out = "0." + std::string(size_t(-exponent - 1), '0') + digits;
++                }
++            } else {
++                out = digits.substr(0, 1);
++                if (digits.size() > 1)
++                    out += "." + digits.substr(1);
++                char exp_text[16];
++                std::snprintf(exp_text, sizeof(exp_text), "e%c%02d", exponent < 0 ? '-' : '+', std::abs(exponent));
++                out += exp_text;
++            }
++            return sign + out;
++        }
++
++        // A DGL string literal (the same escaping as json.dumps(ensure_ascii=False)).
++        inline std::string quote(const std::string& text) {
++            return json(text).dump(-1, ' ', false, json::error_handler_t::replace);
++        }
++
++        inline std::string lower(std::string text) {
++            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++            return text;
++        }
++
++        inline bool ends_with(const std::string& text, const std::string& suffix) {
++            return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
++        }
++
++        inline bool starts_with(const std::string& text, const std::string& prefix) {
++            return text.compare(0, prefix.size(), prefix) == 0;
++        }
++
++        // ---- sigmas -----------------------------------------------------------------------------
++
++        // ComfyUI: Qwen-Image 2.1 samples with ModelSamplingFlux at a fixed shift (mu).
++        constexpr double FLUX_MU = 0.69;
++
++        // ModelSamplingFlux (10000 timesteps) + scheduler "simple", as qwen_edit.flux_simple_sigmas.
++        inline std::vector<double> flux_simple_sigmas(int steps) {
++#if defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)
++#pragma float_control(precise, on)
++#pragma clang fp contract(off)
++#endif
++            const double e      = std::exp(FLUX_MU);
++            constexpr int count = 10000;
++            std::vector<double> sigmas;
++            for (int x = 0; x < steps; ++x) {
++                volatile double position = double(x) * double(count);
++                volatile double index    = position / double(steps);
++                volatile double t        = double(count - static_cast<long long>(index)) / double(count);
++                volatile double inverse  = 1.0 / t;
++                volatile double rest     = inverse - 1.0;
++                volatile double sum      = e + rest;
++                sigmas.push_back(e / sum);
++            }
++            sigmas.push_back(0.0);
++            return sigmas;
++        }
++
++        // ComfyUI ModelSamplingAuraFlow (multiplier 1) + scheduler "simple" (only when the workflow has that node).
++        // The arithmetic must round exactly like Python, so keep the compiler from fusing or
++        // reassociating it.
++        inline std::vector<double> simple_sigmas(int steps, double shift) {
++#if defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)  // the SYCL device pass ignores these with a warning
++#pragma float_control(precise, on)
++#pragma clang fp contract(off)
++#endif
++            std::vector<double> table(1000);
++            for (int i = 0; i < 1000; ++i) {
++                volatile double t           = double(i + 1) / 1000.0;
++                volatile double numerator   = shift * t;
++                volatile double slope       = shift - 1.0;
++                volatile double scaled      = slope * t;
++                volatile double denominator = 1.0 + scaled;
++                table[size_t(i)]            = numerator / denominator;
++            }
++            volatile double stride = double(table.size()) / double(steps);
++            std::vector<double> sigmas;
++            for (int x = 0; x < steps; ++x) {
++                volatile double position = double(x) * stride;
++                const auto index         = static_cast<long long>(position);
++                sigmas.push_back(table[table.size() - 1 - size_t(index)]);
++            }
++            sigmas.push_back(0.0);
++            return sigmas;
++        }
++
++        // KSampler with denoise < 1: ComfyUI computes int(steps / denoise) steps and keeps the last steps + 1.
++        inline std::vector<double> denoise_sigmas(int steps, const std::optional<double>& shift, double denoise) {
++            auto make = [&](int n) { return shift ? simple_sigmas(n, *shift) : flux_simple_sigmas(n); };
++            if (denoise > 0.9999)
++                return make(steps);
++            volatile double total = double(steps) / denoise;
++            const auto all        = make(int(static_cast<long long>(total)));
++            return std::vector<double>(all.end() - (steps + 1), all.end());
++        }
++
++        // ---- graph --------------------------------------------------------------------------------
++
++        struct Link {
++            std::string node;
++            int slot = 0;
++        };
++
++        class Graph {
++        public:
++            explicit Graph(const json& workflow) : workflow_(workflow) {
++                if (!workflow.is_object() || workflow.empty())
++                    throw Rejected({{"", "", "", "the workflow must be a non-empty JSON object in ComfyUI API format"}});
++                for (auto it = workflow.begin(); it != workflow.end(); ++it) {
++                    const auto& node = it.value();
++                    if (!node.is_object() || !node.contains("class_type") || !node["class_type"].is_string() ||
++                        (node.contains("inputs") && !node["inputs"].is_object()))
++                        throw Rejected({{it.key(), "", "", "not a ComfyUI API-format node (needs class_type and inputs)"}});
++                }
++            }
++
++            bool has(const std::string& id) const { return workflow_.contains(id); }
++
++            std::vector<std::string> ids() const {
++                std::vector<std::string> out;
++                for (auto it = workflow_.begin(); it != workflow_.end(); ++it)
++                    out.push_back(it.key());
++                return out;
++            }
++
++            std::string cls(const std::string& id) const { return workflow_.at(id).at("class_type").get<std::string>(); }
++
++            std::string title(const std::string& id) const {
++                const auto& node = workflow_.at(id);
++                if (node.contains("_meta") && node["_meta"].is_object() && node["_meta"].contains("title") && node["_meta"]["title"].is_string())
++                    return node["_meta"]["title"].get<std::string>();
++                return "";
++            }
++
++            const json& inputs(const std::string& id) const {
++                static const json empty = json::object();
++                const auto& node        = workflow_.at(id);
++                return node.contains("inputs") ? node["inputs"] : empty;
++            }
++
++            static bool is_link(const json& value) {
++                return value.is_array() && value.size() == 2 && (value[0].is_string() || value[0].is_number_integer()) &&
++                       value[1].is_number_integer();
++            }
++
++            static std::string link_id(const json& value) {
++                return value.is_string() ? value.get<std::string>() : std::to_string(value.get<long long>());
++            }
++
++            std::optional<Link> link(const std::string& id, const std::string& input) const {
++                const auto& in = inputs(id);
++                const auto it  = in.find(input);
++                if (it == in.end() || !is_link(*it))
++                    return std::nullopt;
++                Link out{link_id((*it)[0]), (*it)[1].get<int>()};
++                if (!has(out.node))
++                    reject(id, "input '" + input + "' links to node " + out.node + ", which is not in the workflow");
++                return out;
++            }
++
++            Link need_link(const std::string& id, const std::string& input) const {
++                auto out = link(id, input);
++                if (!out)
++                    reject(id, "input '" + input + "' must be connected");
++                return *out;
++            }
++
++            Problem problem(const std::string& id, const std::string& reason) const {
++                if (!has(id))
++                    return {id, "", "", reason};
++                return {id, cls(id), title(id), reason};
++            }
++
++            [[noreturn]] void reject(const std::string& id, const std::string& reason) const { throw Rejected({problem(id, reason)}); }
++
++        private:
++            const json& workflow_;
++        };
++
++        // Nodes whose only job is to hold a value (read as the value of the input they feed).
++        inline const std::map<std::string, std::string>& value_nodes() {
++            static const std::map<std::string, std::string> nodes = {
++                {"PrimitiveInt", "value"},
++                {"PrimitiveFloat", "value"},
++                {"PrimitiveBoolean", "value"},
++                {"PrimitiveString", "value"},
++                {"PrimitiveStringMultiline", "value"},
++                {"INTConstant", "value"},
++                {"FloatConstant", "value"},
++                {"StringConstant", "string"},
++                {"StringConstantMultiline", "string"},
++            };
++            return nodes;
++        }
++
++        inline const std::set<std::string>& save_nodes() {
++            static const std::set<std::string> nodes = {"SaveImage", "SaveImageAdvanced", "Image Saver Simple", "Image Saver", "PreviewImage"};
++            return nodes;
++        }
++
++        // Every class the builder understands. Anything else reachable from the save node is rejected.
++        inline const std::set<std::string>& known_nodes() {
++            static const std::set<std::string> nodes = [] {
++                std::set<std::string> out = {
++                    "CheckpointLoaderSimple", "UNETLoader", "UnetLoaderGGUF", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly",
++                    "Power Lora Loader (rgthree)", "ModelSamplingAuraFlow", "QwenImage21Cache", "MultiGPU_WorkUnits",
++                    "TextEncodeQwenImage21", "CLIPTextEncode", "LoadImage", "ImageScaleToTotalPixels", "ImageToMask",
++                    "EmptySD3LatentImage", "EmptyLatentImage", "VAEEncode", "SetLatentNoiseMask", "KSampler",
++                    "SamplerCustomAdvanced", "RandomNoise", "KSamplerSelect", "CFGGuider", "BasicGuider", "ManualSigmas",
++                    "BasicScheduler", "VAEDecode", "ComfySwitchNode"};
++                for (const auto& [name, input] : value_nodes())
++                    out.insert(name);
++                for (const auto& name : save_nodes())
++                    out.insert(name);
++                return out;
++            }();
++            return nodes;
++        }
++
++        inline std::string unknown_reason(const std::string& cls) {
++            const auto name = lower(cls);
++            if (name.find("controlnet") != std::string::npos)
++                return "ControlNet is not supported by ArQ";
++            if (name.find("ipadapter") != std::string::npos || name.find("ip_adapter") != std::string::npos ||
++                name.find("ip-adapter") != std::string::npos)
++                return "IP-Adapter is not supported by ArQ";
++            if (starts_with(cls, "TextEncodeQwenImageEdit") || cls == "CFGNorm" || cls == "FluxKontextMultiReferenceLatentMethod")
++                return "is for the 25xx Qwen-Image models; this sd-server runs Qwen-Image 2.1 (use the 25xx runtime)";
++            if (starts_with(name, "clownshark"))
++                return "is not supported for Qwen-Image 2.1 (use KSampler with euler / simple)";
++            return "unknown node (a custom node or a node ArQ does not support)";
++        }
++
++        // ---- values -------------------------------------------------------------------------------
++
++        class Reader {
++        public:
++            explicit Reader(const Graph& graph) : g(graph) {}
++
++            const Graph& g;
++
++            // The literal behind a widget input, following value nodes and switches.
++            json value(const std::string& id, const std::string& input, int depth = 0) const {
++                const auto& in = g.inputs(id);
++                const auto it  = in.find(input);
++                if (it == in.end())
++                    g.reject(id, "missing input '" + input + "'");
++                if (!Graph::is_link(*it))
++                    return *it;
++                return value_of(*g.link(id, input), id, input, depth + 1);
++            }
++
++            json value_of(const Link& link, const std::string& user, const std::string& input, int depth) const {
++                if (depth > 64)
++                    g.reject(user, "input '" + input + "' follows a loop of links");
++                const auto cls = g.cls(link.node);
++                if (cls == "ComfySwitchNode")
++                    return value_of(branch(link.node, depth), user, input, depth + 1);
++                const auto& nodes = value_nodes();
++                const auto it     = nodes.find(cls);
++                if (it == nodes.end())
++                    g.reject(link.node, "cannot be read as the value of input '" + input + "' of node " + user);
++                return value(link.node, it->second, depth + 1);
++            }
++
++            // The branch a ComfySwitchNode passes on.
++            Link branch(const std::string& id, int depth = 0) const {
++                const bool on = boolean(id, "switch", depth);
++                return g.need_link(id, on ? "on_true" : "on_false");
++            }
++
++            Link follow(Link link) const {
++                for (int depth = 0; g.cls(link.node) == "ComfySwitchNode"; ++depth) {
++                    if (depth > 64)
++                        g.reject(link.node, "switches form a loop");
++                    link = branch(link.node);
++                }
++                return link;
++            }
++
++            double number(const std::string& id, const std::string& input) const {
++                const auto v = value(id, input);
++                if (!v.is_number())
++                    g.reject(id, "input '" + input + "' must be a number");
++                return v.get<double>();
++            }
++
++            long long integer(const std::string& id, const std::string& input) const {
++                const auto v = value(id, input);
++                if (v.is_number_integer())
++                    return v.get<long long>();
++                if (v.is_number_float() && std::floor(v.get<double>()) == v.get<double>() && std::abs(v.get<double>()) < 9.0e15)
++                    return static_cast<long long>(v.get<double>());
++                g.reject(id, "input '" + input + "' must be an integer");
++            }
++
++            bool boolean(const std::string& id, const std::string& input, int depth = 0) const {
++                const auto v = value(id, input, depth);
++                if (!v.is_boolean())
++                    g.reject(id, "input '" + input + "' must be true or false");
++                return v.get<bool>();
++            }
++
++            std::string text(const std::string& id, const std::string& input) const {
++                const auto v = value(id, input);
++                if (!v.is_string())
++                    g.reject(id, "input '" + input + "' must be a string");
++                return v.get<std::string>();
++            }
++
++            // Inputs other than `allowed` must not be links (an unknown feature would be ignored otherwise).
++            void only_links(const std::string& id, const std::set<std::string>& allowed) const {
++                const auto& in = g.inputs(id);
++                for (auto it = in.begin(); it != in.end(); ++it)
++                    if (Graph::is_link(it.value()) && !allowed.count(it.key()))
++                        g.reject(id, "input '" + it.key() + "' is connected, which ArQ does not support for this node");
++            }
++        };
++
++        // Every node reachable from `start` (through the chosen switch branches) must be known.
++        inline void check_known(const Reader& r, const Link& start) {
++            const auto& g = r.g;
++            std::vector<Problem> problems;
++            std::set<std::string> seen;
++            std::vector<std::string> stack{start.node};
++            while (!stack.empty()) {
++                const auto id = stack.back();
++                stack.pop_back();
++                if (!seen.insert(id).second)
++                    continue;
++                const auto cls = g.cls(id);
++                if (!known_nodes().count(cls)) {
++                    problems.push_back(g.problem(id, unknown_reason(cls)));
++                }
++                const auto& in = g.inputs(id);
++                if (cls == "ComfySwitchNode") {
++                    if (auto s = g.link(id, "switch"))
++                        stack.push_back(s->node);
++                    try {
++                        stack.push_back(r.branch(id).node);
++                        continue;
++                    } catch (const Rejected&) {
++                    }
++                }
++                for (auto it = in.begin(); it != in.end(); ++it)
++                    if (Graph::is_link(it.value())) {
++                        const auto next = Graph::link_id(it.value()[0]);
++                        if (!g.has(next))
++                            problems.push_back(g.problem(id, "input '" + it.key() + "' links to node " + next + ", which is not in the workflow"));
++                        else
++                            stack.push_back(next);
++                    }
++            }
++            if (!problems.empty())
++                throw Rejected(problems);
++        }
++
++        // ---- the parts of a workflow ------------------------------------------------------------------
++
++        struct LoaderRef {  // a file read by a loader node
++            std::string node;
++            std::string input;   // ckpt_name, unet_name, clip_name, vae_name
++            std::string name;    // file name as written in the workflow
++            bool checkpoint = false;
++            bool operator==(const LoaderRef& o) const { return checkpoint == o.checkpoint && name == o.name; }
++        };
++
++        struct LoraRef {
++            std::string node;
++            std::string name;
++            double weight = 1.0;
++            std::string path;
++        };
++
++        struct ModelChain {
++            LoaderRef dit;
++            std::optional<double> shift;
++            std::string shift_node;
++            bool prefix_cache = true;  // QwenImage21Cache device off
++            std::vector<LoraRef> loras;
++            std::vector<std::string> warnings;
++        };
++
++        struct ImageOp {  // ImageScaleToTotalPixels
++            std::string node;
++            double megapixels = 1.0;
++            long long steps   = 1;
++        };
++
++        struct ImageExpr {
++            std::string load;  // LoadImage node id
++            std::string file;
++            std::vector<ImageOp> ops;  // applied in order
++
++            std::string key() const {
++                std::string out = load;
++                for (const auto& op : ops)
++                    out += "|total:" + py_float(op.megapixels) + ":" + std::to_string(op.steps);
++                return out;
++            }
++
++            // Both sides are already multiples of 32 (one latent patch of Qwen-Image 2.1).
++            bool fits_32() const { return !ops.empty() && ops.back().steps % 32 == 0; }
++        };
++
++        struct MaskExpr {
++            std::string node;
++            ImageExpr image;
++            int channel = 0;
++        };
++
++        struct Cond {
++            std::string node;
++            std::string prompt;
++            LoaderRef clip;
++            std::optional<LoaderRef> vae;
++            std::vector<ImageExpr> images;
++            long long resolution = 0;  // TextEncodeQwenImage21: 0 keeps the size of each image
++        };
++
++        struct Latent {
++            std::string node;
++            bool empty = false;
++            bool from_reference = false;  // the latent output of TextEncodeQwenImage21 with images
++            long long width = 0, height = 0;
++            std::optional<ImageExpr> pixels;
++            std::optional<LoaderRef> vae;
++            std::optional<MaskExpr> mask;
++        };
++
++        struct Sampler {
++            std::string node, cls;
++            long long seed = 0;
++            long long steps = 0;
++            double cfg = 1.0;
++            std::string sampler_name, scheduler;
++            double denoise = 1.0;
++            std::vector<double> sigmas;  // ManualSigmas
++            std::string sigmas_node;
++            Link model, positive, latent;
++            std::optional<Link> negative;
++        };
++
++        inline LoaderRef walk_vae(const Reader& r, Link link) {
++            link = r.follow(link);
++            const auto cls = r.g.cls(link.node);
++            if (cls == "VAELoader" && link.slot == 0)
++                return {link.node, "vae_name", r.text(link.node, "vae_name"), false};
++            if (cls == "CheckpointLoaderSimple" && link.slot == 2)
++                return {link.node, "ckpt_name", r.text(link.node, "ckpt_name"), true};
++            r.g.reject(link.node, "is not a VAE loader (expected VAELoader or the VAE of CheckpointLoaderSimple)");
++        }
++
++        inline LoaderRef walk_clip(const Reader& r, Link link) {
++            for (int depth = 0;; ++depth) {
++                if (depth > 64)
++                    r.g.reject(link.node, "the text encoder chain is too long or loops");
++                link           = r.follow(link);
++                const auto cls = r.g.cls(link.node);
++                if (cls == "Power Lora Loader (rgthree)" && link.slot == 1) {
++                    link = r.g.need_link(link.node, "clip");
++                    continue;
++                }
++                if (cls == "CLIPLoader" && link.slot == 0) {
++                    const auto type = r.text(link.node, "type");
++                    if (type != "qwen_image")
++                        r.g.reject(link.node, "CLIPLoader type must be qwen_image (got " + type + ")");
++                    if (r.g.inputs(link.node).contains("device")) {
++                        const auto device = r.text(link.node, "device");
++                        if (device != "default")
++                            r.g.reject(link.node, "CLIPLoader device must be default (got " + device + ")");
++                    }
++                    return {link.node, "clip_name", r.text(link.node, "clip_name"), false};
++                }
++                if (cls == "CheckpointLoaderSimple" && link.slot == 1)
++                    return {link.node, "ckpt_name", r.text(link.node, "ckpt_name"), true};
++                r.g.reject(link.node, "is not a text encoder loader (expected CLIPLoader or CheckpointLoaderSimple)");
++            }
++        }
++
++        inline ModelChain walk_model(const Reader& r, Link link) {
++            ModelChain chain;
++            std::vector<std::vector<LoraRef>> groups;  // outermost first
++            for (int depth = 0;; ++depth) {
++                if (depth > 64)
++                    r.g.reject(link.node, "the model chain is too long or loops");
++                link            = r.follow(link);
++                const auto& id  = link.node;
++                const auto cls  = r.g.cls(id);
++                if (cls == "MultiGPU_WorkUnits") {  // device placement comes from the request options
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "QwenImage21Cache") {
++                    if (r.g.inputs(id).contains("device") && r.text(id, "device") == "off")
++                        chain.prefix_cache = false;
++                    if (r.g.inputs(id).contains("dtype") && r.text(id, "dtype") != "default")
++                        chain.warnings.push_back("node " + id + ": QwenImage21Cache dtype " + r.text(id, "dtype") +
++                                                 " is not used (ArQ keeps the cache unquantized)");
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "ModelSamplingAuraFlow") {
++                    if (chain.shift)
++                        r.g.reject(id, "the model chain has more than one ModelSamplingAuraFlow");
++                    chain.shift      = r.number(id, "shift");
++                    chain.shift_node = id;
++                    link             = r.g.need_link(id, "model");
++                } else if (cls == "LoraLoaderModelOnly") {
++                    groups.push_back({{id, r.text(id, "lora_name"), r.number(id, "strength_model"), ""}});
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "Power Lora Loader (rgthree)") {
++                    if (link.slot != 0)
++                        r.g.reject(id, "only the MODEL output of Power Lora Loader can feed the model");
++                    std::vector<std::pair<long long, LoraRef>> found;
++                    const auto& in = r.g.inputs(id);
++                    for (auto it = in.begin(); it != in.end(); ++it) {
++                        if (!starts_with(lower(it.key()), "lora_") || !it.value().is_object())
++                            continue;
++                        const auto& entry = it.value();
++                        const bool on     = entry.contains("on") && entry["on"].is_boolean() && entry["on"].get<bool>();
++                        if (!on)
++                            continue;
++                        if (!entry.contains("lora") || !entry["lora"].is_string())
++                            r.g.reject(id, it.key() + " has no lora file name");
++                        double strength = 1.0;
++                        if (entry.contains("strength")) {
++                            if (!entry["strength"].is_number())
++                                r.g.reject(id, it.key() + " strength must be a number");
++                            strength = entry["strength"].get<double>();
++                        }
++                        long long order = 0;
++                        try {
++                            order = std::stoll(it.key().substr(5));
++                        } catch (...) {
++                        }
++                        found.push_back({order, {id, entry["lora"].get<std::string>(), strength, ""}});
++                    }
++                    std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++                    std::vector<LoraRef> group;
++                    for (auto& item : found)
++                        group.push_back(item.second);
++                    groups.push_back(group);
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "UNETLoader" && link.slot == 0) {
++                    if (r.g.inputs(id).contains("weight_dtype")) {
++                        const auto dtype = r.text(id, "weight_dtype");
++                        if (dtype != "default")
++                            r.g.reject(id, "weight_dtype must be default (ArQ uses the weights as stored; got " + dtype + ")");
++                    }
++                    chain.dit = {id, "unet_name", r.text(id, "unet_name"), false};
++                    break;
++                } else if (cls == "UnetLoaderGGUF" && link.slot == 0) {
++                    chain.dit = {id, "unet_name", r.text(id, "unet_name"), false};
++                    break;
++                } else if (cls == "CheckpointLoaderSimple" && link.slot == 0) {
++                    chain.dit = {id, "ckpt_name", r.text(id, "ckpt_name"), true};
++                    break;
++                } else {
++                    r.g.reject(id, "cannot be part of the model chain");
++                }
++            }
++            for (auto it = groups.rbegin(); it != groups.rend(); ++it)
++                for (const auto& lora : *it)
++                    chain.loras.push_back(lora);
++            return chain;
++        }
++
++        inline ImageExpr walk_image(const Reader& r, Link link) {
++            ImageExpr expr;
++            std::vector<ImageOp> ops;  // outermost first
++            for (int depth = 0;; ++depth) {
++                if (depth > 64)
++                    r.g.reject(link.node, "the image chain is too long or loops");
++                link           = r.follow(link);
++                const auto& id = link.node;
++                const auto cls = r.g.cls(id);
++                if (cls == "ImageScaleToTotalPixels") {
++                    ImageOp op;
++                    op.node       = id;
++                    op.megapixels = r.number(id, "megapixels");
++                    op.steps      = r.g.inputs(id).contains("resolution_steps") ? r.integer(id, "resolution_steps") : 1;
++                    if (!(op.megapixels > 0.0) || op.megapixels > 16.0)
++                        r.g.reject(id, "megapixels must be between 0 and 16");
++                    if (op.steps < 1 || op.steps > 1024)
++                        r.g.reject(id, "resolution_steps must be between 1 and 1024");
++                    ops.push_back(op);
++                    link = r.g.need_link(id, "image");
++                } else if (cls == "LoadImage") {
++                    if (link.slot != 0)
++                        r.g.reject(id, "the MASK output of LoadImage is not supported (use ImageToMask)");
++                    expr.load = id;
++                    expr.file = r.text(id, "image");
++                    break;
++                } else {
++                    r.g.reject(id, "cannot be part of an image input (expected LoadImage or ImageScaleToTotalPixels)");
++                }
++            }
++            expr.ops.assign(ops.rbegin(), ops.rend());
++            return expr;
++        }
++
++        inline MaskExpr walk_mask(const Reader& r, Link link) {
++            link           = r.follow(link);
++            const auto& id = link.node;
++            if (r.g.cls(id) != "ImageToMask")
++                r.g.reject(id, "cannot make the inpaint mask (expected ImageToMask)");
++            MaskExpr mask;
++            mask.node            = id;
++            const auto channel   = r.text(id, "channel");
++            const std::vector<std::string> names = {"red", "green", "blue"};
++            const auto it        = std::find(names.begin(), names.end(), channel);
++            if (it == names.end())
++                r.g.reject(id, "ImageToMask channel must be red, green or blue (got " + channel + ")");
++            mask.channel = int(it - names.begin());
++            mask.image   = walk_image(r, r.g.need_link(id, "image"));
++            return mask;
++        }
++
++        constexpr int MAX_REFERENCES = 10;
++
++        inline Cond walk_cond(const Reader& r, Link link) {
++            link           = r.follow(link);
++            const auto& id = link.node;
++            const auto cls = r.g.cls(id);
++            Cond cond;
++            cond.node = id;
++            if (cls == "TextEncodeQwenImage21") {
++                if (link.slot != 0 && link.slot != 1)
++                    r.g.reject(id, "only the positive and negative outputs of TextEncodeQwenImage21 are conditioning");
++                cond.prompt = r.text(id, link.slot == 0 ? "prompt" : "negative_prompt");
++                cond.clip   = walk_clip(r, r.g.need_link(id, "clip"));
++                if (auto v = r.g.link(id, "vae"))
++                    cond.vae = walk_vae(r, *v);
++                cond.resolution = r.g.inputs(id).contains("resolution") ? r.integer(id, "resolution") : 1024;
++                if (cond.resolution < 0 || cond.resolution > 4096)
++                    r.g.reject(id, "resolution must be between 0 and 4096");
++                // images.image_1 ... images.image_16, in the order of their numbers
++                std::map<long long, std::string> keys;
++                std::set<std::string> allowed = {"clip", "vae", "prompt", "negative_prompt", "resolution"};
++                const auto& in                = r.g.inputs(id);
++                for (auto it = in.begin(); it != in.end(); ++it) {
++                    const std::string prefix = "images.image_";
++                    if (!starts_with(it.key(), prefix) || !Graph::is_link(it.value()))
++                        continue;
++                    try {
++                        keys[std::stoll(it.key().substr(prefix.size()))] = it.key();
++                    } catch (const std::exception&) {
++                        r.g.reject(id, "unknown input '" + it.key() + "'");
++                    }
++                    allowed.insert(it.key());
++                }
++                if (keys.size() > size_t(MAX_REFERENCES))
++                    r.g.reject(id, "too many reference images (ArQ uses up to " + std::to_string(MAX_REFERENCES) + ")");
++                for (const auto& [number, key] : keys)
++                    cond.images.push_back(walk_image(r, r.g.need_link(id, key)));
++                r.only_links(id, allowed);
++                if (!cond.images.empty() && !cond.vae)
++                    r.g.reject(id, "reference images need the vae input (ArQ edits with the reference latents)");
++            } else if (cls == "CLIPTextEncode") {
++                cond.prompt = r.text(id, "text");
++                cond.clip   = walk_clip(r, r.g.need_link(id, "clip"));
++                r.only_links(id, {"clip", "text"});
++            } else {
++                r.g.reject(id, "cannot be part of the conditioning (expected TextEncodeQwenImage21 or CLIPTextEncode)");
++            }
++            return cond;
++        }
++
++        inline Latent walk_latent(const Reader& r, Link link) {
++            Latent latent;
++            for (int depth = 0;; ++depth) {
++                if (depth > 64)
++                    r.g.reject(link.node, "the latent chain is too long or loops");
++                link           = r.follow(link);
++                const auto& id = link.node;
++                const auto cls = r.g.cls(id);
++                if (cls == "SetLatentNoiseMask") {
++                    if (latent.mask)
++                        r.g.reject(id, "more than one SetLatentNoiseMask");
++                    latent.mask = walk_mask(r, r.g.need_link(id, "mask"));
++                    link        = r.g.need_link(id, "samples");
++                    continue;
++                }
++                latent.node = id;
++                if (cls == "EmptySD3LatentImage" || cls == "EmptyLatentImage") {
++                    latent.empty  = true;
++                    latent.width  = r.integer(id, "width");
++                    latent.height = r.integer(id, "height");
++                    if (latent.width < 16 || latent.height < 16 || latent.width > 8192 || latent.height > 8192)
++                        r.g.reject(id, "width and height must be between 16 and 8192");
++                    if (r.g.inputs(id).contains("batch_size") && r.integer(id, "batch_size") != 1)
++                        r.g.reject(id, "batch_size must be 1");
++                    if (latent.mask)
++                        r.g.reject(id, "SetLatentNoiseMask needs the latent of an image (VAEEncode), not an empty latent");
++                } else if (cls == "TextEncodeQwenImage21" && link.slot == 2) {
++                    if (latent.mask)
++                        r.g.reject(id, "SetLatentNoiseMask needs the latent of an image (VAEEncode), not an empty latent");
++                    const auto cond       = walk_cond(r, {id, 0});
++                    latent.empty          = cond.images.empty();
++                    latent.from_reference = !cond.images.empty();
++                    latent.width = latent.height = cond.resolution ? cond.resolution : 1024;
++                } else if (cls == "VAEEncode") {
++                    latent.pixels = walk_image(r, r.g.need_link(id, "pixels"));
++                    latent.vae    = walk_vae(r, r.g.need_link(id, "vae"));
++                } else {
++                    r.g.reject(id, "cannot make the starting latent (expected EmptyLatentImage, VAEEncode or the latent of TextEncodeQwenImage21)");
++                }
++                return latent;
++            }
++        }
++
++        inline std::vector<double> parse_sigmas(const Reader& r, const std::string& id, const std::string& text) {
++            std::vector<double> sigmas;
++            std::string item;
++            std::istringstream in(text + ",");
++            while (std::getline(in, item, ',')) {
++                item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char c) { return std::isspace(c); }), item.end());
++                if (item.empty())
++                    continue;
++                size_t used  = 0;
++                double value = -1.0;
++                try {
++                    value = std::stod(item, &used);
++                } catch (const std::exception&) {
++                }
++                if (used != item.size() || !(value >= 0.0) || value > 1.0)
++                    r.g.reject(id, "sigmas must be numbers from 1 to 0 separated by commas (got " + item + ")");
++                sigmas.push_back(value);
++            }
++            return sigmas;
++        }
++
++        // "" when the sigmas can be sampled.
++        inline std::string check_sigmas(const std::vector<double>& sigmas) {
++            if (sigmas.size() < 2 || sigmas.size() > 1001)
++                return "sigmas need 2 to 1001 values";
++            for (size_t i = 0; i < sigmas.size(); ++i)
++                if (!(sigmas[i] >= 0.0) || sigmas[i] > 1.0 || (i > 0 && sigmas[i] >= sigmas[i - 1]))
++                    return "sigmas must go down from at most 1 to at least 0";
++            return "";
++        }
++
++        inline void read_schedule(const Reader& r, const std::string& id, Sampler& s) {
++            s.scheduler = r.text(id, "scheduler");
++            if (s.scheduler != "simple")
++                r.g.reject(id, "unknown scheduler " + s.scheduler + " (ArQ supports simple)");
++            s.steps = r.integer(id, "steps");
++            if (s.steps < 1 || s.steps > 1000)
++                r.g.reject(id, "steps must be between 1 and 1000");
++            s.denoise = r.g.inputs(id).contains("denoise") ? r.number(id, "denoise") : 1.0;
++            if (!(s.denoise > 0.0) || s.denoise > 1.0)
++                r.g.reject(id, "denoise must be greater than 0 and at most 1");
++        }
++
++        inline void read_cfg(const Reader& r, const std::string& id, Sampler& s) {
++            s.cfg = r.number(id, "cfg");
++            if (!(s.cfg > 0.0) || s.cfg > 100.0)
++                r.g.reject(id, "cfg must be between 0 and 100");
++        }
++
++        inline void read_method(const Reader& r, const std::string& id, Sampler& s) {
++            s.sampler_name = r.text(id, "sampler_name");
++            if (s.sampler_name != "euler")
++                r.g.reject(id, "unknown sampler " + s.sampler_name + " (ArQ supports euler for Qwen-Image 2.1)");
++        }
++
++        inline Sampler read_sampler(const Reader& r, const Link& link) {
++            Sampler s;
++            s.node = link.node;
++            s.cls  = r.g.cls(link.node);
++            const auto& id = s.node;
++            if (s.cls == "KSampler") {
++                r.only_links(id, {"model", "positive", "negative", "latent_image", "seed", "steps", "cfg", "sampler_name", "scheduler", "denoise"});
++                read_method(r, id, s);
++                read_schedule(r, id, s);
++                read_cfg(r, id, s);
++                s.seed     = r.integer(id, "seed");
++                s.model    = r.g.need_link(id, "model");
++                s.positive = r.g.need_link(id, "positive");
++                s.negative = r.g.need_link(id, "negative");
++                s.latent   = r.g.need_link(id, "latent_image");
++                return s;
++            }
++            if (s.cls != "SamplerCustomAdvanced")
++                r.g.reject(id, "is not a supported sampler (expected KSampler or SamplerCustomAdvanced)");
++            // the official Turbo template: RandomNoise, CFGGuider, KSamplerSelect, ManualSigmas
++            auto part = [&](const std::string& input) { return r.follow(r.g.need_link(id, input)).node; };
++            const auto noise = part("noise"), guider = part("guider"), sampler = part("sampler"), sigmas = part("sigmas");
++            if (r.g.cls(noise) != "RandomNoise")
++                r.g.reject(noise, "cannot make the noise (expected RandomNoise)");
++            s.seed = r.integer(noise, "noise_seed");
++            if (r.g.cls(sampler) != "KSamplerSelect")
++                r.g.reject(sampler, "is not a supported sampler (expected KSamplerSelect with euler)");
++            read_method(r, sampler, s);
++            if (r.g.cls(guider) == "CFGGuider") {
++                read_cfg(r, guider, s);
++                s.positive = r.g.need_link(guider, "positive");
++                s.negative = r.g.need_link(guider, "negative");
++            } else if (r.g.cls(guider) == "BasicGuider") {
++                s.positive = r.g.need_link(guider, "conditioning");
++            } else {
++                r.g.reject(guider, "is not a supported guider (expected CFGGuider or BasicGuider)");
++            }
++            s.model = r.g.need_link(guider, "model");
++            if (r.g.cls(sigmas) == "ManualSigmas") {
++                s.sigmas      = parse_sigmas(r, sigmas, r.text(sigmas, "sigmas"));
++                s.sigmas_node = sigmas;
++                s.scheduler   = "manual";
++                if (const auto reason = check_sigmas(s.sigmas); !reason.empty())
++                    r.g.reject(sigmas, reason);
++                s.steps = static_cast<long long>(s.sigmas.size()) - 1;
++            } else if (r.g.cls(sigmas) == "BasicScheduler") {
++                read_schedule(r, sigmas, s);
++            } else {
++                r.g.reject(sigmas, "cannot make the sigmas (expected ManualSigmas or BasicScheduler)");
++            }
++            s.latent = r.g.need_link(id, "latent_image");
++            return s;
++        }
++
++        // ---- model files ----------------------------------------------------------------------------
++
++        struct Header {
++            std::map<std::string, std::vector<long long>> shapes;
++        };
++
++        inline std::optional<Header> read_safetensors(const std::filesystem::path& path, std::string& error) {
++            std::ifstream file(path, std::ios::binary);
++            if (!file) {
++                error = "cannot open the file";
++                return std::nullopt;
++            }
++            unsigned char size_bytes[8];
++            if (!file.read(reinterpret_cast<char*>(size_bytes), 8)) {
++                error = "the file is too short for safetensors";
++                return std::nullopt;
++            }
++            unsigned long long size = 0;
++            for (int i = 7; i >= 0; --i)
++                size = (size << 8) | size_bytes[i];
++            if (size < 2 || size > 256ull * 1024 * 1024) {
++                error = "not a safetensors file (bad header size)";
++                return std::nullopt;
++            }
++            std::string text(size_t(size), '\0');
++            if (!file.read(text.data(), std::streamsize(size))) {
++                error = "the safetensors header is cut short";
++                return std::nullopt;
++            }
++            Header header;
++            try {
++                const auto parsed = json::parse(text);
++                if (!parsed.is_object())
++                    throw std::runtime_error("header is not an object");
++                for (auto it = parsed.begin(); it != parsed.end(); ++it) {
++                    std::vector<long long> shape;
++                    if (it.value().is_object() && it.value().contains("shape") && it.value()["shape"].is_array())
++                        for (const auto& d : it.value()["shape"])
++                            if (d.is_number_integer())
++                                shape.push_back(d.get<long long>());
++                    header.shapes[it.key()] = shape;
++                }
++            } catch (const std::exception&) {
++                error = "not a safetensors file (bad header)";
++                return std::nullopt;
++            }
++            return header;
++        }
++
++        // The tensor names and shapes of a GGUF file (shapes turned to the safetensors order).
++        inline std::optional<Header> read_gguf(const std::filesystem::path& path, std::string& error) {
++            std::ifstream file(path, std::ios::binary);
++            if (!file) {
++                error = "cannot open the file";
++                return std::nullopt;
++            }
++            auto number = [&](int bytes) {
++                unsigned char raw[8] = {};
++                if (!file.read(reinterpret_cast<char*>(raw), bytes))
++                    throw std::runtime_error("short");
++                unsigned long long v = 0;
++                for (int i = bytes - 1; i >= 0; --i)
++                    v = (v << 8) | raw[i];
++                return v;
++            };
++            auto text = [&] {
++                const auto size = number(8);
++                if (size > 16ull * 1024 * 1024)
++                    throw std::runtime_error("string");
++                std::string out(size_t(size), '\0');
++                if (!file.read(out.data(), std::streamsize(size)))
++                    throw std::runtime_error("short");
++                return out;
++            };
++            auto scalar_size = [](unsigned long long type) -> int {
++                switch (type) {
++                    case 0: case 1: case 7: return 1;
++                    case 2: case 3: return 2;
++                    case 4: case 5: case 6: return 4;
++                    case 10: case 11: case 12: return 8;
++                    default: throw std::runtime_error("type");
++                }
++            };
++            auto skip = [&](unsigned long long type) {
++                if (type == 8) {
++                    text();
++                } else if (type == 9) {
++                    const auto item  = number(4);
++                    const auto count = number(8);
++                    if (count > 64ull * 1024 * 1024)
++                        throw std::runtime_error("array");
++                    if (item == 8)
++                        for (unsigned long long i = 0; i < count; ++i)
++                            text();
++                    else
++                        file.seekg(std::streamoff(count) * scalar_size(item), std::ios::cur);
++                } else {
++                    file.seekg(scalar_size(type), std::ios::cur);
++                }
++            };
++            Header header;
++            try {
++                if (number(4) != 0x46554747ull)
++                    throw std::runtime_error("magic");
++                const auto version = number(4);
++                const auto tensors = number(8);
++                const auto values  = number(8);
++                if (version < 2 || version > 3 || tensors > 1000000 || values > 1000000)
++                    throw std::runtime_error("header");
++                for (unsigned long long i = 0; i < values; ++i) {
++                    text();
++                    skip(number(4));
++                }
++                for (unsigned long long i = 0; i < tensors; ++i) {
++                    const auto name = text();
++                    const auto dims = number(4);
++                    if (dims > 8)
++                        throw std::runtime_error("dims");
++                    std::vector<long long> shape;
++                    for (unsigned long long d = 0; d < dims; ++d)
++                        shape.insert(shape.begin(), static_cast<long long>(number(8)));
++                    number(4);  // type
++                    number(8);  // offset
++                    header.shapes[name] = shape;
++                }
++            } catch (const std::exception&) {
++                error = "not a GGUF file (bad header)";
++                return std::nullopt;
++            }
++            return header;
++        }
++
++        inline bool is_gguf(const std::string& path) { return ends_with(lower(path), ".gguf"); }
++
++        inline std::optional<Header> read_header(const std::string& path, std::string& error) {
++            const auto file = std::filesystem::u8path(path);
++            return is_gguf(path) ? read_gguf(file, error) : read_safetensors(file, error);
++        }
++
++        inline const std::vector<std::string>& model_folders(const std::string& input) {
++            static const std::map<std::string, std::vector<std::string>> folders = {
++                {"ckpt_name", {"StableDiffusion", "checkpoints"}},
++                {"unet_name", {"DiffusionModels", "Unet", "diffusion_models", "unet"}},
++                {"clip_name", {"TextEncoders", "CLIP", "text_encoders", "clip"}},
++                {"vae_name", {"VAE", "vae"}},
++                {"lora_name", {"Lora", "LyCORIS", "loras"}},
++            };
++            return folders.at(input);
++        }
++
++        inline std::string slashes(std::string text) {
++            std::replace(text.begin(), text.end(), '\\', '/');
++            return text;
++        }
++
++        // The path of a model named in the workflow, or nullopt with the reason.
++        inline std::optional<std::string> find_model(const std::vector<std::string>& model_dirs, const std::string& input,
++                                                     const std::string& name, std::string& error) {
++            const auto relative = slashes(name);
++            if (relative.empty() || relative[0] == '/' || relative.find(':') != std::string::npos) {
++                error = "the model name must be a path relative to the model folder";
++                return std::nullopt;
++            }
++            for (const auto& part : {std::string("/") + relative + "/"})
++                if (part.find("/../") != std::string::npos || part.find("/./") != std::string::npos) {
++                    error = "the model name must not contain . or .. folders";
++                    return std::nullopt;
++                }
++            const auto extension = lower(std::filesystem::u8path(relative).extension().u8string());
++            if (extension != ".safetensors" && !(input == "unet_name" && extension == ".gguf")) {
++                error = input == "unet_name" ? "only .safetensors and .gguf files are supported" : "only .safetensors files are supported";
++                return std::nullopt;
++            }
++            std::vector<std::string> tried;
++            for (auto dir : model_dirs) {
++                dir = slashes(dir);
++                while (dir.size() > 1 && dir.back() == '/')
++                    dir.pop_back();
++                for (const auto& folder : model_folders(input)) {
++                    const auto path = dir + "/" + folder + "/" + relative;
++                    std::error_code ec;
++                    if (std::filesystem::is_regular_file(std::filesystem::u8path(path), ec))
++                        return path;
++                    tried.push_back(dir + "/" + folder);
++                }
++            }
++            error = "file not found";
++            if (!tried.empty()) {
++                error += " (looked in";
++                for (const auto& t : tried)
++                    error += " " + t;
++                error += ")";
++            }
++            if (model_dirs.empty())
++                error += " (sd-server has no --model-dir)";
++            return std::nullopt;
++        }
++
++        // Key with one of the prefixes, or "".
++        inline std::string find_key(const Header& h, const std::vector<std::string>& prefixes, const std::string& name) {
++            for (const auto& p : prefixes)
++                if (h.shapes.count(p + name))
++                    return p + name;
++            return "";
++        }
++
++        inline std::string check_dit(const Header& h) {
++            const std::vector<std::string> prefixes = {"", "model.diffusion_model.", "diffusion_model."};
++            if (!find_key(h, prefixes, "transformer_blocks.0.img_mod.1.weight").empty())
++                return "is a 25xx Qwen-Image model; this sd-server runs Qwen-Image 2.1 (use the 25xx runtime)";
++            const auto img_in = find_key(h, prefixes, "img_in.weight");
++            if (find_key(h, prefixes, "txt_in.text_norm.weight").empty() || img_in.empty() ||
++                find_key(h, prefixes, "transformer_blocks.0.attn.to_q.weight").empty())
++                return "not a Qwen-Image 2.1 diffusion model";
++            if (h.shapes.at(img_in) != std::vector<long long>{4096, 64})
++                return "not a Qwen-Image 2.1 diffusion model (img_in has an unexpected shape)";
++            return "";
++        }
++
++        inline std::string check_text_encoder(const Header& h, bool need_vision) {
++            // 36 layers of 4096, with the q_norm of Qwen3
++            const std::string layer = "layers.35.self_attn.q_proj.weight";
++            for (const auto& [key, shape] : h.shapes) {
++                if (!ends_with(key, layer))
++                    continue;
++                const auto root = key.substr(0, key.size() - layer.size());
++                if (shape != std::vector<long long>{4096, 4096} || h.shapes.count(root + "layers.36.self_attn.q_proj.weight") ||
++                    !h.shapes.count(root + "layers.35.self_attn.q_norm.weight"))
++                    continue;
++                bool vision = false;
++                for (const auto& [name, size] : h.shapes)
++                    vision = vision || name.find("visual.deepstack_merger_list.") != std::string::npos;
++                if (need_vision && !vision)
++                    return "the Qwen3-VL text encoder has no vision weights, which image editing needs";
++                return "";
++            }
++            for (const auto& [key, shape] : h.shapes)
++                if (ends_with(key, "layers.27.self_attn.q_proj.weight") && shape == std::vector<long long>{3584, 3584})
++                    return "is the text encoder of the 25xx models (Qwen2.5-VL 7B); Qwen-Image 2.1 uses qwen3vl_8b";
++            return "not a Qwen3-VL 8B text encoder (Qwen-Image 2.1 uses qwen3vl_8b)";
++        }
++
++        inline std::string check_vae(const Header& h) {
++            const std::vector<std::string> prefixes = {"", "vae.", "first_stage_model."};
++            const auto conv1 = find_key(h, prefixes, "conv1.weight");
++            const auto head  = find_key(h, prefixes, "decoder.head.2.weight");
++            if (!conv1.empty() && h.shapes.at(conv1) == std::vector<long long>{128, 128, 1, 1, 1} && !head.empty() &&
++                !h.shapes.at(head).empty() && h.shapes.at(head)[0] == 4)
++                return "";
++            if (!conv1.empty() && h.shapes.at(conv1) == std::vector<long long>{32, 32, 1, 1, 1})
++                return "is the VAE of the 25xx models; Qwen-Image 2.1 uses qwen_image_2.1_vae";
++            return "not a Qwen-Image 2.1 VAE";
++        }
++
++        // Why a LoRA would change nothing, or "". The attention of Qwen-Image 2.1 is 4096 wide (25xx: 3072).
++        inline std::string check_lora(const Header& h) {
++            bool blocks = false;
++            for (const auto& [key, shape] : h.shapes) {
++                if (key.find("transformer_blocks") == std::string::npos)
++                    continue;
++                blocks = true;
++                if (key.find("to_q") == std::string::npos && key.find("to_out") == std::string::npos)
++                    continue;
++                for (const auto d : shape)
++                    if (d == 3072)
++                        return "is for the 25xx models";
++            }
++            return blocks ? "" : "has no Qwen-Image transformer blocks";
++        }
++
++        inline bool lora_has_text_encoder(const Header& h) {
++            for (const auto& [key, shape] : h.shapes)
++                if (key.find("lora_te") != std::string::npos || key.find("text_encoder") != std::string::npos ||
++                    key.find("text_model") != std::string::npos)
++                    return true;
++            return false;
++        }
++
++        // ---- DGL ------------------------------------------------------------------------------------------
++
++        struct Plan {
++            std::string kind;
++            Sampler sampler;
++            ModelChain model;
++            Cond positive, negative;
++            Latent latent;
++            std::vector<ImageExpr> refs;
++            std::vector<double> sigmas;
++            std::string model_path, text_path, vae_path;
++            std::vector<LoraRef> loras;
++            Options options;
++            std::map<std::string, std::string> input_of_load;  // LoadImage id -> DGL input name
++            std::vector<std::string> input_order;
++            bool use_negative = false;
++            std::string dit_backend;
++        };
++
++        inline std::string tiling_arg(const Options& o) {
++            if (o.vae_tile <= 0)
++                return "";
++            return ", tiling = tiling(tile_size_w = " + std::to_string(o.vae_tile) + ", tile_size_h = " + std::to_string(o.vae_tile) + ")";
++        }
++
++        inline std::string source_var(const std::string& input) {
++            if (input == "image")
++                return "source";
++            if (input == "mask")
++                return "mask_source";
++            return "source" + input.substr(5);  // image2 -> source2
++        }
++
++        // Above this many pixels an image is encoded in tiles as well (1 MP takes about 7 GB of VRAM at once).
++        constexpr double WHOLE_ENCODE_PIXELS = 1.5 * 1048576.0;
++
++        // Writes the image-preparation lines and remembers the variable of every expression.
++        class ImageLines {
++        public:
++            ImageLines(const Plan& plan, std::string& body) : plan_(plan), body_(body) {}
++
++            std::string var(const ImageExpr& expr) {
++                std::string current = source_var(plan_.input_of_load.at(expr.load));
++                ImageExpr prefix{expr.load, expr.file, {}};
++                for (const auto& op : expr.ops) {
++                    prefix.ops.push_back(op);
++                    current = add(prefix.key(), "scale_total_pixels(" + current + ", " + py_float(op.megapixels * 1048576.0) + ", " +
++                                                    std::to_string(op.steps) + ")",
++                                  op.node + " ImageScaleToTotalPixels");
++                }
++                return current;
++            }
++
++            // The image as TextEncodeQwenImage21 resizes it: sides in multiples of 32.
++            std::string reference(const ImageExpr& expr, long long resolution, const std::string& node) {
++                const auto current = var(expr);
++                if (resolution > 0)
++                    return add(expr.key() + "|resolution:" + std::to_string(resolution),
++                               "scale_total_pixels(" + current + ", " + py_float(double(resolution) * double(resolution)) + ", 32)",
++                               node + " TextEncodeQwenImage21 resolution");
++                return expr.fits_32() ? current : fit(expr, node + " TextEncodeQwenImage21");
++            }
++
++            // Sides rounded to multiples of 32.
++            std::string fit(const ImageExpr& expr, const std::string& note) {
++                const auto current = var(expr);
++                return expr.fits_32() ? current : add(expr.key() + "|fit", "fit_32(" + current + ")", note);
++            }
++
++        private:
++            std::string add(const std::string& key, const std::string& call, const std::string& note) {
++                if (auto it = vars_.find(key); it != vars_.end())
++                    return it->second;
++                const auto name = "pixels_" + std::to_string(++count_);
++                body_ += "    " + name + " = " + call + "  # " + note + "\n";
++                vars_[key] = name;
++                return name;
++            }
++
++            const Plan& plan_;
++            std::string& body_;
++            std::map<std::string, std::string> vars_;
++            int count_ = 0;
++        };
++
++        inline std::string helper_functions() {
++            return "fn sqrt_step(estimate, index, value) {\n"
++                   "    return (estimate + value / estimate) / 2\n"
++                   "}\n\n"
++                   "fn positive_sqrt(value) {\n"
++                   "    return fold(tensor::to_list(tensor::arange(0, 40)), value + 1.0, process = sqrt_step, value = value)\n"
++                   "}\n\n"
++                   "# [width, height] with the given area (pixel count), keeping the aspect ratio, rounded to factor\n"
++                   "# (ComfyUI: round(w * scale / factor) * factor)\n"
++                   "fn area_size(width, height, area, factor) {\n"
++                   "    scale = positive_sqrt(area / (width * height * 1.0))\n"
++                   "    return [math::round(width * scale / factor) * factor, math::round(height * scale / factor) * factor]\n"
++                   "}\n\n"
++                   "fn resize(pixels, size) {\n"
++                   "    out = tensor::interpolate(pixels, size = size, mode = \"lanczos\", antialias = true)\n"
++                   "    return tensor::clamp(out, min = 0.0, max = 1.0)\n"
++                   "}\n\n"
++                   "# ImageScaleToTotalPixels (lanczos)\n"
++                   "fn scale_total_pixels(pixels, area, factor) {\n"
++                   "    shape = tensor::shape(pixels)\n"
++                   "    return resize(pixels, area_size(shape[0], shape[1], area, factor))\n"
++                   "}\n\n"
++                   "# sides rounded to multiples of 32 (one latent patch)\n"
++                   "fn fit_32(pixels) {\n"
++                   "    shape = tensor::shape(pixels)\n"
++                   "    w = math::max(1, math::round(shape[0] / 32.0)) * 32\n"
++                   "    h = math::max(1, math::round(shape[1] / 32.0)) * 32\n"
++                   "    return resize(pixels, [w, h])\n"
++                   "}\n\n";
++        }
++
++        inline std::string decode_lines(const Plan& p) {
++            std::string out;
++            for (const auto& input : p.input_order)
++                out += "    " + source_var(input) + " = image::to_f32(image::decode(" + input + ", channels = 3), channels = 3)\n";
++            return out;
++        }
++
++        inline std::string main_args(const Plan& p) {
++            std::string out;
++            for (const auto& input : p.input_order)
++                out += input + ", ";
++            return out + "prompt, negative";
++        }
++
++        inline std::string lora_lines(const Plan& p, const std::string& prefix) {
++            std::string out;
++            for (size_t i = 0; i < p.loras.size(); ++i)
++                out += "    " + prefix + std::to_string(i + 1) + " = apply_lora(" + prefix + std::to_string(i) + ", load_lora(" +
++                       quote(p.loras[i].path) + "),\n                            weight = " + py_float(p.loras[i].weight) +
++                       ", mode = \"merge\")\n";
++            return out;
++        }
++
++        // The start of sampling keeps something of the image (img2img and inpaint).
++        inline bool base_is_encoded(const Plan& p) {
++            return p.latent.pixels && (p.latent.mask || p.sigmas.front() <= 0.9999);
++        }
++
++        // vae_encode takes RGBA; the images are opaque.
++        inline std::string encode_call(const Plan& p, const std::string& pixels, double area) {
++            return "vae_to_dit_latents(vae, vae_encode(vae, image::to_f32(" + pixels + ", channels = 4), rng = encode_rng,\n" +
++                   "                                                  posterior = \"mode\"" +
++                   (area > WHOLE_ENCODE_PIXELS ? tiling_arg(p.options) : "") + "))";
++        }
++
++        // Pixels an image has at most, as far as the workflow says (an unscaled LoadImage can have any size).
++        inline double area_of(const ImageExpr& expr, long long resolution) {
++            if (resolution > 0)
++                return double(resolution) * double(resolution);
++            return expr.ops.empty() ? 1.0e12 : expr.ops.back().megapixels * 1048576.0;
++        }
++
++        inline std::string sigma_list(const std::vector<double>& sigmas) {
++            std::string out;
++            for (size_t i = 0; i < sigmas.size(); ++i)
++                out += (i ? ", " : "") + py_float(sigmas[i]);
++            return out;
++        }
++
++        inline std::string sample_lines(const Plan& p) {
++            std::string out = "    sigmas = tensor::vector([" + sigma_list(p.sigmas) + "])\n";
++            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
++            out += "    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])\n";
++            out += "    latent = sample(start, sigmas, predict = guided, rng = rng, method = \"euler\", eta = 0.0";
++            if (p.latent.mask)
++                out += ",\n                    base = base, denoise_mask = denoise_mask";
++            out += ")\n";
++            out += "    pixels = vae_decode(vae, dit_to_vae_latents(vae, latent)" + tiling_arg(p.options) + ")\n";
++            out += "    return image::encode(pixels, format = \"png\")\n";
++            return out;
++        }
++
++        inline std::string header_lines(const Plan& p) {
++            return "# version: 0.0.0\n"
++                   "# ArQ: built from a ComfyUI workflow by arq_workflow.hpp (kind: " + p.kind + ", sampler node " + p.sampler.node + ").\n"
++                   "# Based on the DGL and the Qwen Image templates of stable-diffusion.cpp (MIT).\n\n";
++        }
++
++        // The loaders. The preload program uses the same lines, so its models are the ones of the jobs.
++        inline std::string load_lines(const Plan& p, const std::string& model) {
++            const auto& o = p.options;
++            std::string body;
++            body += "    " + model + " = load_dit(model_path, family = \"qwen_image_2_1\", backend = " + quote(p.dit_backend) + ",\n";
++            body += "                        params_backend = " + quote(o.params_backend) + ", attn_type = " + quote(o.attention);
++            if (!p.model.prefix_cache)
++                body += ", model_args = \"qwen_image_2_1_prefix_cache=false\"";
++            body += ")\n";
++            return body;
++        }
++
++        inline std::string load_text_vae_lines(const Plan& p) {
++            const auto& o = p.options;
++            return "    text = load_text_encoder(text_path, family = \"qwen_image_2_1\", backend = " + quote(o.device) + ",\n" +
++                   "                             params_backend = " + quote(o.params_backend) + ")\n" +
++                   "    vae = load_vae(vae_path, family = \"qwen_image_2_1\", backend = " + quote(o.device) + ",\n" +
++                   "                   params_backend = " + quote(o.params_backend) + ")\n";
++        }
++
++        inline std::string path_lines(const Plan& p) {
++            return "    model_path = " + quote(p.model_path) + "\n    text_path = " + quote(p.text_path) + "\n    vae_path = " + quote(p.vae_path) + "\n";
++        }
++
++        // Every kind: the template of qwen_edit.render_script_21.
++        inline std::string render(const Plan& p) {
++            std::string prelude;
++            ImageLines images(p, prelude);
++            const auto& latent = p.latent;
++
++            // reference images, resized once for the vision encoder and the VAE
++            struct Reference {
++                std::string pixels, latent;
++                double area;
++            };
++            std::vector<Reference> references;
++            auto refer = [&](const Cond& c) {
++                std::vector<size_t> used;
++                for (const auto& image : c.images) {
++                    const auto name = images.reference(image, c.resolution, c.node);
++                    size_t i        = 0;
++                    while (i < references.size() && references[i].pixels != name)
++                        ++i;
++                    if (i == references.size())
++                        references.push_back({name, "ref_latent" + std::to_string(i + 1), area_of(image, c.resolution)});
++                    used.push_back(i);
++                }
++                return used;
++            };
++            const auto positive = refer(p.positive);
++            const auto negative = p.use_negative ? refer(p.negative) : std::vector<size_t>{};
++
++            std::string size;
++            if (latent.empty) {
++                size = "    out_w = " + std::to_string(latent.width) + "\n    out_h = " + std::to_string(latent.height) + "\n";
++            } else {
++                std::string pixels;
++                if (latent.from_reference)
++                    pixels = references[positive.front()].pixels;
++                else
++                    pixels = images.fit(*latent.pixels, latent.node + " VAEEncode");
++                size = "    out_w = tensor::shape(" + pixels + ")[0]\n    out_h = tensor::shape(" + pixels + ")[1]\n";
++            }
++            std::string base = "    base = tensor::zeros(latent_shape(vae, width = out_w, height = out_h))\n";
++            const bool encoded = base_is_encoded(p);
++            if (encoded) {
++                const auto pixels = images.fit(*latent.pixels, latent.node + " VAEEncode");
++                std::string found;
++                for (const auto& ref : references)
++                    if (ref.pixels == pixels)
++                        found = ref.latent;  // the edit's reference is the image that is inpainted
++                base = "    base = " + (found.empty() ? encode_call(p, pixels, area_of(*latent.pixels, 0)) : found) + "  # " + latent.node +
++                       " VAEEncode\n";
++            }
++            if (latent.mask) {
++                const auto& mask = *latent.mask;
++                const auto mvar  = images.var(mask.image);
++                base += "    # " + mask.node + " ImageToMask -> SetLatentNoiseMask: resized to the latent like ComfyUI (bilinear)\n";
++                base += "    mask_plane = " + mvar + "[:, :, " + std::to_string(mask.channel) + ":" + std::to_string(mask.channel + 1) + "]\n";
++                base += "    latent_dims = tensor::shape(base)\n";
++                base += "    denoise_mask = tensor::interpolate(mask_plane, size = [latent_dims[0], latent_dims[1]], mode = \"bilinear\")\n";
++            }
++
++            std::string body = "var {\n" + path_lines(p) + "    seed = " + std::to_string(p.sampler.seed) + "\n}\n\n";
++            if (!prelude.empty())
++                body += helper_functions();
++            body += "fn main(" + main_args(p) + ") {\n";
++            body += decode_lines(p) + prelude + size + "\n";
++            body += load_lines(p, "model_l0");
++            body += lora_lines(p, "model_l");
++            body += "    model = model_l" + std::to_string(p.loras.size()) + "\n";
++            body += load_text_vae_lines(p) + "\n";
++            if (!references.empty() || encoded)
++                body += "    encode_rng = make_rng(\"cpu\", seed = seed)\n";
++            for (const auto& ref : references)
++                body += "    " + ref.latent + " = " + encode_call(p, ref.pixels, ref.area) + "\n";
++            auto condition = [&](const std::vector<size_t>& used, const std::string& cond, const std::string& predict, const std::string& text) {
++                std::string media, refs;
++                for (size_t i = 0; i < used.size(); ++i) {
++                    media += (i ? ", " : "") + references[used[i]].pixels;
++                    refs += (i ? ", " : "") + references[used[i]].latent;
++                }
++                std::string out = "    " + cond + " = encode_prompt(text, " + text + ", width = out_w, height = out_h";
++                if (!used.empty())
++                    out += ", media = [" + media + "]";
++                out += ")\n    " + predict + " = predictor(model, " + cond;
++                if (!used.empty())
++                    out += ", ref_latents = [" + refs + "], ref_index_mode = \"increase\"";
++                return out + ")\n";
++            };
++            body += condition(positive, "positive", "pos", "prompt");
++            if (p.use_negative) {
++                body += condition(negative, "neg_cond", "neg", "negative");
++                body += "    guided = cfg(pos, neg, scale = " + py_float(p.sampler.cfg) + ")\n\n";
++            } else {
++                body += "    guided = pos\n\n";
++            }
++            body += base + sample_lines(p) + "}\n";
++            return header_lines(p) + body;
++        }
++
++        // The workflow's models loaded with the same arguments as its job, so the job finds them cached,
++        // and read into RAM by arq::preload (DiT first: every step uses it). No LoRA: merges need a run.
++        inline std::string render_preload(const Plan& p) {
++            return "# version: 0.0.0\n"
++                   "# ArQ: reads the weights of a workflow into RAM before its first job (arq_workflow.hpp, kind: " + p.kind + ").\n\n" +
++                   "var {\n" + path_lines(p) + "}\n\nfn main() {\n" + load_lines(p, "model") + load_text_vae_lines(p) +
++                   "    return arq::preload(model = model, vae = vae, text = text)\n}\n";
++        }
++    }  // namespace detail
++
++    inline Options parse_options(const json& j) {
++        Options o;
++        if (j.is_null())
++            return o;
++        if (!j.is_object())
++            throw Rejected({{"", "", "", "options must be an object"}});
++        auto bad = [](const std::string& reason) { return Rejected({{"", "", "", "options: " + reason}}); };
++        for (auto it = j.begin(); it != j.end(); ++it) {
++            const auto& k = it.key();
++            const auto& v = it.value();
++            if (k == "vae_tile") {
++                if (!v.is_number_integer() || v.get<long long>() < 0 || v.get<long long>() > 4096)
++                    throw bad("vae_tile must be an integer from 0 to 4096");
++                o.vae_tile = v.get<int>();
++            } else if (k == "ref_megapixels") {
++                if (!v.is_number() || !(v.get<double>() > 0.0) || v.get<double>() > 16.0)
++                    throw bad("ref_megapixels must be a number above 0 and at most 16");
++                // Accepted for the callers of the 25xx runtime. Here the reference has the size of the workflow.
++            } else if (k == "multi_gpu" || k == "device" || k == "device2" || k == "params_backend" || k == "attention") {
++                if (!v.is_string())
++                    throw bad(k + " must be a string");
++                const auto s = v.get<std::string>();
++                if (k == "multi_gpu")
++                    o.multi_gpu = s;
++                else if (k == "device")
++                    o.device = s;
++                else if (k == "device2")
++                    o.device2 = s;
++                else if (k == "params_backend")
++                    o.params_backend = s;
++                else {
++                    if (s != "auto" && s != "flash" && s != "off")
++                        throw bad("attention must be auto, flash or off");
++                    o.attention = s;
++                }
++            } else {
++                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention)");
++            }
++        }
++        return o;
++    }
++
++    // Build the DGL for `workflow`. `values` may override prompt, negative, seed, steps, cfg and denoise.
++    // `model_dirs` are the folders given to sd-server with --model-dir.
++    inline Result build(const json& workflow, const json& values, const Options& options, const std::vector<std::string>& model_dirs) {
++        using namespace detail;
++        const Graph g(workflow);
++        const Reader r(g);
++
++        // the save node and the image it saves
++        std::vector<std::string> saves, previews;
++        for (const auto& id : g.ids()) {
++            const auto cls = g.cls(id);
++            if (cls == "PreviewImage")
++                previews.push_back(id);
++            else if (save_nodes().count(cls))
++                saves.push_back(id);
++        }
++        if (saves.empty())
++            saves = previews;
++        if (saves.empty())
++            throw Rejected({{"", "", "", "the workflow has no save node (SaveImage, Image Saver Simple, ...)"}});
++        if (saves.size() > 1) {
++            std::vector<Problem> problems;
++            for (const auto& id : saves)
++                problems.push_back(g.problem(id, "more than one save node; ArQ makes one image per workflow"));
++            throw Rejected(problems);
++        }
++        const auto save  = saves.front();
++        const auto start = g.need_link(save, "images");
++        check_known(r, start);
++
++        const auto decode = r.follow(start);
++        if (g.cls(decode.node) != "VAEDecode")
++            g.reject(decode.node, "the saved image must come from VAEDecode");
++        const auto decode_vae = walk_vae(r, g.need_link(decode.node, "vae"));
++
++        Plan p;
++        p.options = options;
++        p.sampler = read_sampler(r, r.follow(g.need_link(decode.node, "samples")));
++        p.model    = walk_model(r, p.sampler.model);
++        p.positive = walk_cond(r, p.sampler.positive);
++        p.negative = p.sampler.negative ? walk_cond(r, *p.sampler.negative) : Cond{p.positive.node, "", p.positive.clip, std::nullopt, {}, 0};
++        p.latent   = walk_latent(r, p.sampler.latent);
++        auto& s    = p.sampler;
++
++        // overrides from the request
++        if (!values.is_null()) {
++            if (!values.is_object())
++                throw Rejected({{"", "", "", "values must be an object"}});
++            for (auto it = values.begin(); it != values.end(); ++it) {
++                const auto& k = it.key();
++                const auto& v = it.value();
++                auto bad      = [&](const std::string& what) { return Rejected({{"", "", "", "values: " + k + " " + what}}); };
++                if (k == "prompt" || k == "negative") {
++                    if (!v.is_string())
++                        throw bad("must be a string");
++                    (k == "prompt" ? p.positive : p.negative).prompt = v.get<std::string>();
++                } else if (k == "seed") {
++                    if (!v.is_number_integer())
++                        throw bad("must be an integer");
++                    s.seed = v.get<long long>();
++                } else if (k == "steps") {
++                    if (!v.is_number_integer() || v.get<long long>() < 1 || v.get<long long>() > 1000)
++                        throw bad("must be an integer from 1 to 1000");
++                    if (s.sigmas_node.empty())
++                        s.steps = v.get<long long>();
++                    else if (v.get<long long>() != s.steps && !values.contains("sigmas"))
++                        throw bad("does not fit the workflow's ManualSigmas (" + std::to_string(s.steps) + " steps); pass sigmas instead");
++                } else if (k == "sigmas") {
++                    s.sigmas.clear();
++                    if (!v.is_array())
++                        throw bad("must be a list of numbers");
++                    for (const auto& item : v) {
++                        if (!item.is_number())
++                            throw bad("must be a list of numbers");
++                        s.sigmas.push_back(item.get<double>());
++                    }
++                    if (const auto reason = check_sigmas(s.sigmas); !reason.empty())
++                        throw bad(reason);
++                } else if (k == "cfg") {
++                    if (!v.is_number() || !(v.get<double>() > 0.0) || v.get<double>() > 100.0)
++                        throw bad("must be a number above 0 and at most 100");
++                    s.cfg = v.get<double>();
++                } else if (k == "denoise") {
++                    if (!v.is_number() || !(v.get<double>() > 0.0) || v.get<double>() > 1.0)
++                        throw bad("must be a number above 0 and at most 1");
++                    s.denoise = v.get<double>();
++                } else {
++                    throw bad("is not a known value (known: prompt, negative, seed, steps, cfg, denoise, sigmas)");
++                }
++            }
++        }
++
++        // the pieces must fit together
++        if (s.seed < 0)
++            g.reject(s.node, "seed " + std::to_string(s.seed) +
++                                 " is negative; sd.cpp needs 0 or more (set it in the workflow or pass values.seed)");
++        if (!s.sigmas.empty()) {
++            s.scheduler = "manual";
++            s.steps     = static_cast<long long>(s.sigmas.size()) - 1;
++        }
++        if (!(p.positive.clip == p.negative.clip))
++            g.reject(p.negative.node, "the positive and negative prompts use different text encoders");
++        std::vector<std::pair<std::string, LoaderRef>> vaes = {{decode.node, decode_vae}};
++        if (p.latent.vae)
++            vaes.push_back({p.latent.node, *p.latent.vae});
++        for (const auto* c : {&p.positive, &p.negative})
++            if (c->vae)
++                vaes.push_back({c->node, *c->vae});
++        for (const auto& [node, vae] : vaes)
++            if (!(vae == decode_vae))
++                g.reject(node, "uses a different VAE than VAEDecode (" + vae.name + " vs " + decode_vae.name + ")");
++        p.use_negative = s.cfg != 1.0 && s.negative;
++        p.sigmas       = !s.sigmas.empty() ? s.sigmas : denoise_sigmas(int(s.steps), p.model.shift, s.denoise);
++        p.refs         = p.positive.images;
++        if (p.use_negative)
++            for (const auto& image : p.negative.images) {
++                const bool known = std::any_of(p.refs.begin(), p.refs.end(), [&](const auto& ref) { return ref.key() == image.key(); });
++                if (!known)
++                    g.reject(p.negative.node, "the negative prompt must use the same images as the positive prompt");
++            }
++        std::vector<std::string> warnings = p.model.warnings;
++        if (p.latent.empty) {
++            auto fit   = [](long long side) { return std::max(32LL, (side + 16) / 32 * 32); };
++            const auto w = fit(p.latent.width), h = fit(p.latent.height);
++            if (w != p.latent.width || h != p.latent.height)
++                warnings.push_back("node " + p.latent.node + ": the size " + std::to_string(p.latent.width) + "x" + std::to_string(p.latent.height) +
++                                   " is rounded to multiples of 32 (" + std::to_string(w) + "x" + std::to_string(h) + ")");
++            p.latent.width  = w;
++            p.latent.height = h;
++        }
++
++        p.kind = p.latent.mask ? "inpaint" : !p.refs.empty() ? "edit" : p.latent.pixels ? "i2i" : "t2i";
++
++        // DGL inputs: the image that sets the size first, then the other references, then the mask
++        auto add_input = [&](const ImageExpr& e, const std::string& wanted) {
++            if (p.input_of_load.count(e.load))
++                return;
++            std::string name = wanted;
++            if (name.empty()) {
++                int n = 1;
++                for (const auto& in : p.input_order)
++                    if (starts_with(in, "image"))
++                        ++n;
++                name = n == 1 ? "image" : "image" + std::to_string(n);
++            }
++            p.input_of_load[e.load] = name;
++            p.input_order.push_back(name);
++        };
++        if (p.latent.pixels)
++            add_input(*p.latent.pixels, "");
++        for (const auto& ref : p.refs)
++            add_input(ref, "");
++        if (p.latent.mask)
++            add_input(p.latent.mask->image, "mask");
++        // keep "image" first in the argument list
++        std::stable_sort(p.input_order.begin(), p.input_order.end(), [](const std::string& a, const std::string& b) {
++            auto rank = [](const std::string& n) { return n == "mask" ? 99 : n == "image" ? 0 : std::stoi(n.substr(5)); };
++            return rank(a) < rank(b);
++        });
++
++        // models
++        std::vector<Problem> problems;
++        auto locate = [&](const LoaderRef& ref) -> std::optional<std::string> {
++            std::string error;
++            auto path = find_model(model_dirs, ref.input, ref.name, error);
++            if (!path)
++                problems.push_back(g.problem(ref.node, ref.input + " " + ref.name + ": " + error));
++            return path;
++        };
++        auto header_of = [&](const LoaderRef& ref, const std::string& path) -> std::optional<Header> {
++            std::string error;
++            auto h = read_header(path, error);
++            if (!h)
++                problems.push_back(g.problem(ref.node, ref.input + " " + ref.name + ": " + error));
++            return h;
++        };
++        auto check = [&](const LoaderRef& ref, const std::string& path, const std::string& what) {
++            auto h = header_of(ref, path);
++            if (!h)
++                return;
++            std::string reason = what == "dit" ? check_dit(*h) : what == "text" ? check_text_encoder(*h, !p.refs.empty()) : check_vae(*h);
++            if (!reason.empty())
++                problems.push_back(g.problem(ref.node, ref.input + " " + ref.name + ": " + reason));
++        };
++        const auto dit_path  = locate(p.model.dit);
++        const auto text_path = p.positive.clip == p.model.dit ? dit_path : locate(p.positive.clip);
++        const auto vae_path  = decode_vae == p.model.dit ? dit_path : decode_vae == p.positive.clip ? text_path : locate(decode_vae);
++        if (dit_path)
++            check(p.model.dit, *dit_path, "dit");
++        if (text_path)
++            check(p.positive.clip, *text_path, "text");
++        if (vae_path)
++            check(decode_vae, *vae_path, "vae");
++        for (auto lora : p.model.loras) {
++            if (lora.weight == 0.0)
++                continue;
++            std::string error;
++            auto path = find_model(model_dirs, "lora_name", lora.name, error);
++            if (!path) {
++                problems.push_back(g.problem(lora.node, "lora " + lora.name + ": " + error));
++                continue;
++            }
++            auto h = read_safetensors(std::filesystem::u8path(*path), error);
++            if (!h) {
++                problems.push_back(g.problem(lora.node, "lora " + lora.name + ": " + error));
++                continue;
++            }
++            if (const auto reason = check_lora(*h); !reason.empty()) {
++                warnings.push_back("node " + lora.node + ": LoRA " + lora.name + " " + reason + ", so it is skipped");
++                continue;
++            }
++            if (lora_has_text_encoder(*h))
++                warnings.push_back("node " + lora.node + ": the text-encoder part of LoRA " + lora.name + " is not applied");
++            lora.path = *path;
++            p.loras.push_back(lora);
++        }
++        if (!problems.empty())
++            throw Rejected(problems);
++        p.model_path = *dit_path;
++        p.text_path  = *text_path;
++        p.vae_path   = *vae_path;
++
++        // devices
++        const auto& o = options;
++        p.dit_backend = o.device;
++        if (o.multi_gpu == "layer") {
++            if (o.device2.empty())
++                throw Rejected({{"", "", "", "options: multi_gpu = layer needs device2"}});
++            p.dit_backend = o.device + "&" + o.device2;
++        } else if (o.multi_gpu == "cfg") {
++            throw Rejected({{"", "", "", "options: multi_gpu = cfg is not supported for Qwen-Image 2.1"}});
++        } else if (o.multi_gpu != "none") {
++            throw Rejected({{"", "", "", "options: multi_gpu must be none or layer"}});
++        }
++
++        Result result;
++        result.kind     = p.kind;
++        result.source   = render(p);
++        result.preload  = render_preload(p);
++        result.strings  = {{"prompt", p.positive.prompt}, {"negative", p.negative.prompt}};
++        for (const auto& name : p.input_order)
++            for (const auto& [load, input] : p.input_of_load)
++                if (input == name)
++                    result.images.push_back({name, load, r.text(load, "image")});
++        result.warnings = warnings;
++
++        json loras = json::array();
++        for (const auto& lora : p.loras)
++            loras.push_back({{"node", lora.node}, {"name", lora.name}, {"weight", lora.weight}, {"path", lora.path}});
++        json images = json::array();
++        for (const auto& im : result.images)
++            images.push_back({{"input", im.name}, {"node", im.node}, {"file", im.file}});
++        result.values = {
++            {"kind", p.kind},
++            {"sampler_node", s.node},
++            {"sampler", s.cls + " " + s.sampler_name},
++            {"scheduler", s.scheduler},
++            {"seed", s.seed},
++            {"steps", s.steps},
++            {"cfg", s.cfg},
++            {"denoise", s.denoise},
++            {"shift", p.model.shift ? json(*p.model.shift) : json(FLUX_MU)},
++            {"prefix_cache", p.model.prefix_cache},
++            {"model", p.model_path},
++            {"text_encoder", p.text_path},
++            {"vae", p.vae_path},
++            {"loras", loras},
++            {"references", p.refs.size()},
++            {"mask", p.latent.mask.has_value()},
++            {"images", images},
++            {"sigmas", p.sigmas},
++        };
++        if (p.latent.empty)
++            result.values["size"] = {p.latent.width, p.latent.height};
++        return result;
++    }
++}  // namespace arq::workflow
++
++#ifdef ARQ_WORKFLOW_CLI
++#include <iostream>
++#include <iterator>
++
++// Test driver: reads {"workflow", "values", "options", "model_dirs"} on stdin, writes the result as JSON.
++int main() {
++    using namespace arq::workflow;
++    json out;
++    try {
++        const std::string text((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
++        const auto request = json::parse(text);
++        const auto options = parse_options(request.value("options", json(nullptr)));
++        const auto dirs    = request.value("model_dirs", std::vector<std::string>{});
++        const auto result  = build(request.at("workflow"), request.value("values", json(nullptr)), options, dirs);
++        json strings       = json::object();
++        for (const auto& [name, value] : result.strings)
++            strings[name] = value;
++        json images = json::array();
++        for (const auto& im : result.images)
++            images.push_back({{"name", im.name}, {"node", im.node}, {"file", im.file}});
++        out = {{"ok", true}, {"kind", result.kind}, {"source", result.source}, {"preload", result.preload}, {"strings", strings},
++               {"images", images}, {"values", result.values}, {"warnings", result.warnings}};
++    } catch (const Rejected& error) {
++        out = {{"ok", false}, {"error", error.what()}, {"problems", error.to_json()}};
++    } catch (const std::exception& error) {
++        out = {{"ok", false}, {"error", std::string("bad request: ") + error.what()}, {"problems", json::array()}};
++    }
++    std::cout << out.dump(1, ' ', false, json::error_handler_t::replace) << "\n";
++    return 0;
++}
++#endif
++
++#endif  // ARQ_WORKFLOW_HPP
+diff --git a/examples/server/main.cpp b/examples/server/main.cpp
+index 040adbe..9e37cd5 100644
+--- a/examples/server/main.cpp
++++ b/examples/server/main.cpp
+@@ -403,6 +403,8 @@ int main(int argc, const char** argv) {
+             LOG_WARN("cannot track %s, it will not be removed on exit", bind_host.c_str());
+         }
+         LOG_INFO("listening on: %s\n", listen_address.c_str());
++        if (!svr_params.arq_preload.empty())
++            enqueue_arq_preload(runtime, svr_params.arq_preload);
+         svr.listen_after_bind();
+         if (socket_cleanup) {
+             remove_bound_unix_socket();
+diff --git a/examples/server/routes.h b/examples/server/routes.h
+index 01c8de1..1d5086c 100644
+--- a/examples/server/routes.h
++++ b/examples/server/routes.h
+@@ -11,6 +11,7 @@ void register_openai_api_endpoints(httplib::Server& svr, ServerRuntime& rt);
+ void register_sdapi_endpoints(httplib::Server& svr, ServerRuntime& rt);
+ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt);
+ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& rt);
++void enqueue_arq_preload(ServerRuntime& rt, const std::string& path);
+ void register_model_endpoints(httplib::Server& svr, ServerRuntime& rt);
+ 
+ class RuntimeRoutes {
+diff --git a/examples/server/routes_dgl.cpp b/examples/server/routes_dgl.cpp
+index c1c3483..f924829 100644
+--- a/examples/server/routes_dgl.cpp
++++ b/examples/server/routes_dgl.cpp
+@@ -1,7 +1,9 @@
+ #include "routes.h"
+ 
+ #include <algorithm>
++#include <filesystem>
+ #include <fstream>
++#include <iterator>
+ #include <stdexcept>
+ #include <string_view>
+ 
+@@ -10,6 +12,7 @@
+ #include <cwctype>
+ #endif
+ 
++#include "arq_workflow.hpp"
+ #include "async_jobs.h"
+ #include "common/common.h"
+ #include "common/options.h"
+@@ -208,7 +211,169 @@ static std::vector<DglJobInput> parse_dgl_inputs(const json& inputs) {
+     return parsed;
+ }
+ 
++// Check a DGL job with its inputs and queue it. `extra` is added to the 202 response.
++static void enqueue_dgl_job(ServerRuntime& runtime, const Request& req, Response& res, std::shared_ptr<AsyncGenerationJob> job,
++                            const json& extra) {
++    const auto bindings = dgl_input_bindings(job->dgl_inputs);
++    const auto status   = sd_dgl_check_inputs(job->dgl_source.c_str(), bindings.data(), bindings.size());
++    if (status != SD_STATUS_OK) {
++        send_error(res, status == SD_STATUS_OUT_OF_MEMORY ? 500 : 400, sd_dgl_error());
++        return;
++    }
++    job->kind               = AsyncJobKind::Dgl;
++    job->dgl_allow_download = request_allows_download(runtime, req);
++    if (job->dgl_allow_download && runtime.models->dgl_auto_download) {
++        try {
++            job->download_reservation = runtime.models->dgl_model_sources->reserve(job->dgl_source);
++        } catch (const DGLModelSourceConflict& error) {
++            send_error(res, 409, error.what());
++            return;
++        } catch (const std::runtime_error& error) {
++            send_error(res, 400, error.what());
++            return;
++        }
++    }
++    auto& manager = *runtime.async_job_manager;
++    {
++        std::lock_guard<std::mutex> lock(manager.mutex);
++        purge_expired_jobs(manager);
++        if (count_pending_jobs(manager) >= manager.max_pending_jobs) {
++            send_error(res, 429, "Job queue is full");
++            return;
++        }
++        job->id = make_async_job_id(manager);
++        manager.jobs.emplace(job->id, job);
++        manager.queue.push_back(job->id);
++        auto response        = make_async_job_json(manager, *job);
++        response["poll_url"] = "/sdcpp/v1/jobs/" + job->id;
++        for (auto it = extra.begin(); it != extra.end(); ++it)
++            response[it.key()] = it.value();
++        send_json(res, 202, response);
++    }
++    manager.cv.notify_one();
++}
++
++// ArQ: run a ComfyUI workflow (API format) of the Qwen-Image 2.1 family. arq_workflow.hpp recognizes its shape and
++// fills an ArQ DGL template; the job then runs like /sdcpp/v1/dgl/jobs. Body:
++//   {"workflow": {...}, "images": {"<LoadImage id | file name | input name>": "<base64>"},
++//    "values": {"prompt", "negative", "seed", "steps", "cfg", "denoise"}, "options": {...}, "dry_run": false}
++// With dry_run the DGL is returned (200) and nothing runs. Unsupported workflows get 400 with the nodes named.
++static void handle_arq_workflow(ServerRuntime& runtime, const httplib::Request& req, httplib::Response& res) {
++    const auto body = json::parse(req.body);
++    if (!body.is_object() || !body.contains("workflow")) {
++        send_error(res, 400, "Expected an object with a workflow in ComfyUI API format");
++        return;
++    }
++    for (auto it = body.begin(); it != body.end(); ++it)
++        if (it.key() != "workflow" && it.key() != "images" && it.key() != "values" && it.key() != "options" && it.key() != "dry_run") {
++            send_error(res, 400, "Unknown field '" + it.key() + "' (known: workflow, images, values, options, dry_run)");
++            return;
++        }
++    arq::workflow::Result built;
++    try {
++        const auto options = arq::workflow::parse_options(body.contains("options") ? body.at("options") : json());
++        built = arq::workflow::build(body.at("workflow"), body.contains("values") ? body.at("values") : json(), options,
++                                     runtime.svr_params->model_dirs);
++    } catch (const arq::workflow::Rejected& error) {
++        res.status = 400;
++        res.set_content(json({{"error", error.what()}, {"problems", error.to_json()}}).dump(-1, ' ', false, json::error_handler_t::replace),
++                        "application/json");
++        return;
++    }
++    const bool dry_run = body.contains("dry_run") && body.at("dry_run").get<bool>();
++    const json images  = body.contains("images") ? body.at("images") : json::object();
++    if (!images.is_object()) {
++        send_error(res, 400, "Expected images to be an object of base64 strings");
++        return;
++    }
++    std::vector<DglJobInput> inputs;
++    for (const auto& [name, text] : built.strings) {
++        if (text.find('\0') != std::string::npos) {
++            send_error(res, 400, "The " + name + " text contains a NUL byte");
++            return;
++        }
++        inputs.push_back({name, text});
++    }
++    json bound   = json::object();
++    json missing = json::array();
++    for (const auto& image : built.images) {
++        std::string key;
++        for (const auto& candidate : {image.node, image.file, image.name})
++            if (key.empty() && images.contains(candidate))
++                key = candidate;
++        if (key.empty()) {
++            missing.push_back({{"input", image.name}, {"node", image.node}, {"file", image.file}});
++            continue;
++        }
++        std::vector<uint8_t> bytes;
++        if (!images.at(key).is_string() || !decode_base64_bytes_strict(images.at(key).get<std::string>(), bytes)) {
++            send_error(res, 400, "Image '" + key + "' must be a base64 string");
++            return;
++        }
++        bound[image.name] = {{"node", image.node}, {"file", image.file}, {"key", key}, {"bytes", bytes.size()}};
++        inputs.push_back({image.name, std::move(bytes)});
++    }
++    json info = {{"kind", built.kind}, {"values", built.values}, {"warnings", built.warnings}, {"images", bound}};
++    if (dry_run) {
++        info["source"]         = built.source;
++        info["missing_images"] = missing;
++        if (missing.empty()) {
++            const auto bindings = dgl_input_bindings(inputs);
++            const auto status   = sd_dgl_check_inputs(built.source.c_str(), bindings.data(), bindings.size());
++            info["check"]       = status == SD_STATUS_OK ? json("ok") : json(sd_dgl_error());
++        }
++        res.status = 200;
++        res.set_content(info.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
++        return;
++    }
++    if (!missing.empty()) {
++        res.status = 400;
++        res.set_content(json({{"error", "Images are missing for LoadImage nodes (key them by node id, file name or input name)"},
++                              {"missing_images", missing}})
++                            .dump(-1, ' ', false, json::error_handler_t::replace),
++                        "application/json");
++        return;
++    }
++    auto job        = std::make_shared<AsyncGenerationJob>();
++    job->dgl_source = std::move(built.source);
++    job->dgl_inputs = std::move(inputs);
++    enqueue_dgl_job(runtime, req, res, std::move(job), info);
++}
++
++// ArQ: sd-server --arq-preload <file>. The file holds the body of /arq/v1/workflow; the models of
++// that workflow are read into RAM by the first job, up to --max-ram, before any request waits.
++void enqueue_arq_preload(ServerRuntime& runtime, const std::string& path) {
++    std::string source;
++    try {
++        std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
++        if (!file)
++            throw std::runtime_error("cannot open the file");
++        const auto body    = json::parse(std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()));
++        const auto options = arq::workflow::parse_options(body.contains("options") ? body.at("options") : json());
++        source = arq::workflow::build(body.at("workflow"), body.contains("values") ? body.at("values") : json(), options,
++                                      runtime.svr_params->model_dirs)
++                     .preload;
++    } catch (const std::exception& error) {
++        LOG_WARN("ArQ preload skipped (%s): %s", path.c_str(), error.what());
++        return;
++    }
++    auto job        = std::make_shared<AsyncGenerationJob>();
++    job->kind       = AsyncJobKind::Dgl;
++    job->dgl_source = std::move(source);
++    auto& manager   = *runtime.async_job_manager;
++    {
++        std::lock_guard<std::mutex> lock(manager.mutex);
++        job->id = make_async_job_id(manager);
++        manager.jobs.emplace(job->id, job);
++        manager.queue.push_back(job->id);
++    }
++    manager.cv.notify_one();
++    LOG_INFO("ArQ preload queued as job %s (%s)", job->id.c_str(), path.c_str());
++}
++
+ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
++    svr.Post("/arq/v1/workflow", with_dgl_errors([&runtime](const Request& req, Response& res) { handle_arq_workflow(runtime, req, res); }));
++
+     svr.Get("/sdcpp/v1/dgl/templates", with_dgl_errors([](const Request&, Response& res) {
+                 auto templates = json::array();
+                 for (const auto& entry : k_builtin_dgl_templates) {
+@@ -324,46 +489,12 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
+                      send_error(res, 400, error.what());
+                      return;
+                  }
+-                 const auto bindings = dgl_input_bindings(inputs);
+-                 const auto status   = sd_dgl_check_inputs(source.c_str(), bindings.data(), bindings.size());
+-                 if (status != SD_STATUS_OK) {
+-                     send_error(res, status == SD_STATUS_OUT_OF_MEMORY ? 500 : 400, sd_dgl_error());
+-                     return;
+-                 }
+                  auto job                  = std::make_shared<AsyncGenerationJob>();
+-                 job->kind                 = AsyncJobKind::Dgl;
+                  job->dgl_source           = std::move(source);
+                  job->dgl_inputs           = std::move(inputs);
+                  job->dgl_preview_mode     = std::move(preview_mode);
+                  job->dgl_preview_interval = preview_interval;
+-                 job->dgl_allow_download   = request_allows_download(runtime, req);
+-                 if (job->dgl_allow_download && runtime.models->dgl_auto_download) {
+-                     try {
+-                         job->download_reservation = runtime.models->dgl_model_sources->reserve(job->dgl_source);
+-                     } catch (const DGLModelSourceConflict& error) {
+-                         send_error(res, 409, error.what());
+-                         return;
+-                     } catch (const std::runtime_error& error) {
+-                         send_error(res, 400, error.what());
+-                         return;
+-                     }
+-                 }
+-                 auto& manager = *runtime.async_job_manager;
+-                 {
+-                     std::lock_guard<std::mutex> lock(manager.mutex);
+-                     purge_expired_jobs(manager);
+-                     if (count_pending_jobs(manager) >= manager.max_pending_jobs) {
+-                         send_error(res, 429, "Job queue is full");
+-                         return;
+-                     }
+-                     job->id = make_async_job_id(manager);
+-                     manager.jobs.emplace(job->id, job);
+-                     manager.queue.push_back(job->id);
+-                     auto response        = make_async_job_json(manager, *job);
+-                     response["poll_url"] = "/sdcpp/v1/jobs/" + job->id;
+-                     send_json(res, 202, response);
+-                 }
+-                 manager.cv.notify_one();
++                 enqueue_dgl_job(runtime, req, res, std::move(job), json::object());
+              }));
+     svr.Post("/sdcpp/v1/dgl/models/check", with_dgl_errors([&runtime](const Request& req, Response& res) {
+                  std::string source;
+diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
+index e4ede86..b18b7fe 100644
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -302,6 +302,14 @@ ArgOptions SDSvrParams::get_options() {
+          [this](int argc, const char** argv, int index) {
+              return parse_weight_ttl(argc, argv, index, weight_residency_ttl);
+          }},
++        {"", "--arq-preload",
++         "ArQ: JSON body of /arq/v1/workflow whose model weights are read into RAM (up to --max-ram) before the first job",
++         [this](int argc, const char** argv, int index) {
++             if (++index >= argc || argv[index][0] == '\0')
++                 return -1;
++             arq_preload = argv_to_utf8(index, argv);
++             return 1;
++         }},
+         {"", "--model-dir", "model root; repeat to search multiple directories (default: models)",
+          [this](int argc, const char** argv, int index) {
+              if (++index >= argc || argv[index][0] == '\0')
+@@ -366,6 +374,7 @@ std::string SDSvrParams::to_string() const {
+         << "  max_pending_jobs: " << max_pending_jobs << ",\n"
+         << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
+         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
++        << "  arq_preload: \"" << arq_preload << "\",\n"
+         << "  serve_html_path: \"" << serve_html_path << "\",\n"
+         << "  dgl_dir: \"" << dgl_dir << "\",\n"
+         << "  api_keys: " << api_keys.size() << ",\n"
+diff --git a/examples/server/runtime.h b/examples/server/runtime.h
+index b5201a7..b3eb121 100644
+--- a/examples/server/runtime.h
++++ b/examples/server/runtime.h
+@@ -32,6 +32,7 @@ struct SDSvrParams {
+     std::string dgl_dir = "dgl";
+     bool media_view = true;
+     std::vector<std::string> model_dirs;
++    std::string arq_preload;
+     DGLModelSourceOptions download;
+     std::string output_dir;
+     std::vector<std::string> api_keys;
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 1c44e9c..3d85887 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -7,6 +7,7 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ #include "core/ggml_compat.h"
+ #include "core/ggml_extend_backend.h"
+@@ -25,6 +26,19 @@ namespace sd {
+         }
+     };
+ 
++    // ArQ: a SYCL backend caches the scratch of its operators (several GiB after a VAE run) outside
++    // of the memory budget. Give it back with the compute buffer.
++    static void arq_release_scratch(ggml_backend_t backend) {
++        auto device = ggml_backend_get_device(backend);
++        auto reg    = device ? ggml_backend_dev_backend_reg(device) : nullptr;
++        if (reg == nullptr)
++            return;
++        using release_t = void (*)(ggml_backend_t);
++        if (auto release = reinterpret_cast<release_t>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_release_idle_pools")))
++            release(backend);
++    }
++
+     struct ComputeWorkspace::MeasurementScheduler {
+         ggml_backend_sched_t scheduler;
+         size_t capacity;
+@@ -402,6 +416,10 @@ namespace sd {
+                             ggml_backend_buft_is_host(buft) ? "RAM" : "VRAM",
+                             ggml_backend_name(backend));
+             }
++            // ArQ: the backends whose scratch pools are given back below.
++            std::vector<ggml_backend_t> arq_backends;
++            for (int i = 0; i < n_backends; ++i)
++                arq_backends.push_back(ggml_backend_sched_get_backend(scheduler_, i));
+             // A failed synchronization leaves the remaining allocations owned
+             // by the scheduler. Keep them accounted for and retry before reuse.
+             try {
+@@ -416,6 +434,8 @@ namespace sd {
+                 return false;
+             }
+             scheduler_ = nullptr;
++            for (auto backend : arq_backends)
++                arq_release_scratch(backend);
+         }
+         peak_scheduler_bytes_.clear();
+         return true;
+diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+index f586207..3623ccf 100644
+--- a/src/dgl/bindings/registration.cpp
++++ b/src/dgl/bindings/registration.cpp
+@@ -1,5 +1,6 @@
+ #include "dgl/bindings/registration.h"
+ 
++#include <chrono>
+ #include <climits>
+ #include <limits>
+ 
+@@ -30,6 +31,9 @@
+ #include "dgl/bindings/video_windows.h"
+ 
+ #include "dgl/bindings/conversion.h"
++#include "dgl/context.h"
++#include "dgl/executor.h"
++#include "dgl/model_value.h"
+ #include "model_definition.h"
+ #include "runtime/denoiser.hpp"
+ 
+@@ -438,6 +442,32 @@ namespace sd::dgl {
+         return model_loader(module, std::move(args), {ObjectKind<T>::value}, load);
+     }
+ 
++    // ArQ: reads the weights of loaded models into RAM now, in the order given, up to max_ram.
++    // sd-server --arq-preload runs this before the first job; what does not fit loads on use.
++    static Value arq_preload(Values& args, RunState& run) {
++        using Clock        = std::chrono::steady_clock;
++        auto& manager      = *run.context.models;
++        auto mib           = [](size_t bytes) { return bytes / (1024.0 * 1024.0); };
++        auto seconds       = [](Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); };
++        const auto start   = Clock::now();
++        const auto before  = manager.arq_host_weight_bytes();
++        for (const char* name : {"model", "vae", "text"}) {
++            if (!args.count(name))
++                continue;
++            auto& model       = model_from_value(args.at(name));
++            const auto began  = Clock::now();
++            const auto loaded = manager.arq_host_weight_bytes();
++            if (!model.finish_initialization() || !model.model_weights->load_all_params_eagerly())
++                throw std::runtime_error(std::string("arq::preload cannot read the weights of ") + name);
++            const auto after = manager.arq_host_weight_bytes();
++            LOG_INFO("ArQ preload: %s read %.0f MiB in %.2f s", name, mib(after > loaded ? after - loaded : 0), seconds(began));
++        }
++        const auto held = manager.arq_host_weight_bytes();
++        LOG_INFO("ArQ preload: read %.0f MiB in %.2f s; weights hold %.0f MiB of RAM (max_ram %.0f MiB)",
++                 mib(held > before ? held - before : 0), seconds(start), mib(held), mib(manager.max_ram()));
++        return Value::literal(double(held));
++    }
++
+     static void register_lora_operations(Registry& registry) {
+         registry["load_lora"]  = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
+         registry["load_loras"] = make_resource_operation({list_argument("paths", Kind::String)}, {{Kind::List, Kind::Lora}}, load_loras);
+@@ -465,6 +495,8 @@ namespace sd::dgl {
+         const auto family      = choice("family", std::move(family_ids), "auto");
+         const auto family_from = model_path("family_from", false);
+         register_lora_operations(registry);
++        registry["arq::preload"] = make_operation({optional("model", Kind::Model), optional("vae", Kind::Model), optional("text", Kind::Model)},
++                                                  {Kind::Number}, arq_preload);
+ 
+         auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
+         dit_loader.arguments.push_back(model_path("weights_override", false));
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 2fd9160..008b4bd 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -128,6 +128,8 @@ public:
+     const sd::MaxVramAssignment& max_vram() const { return residency_.max_vram(); }
+     size_t max_vram_bytes(ggml_backend_t backend) const { return residency_.max_vram_bytes(backend); }
+     size_t max_ram() const { return residency_.max_ram(); }
++    // ArQ: for the log of arq::preload.
++    size_t arq_host_weight_bytes() const { return residency_.arq_host_weight_bytes(); }
+     void set_idle_resource_eviction(std::function<bool()> evict) { residency_.set_idle_resource_eviction(std::move(evict)); }
+     const std::string& host_memory_error() const { return residency_.host_memory_error(); }
+     void clear_host_memory_error() { residency_.clear_host_memory_error(); }
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+index 4276268..7ac0f2c 100644
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1759,6 +1759,15 @@ static std::string convert_tiny_flux2_tae_name(const std::string& name) {
+ }
+ 
+ std::string convert_tensor_name(std::string name, SDVersion version) {
++    // ArQ: ComfyUI all-in-one checkpoints of Qwen-Image 2.1 store the Qwen3-VL text encoder as
++    // "text_encoders.qwen3vl_8b.transformer.*"; the standalone file uses the names under "text_encoders.llm.".
++    {
++        static const std::string comfy_qwen3vl_prefix = "text_encoders.qwen3vl_8b.transformer.";
++        if (starts_with(name, comfy_qwen3vl_prefix)) {
++            name = "text_encoders.llm." + name.substr(comfy_qwen3vl_prefix.size());
++        }
++    }
++
+     if (version == VERSION_ESRGAN) {
+         return convert_esrgan_tensor_name(std::move(name));
+     }
+diff --git a/src/weights/residency.h b/src/weights/residency.h
+index efb873d..5b0f872 100644
+--- a/src/weights/residency.h
++++ b/src/weights/residency.h
+@@ -136,6 +136,8 @@ namespace sd::weights {
+         size_t max_vram_bytes(ggml_backend_t backend) const { return max_vram_.bytes_for_backend(backend); }
+         bool set_max_ram(size_t bytes);
+         size_t max_ram() const { return max_ram_bytes_; }
++        // ArQ: host bytes of weights and their RAM copies, as max_ram counts them.
++        size_t arq_host_weight_bytes() const { return host_weight_bytes(); }
+         void set_idle_resource_eviction(std::function<bool()> evict) { evict_idle_resource_ = std::move(evict); }
+         const std::string& host_memory_error() const { return host_memory_error_; }
+         void clear_host_memory_error() { host_memory_error_.clear(); }
+diff --git a/src/weights/weight_transfer.cpp b/src/weights/weight_transfer.cpp
+index e425f95..4bd96ee 100644
+--- a/src/weights/weight_transfer.cpp
++++ b/src/weights/weight_transfer.cpp
+@@ -79,6 +79,16 @@ namespace sd::weights {
+                 LOG_WARN("weight transfer failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
+             return nullptr;
+         }
++        // ArQ: every SYCL backend of a device shares one in-order queue, so uploads queued on this
++        // backend would wait behind (and hold up) the kernels. Ask for a queue of its own.
++        if (auto reg = ggml_backend_dev_backend_reg(device)) {
++            using use_transfer_queue_t = bool (*)(ggml_backend_t);
++            if (auto use_transfer_queue = reinterpret_cast<use_transfer_queue_t>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_use_transfer_queue"))) {
++                if (!use_transfer_queue(queue))
++                    LOG_INFO("weight transfer for %s shares the compute queue", ggml_backend_name(compute_backend));
++            }
++        }
+         queues_[compute_backend] = queue;
+         return queue;
+     }
