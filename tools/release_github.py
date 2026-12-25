@@ -2,8 +2,14 @@
 """Publishes a snapshot of the ArQ source and the zips to GitHub (udn-tech/ArQ). Needs only Python, git and gh.
 
     python3 tools/release_github.py --dry-run   # only list and check what would be sent (no network)
+    python3 tools/release_github.py --prepare --from HOST:DIR   # get everything ready (sends nothing)
     python3 tools/release_github.py             # send (source snapshot to main, zips and sha256 to release v<version>)
 
+- --prepare copies the missing zips and .sha256 from DIR/v<version>/ on the build machine (HOST, with scp) to
+  dist/windows/v<version>/, checks the sha256, the access of gh, the release on GitHub, and does the scan of --dry-run.
+  Files that are already there are not copied again, and nothing there is overwritten. It goes through all checks and
+  lists everything that is not ready at the end (exit code 1). It only reads on the build machine and on GitHub.
+  Run it before sending: the release steps are --prepare first, then the sending.
 - The source is the files git has in HEAD (or --rev) without the work rules and internal documents:
   CLAUDE.md, AGENTS.md, makimura-versions.json, the internal README.md, release_repo/, the private word list
   (release_private_words.txt), .makimura-tmp/ and so on.
@@ -126,7 +132,7 @@ class Snapshot:
 
 def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True,
         env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", env=env)
     if check and p.returncode != 0:
         msg = p.stderr.strip() or p.stdout.strip()
         raise ReleaseError(f"{' '.join(cmd[:3])} failed ({p.returncode}): {msg}")
@@ -246,24 +252,88 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def check_asset(dist: Path, name: str) -> Asset:
+    """Check one zip in dist against its .sha256."""
+    z = dist / name
+    s = dist / f"{name}.sha256"
+    if not z.is_file():
+        raise ReleaseError(f"missing: {z} (make it with package.bat / package_ui.bat on Windows, then run --prepare)")
+    if not s.is_file():
+        raise ReleaseError(f"missing: {s}")
+    fields = s.read_text(encoding="utf-8").split()
+    if len(fields) < 2 or fields[1].lstrip("*") != name:
+        raise ReleaseError(f"{s.name} is malformed: {' '.join(fields)}")
+    actual = file_sha256(z)
+    if fields[0].lower() != actual:
+        raise ReleaseError(f"sha256 of {name} does not match: {actual} (.sha256 says {fields[0]})")
+    return Asset(z, actual)
+
+
 def collect_assets(dist: Path, tag: str) -> list[Asset]:
     """Check the zips (ArQ UI and engine) in dist/windows/v<version>/ and their .sha256."""
-    assets = []
-    for name in asset_names(tag):
-        z = dist / name
-        s = dist / f"{name}.sha256"
-        if not z.is_file():
-            raise ReleaseError(f"missing: {z} (make it with package.bat / package_ui.bat on Windows and copy it)")
-        if not s.is_file():
-            raise ReleaseError(f"missing: {s}")
-        fields = s.read_text(encoding="utf-8").split()
-        if len(fields) < 2 or fields[1].lstrip("*") != name:
-            raise ReleaseError(f"{s.name} is malformed: {' '.join(fields)}")
-        actual = file_sha256(z)
-        if fields[0].lower() != actual:
-            raise ReleaseError(f"sha256 of {name} does not match: {actual} (.sha256 says {fields[0]})")
-        assets.append(Asset(z, actual))
-    return assets
+    return [check_asset(dist, name) for name in asset_names(tag)]
+
+
+def upload_names(tag: str) -> list[str]:
+    """The four files of a release: each zip and its .sha256."""
+    return [n for name in asset_names(tag) for n in (name, f"{name}.sha256")]
+
+
+# Never asks for a password, and gives up when the machine does not answer
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"]
+
+
+def parse_source(source: str) -> tuple[str, str]:
+    """HOST:DIR of --from (DIR has a folder v<version> for each version)."""
+    host, sep, folder = source.partition(":")
+    if not sep or not host or host.startswith("-") or not folder:
+        raise ReleaseError("--from must be HOST:DIR")
+    return host, folder.rstrip("/")
+
+
+def fetch_missing(dist: Path, tag: str, source: str | None) -> list[str]:
+    """Copy the files of the release that dist does not have from the build machine. Returns what went wrong.
+
+    A file is copied under another name first and gets its own name only when the copy is complete, so a broken copy
+    never looks like a file that is already there. A copied zip that does not match its .sha256 is not kept.
+    """
+    for n in upload_names(tag):
+        if (dist / n).is_file():
+            print(f"  already there: {n}")
+    missing = [n for n in upload_names(tag) if not (dist / n).is_file()]
+    if not missing:
+        return []
+    if source is None:
+        return [f"missing: {dist / n} (give --from to copy it)" for n in missing]
+    host, folder = parse_source(source)
+    p = run(["ssh", "-n", *SSH_OPTIONS, host, "exit"], check=False)
+    if p.returncode != 0:
+        why = p.stderr.strip() or f"exit code {p.returncode}"
+        return [f"cannot connect to {host}: {why}", *(f"missing: {dist / n} (not copied)" for n in missing)]
+    dist.mkdir(parents=True, exist_ok=True)
+    problems = []
+    # The small .sha256 come first, so that each zip can be checked before it gets its name
+    for name in sorted(missing, key=lambda n: not n.endswith(".sha256")):
+        part = dist / f"{name}.part"
+        print(f"  copying: {name}", flush=True)
+        try:
+            p = run(["scp", "-q", *SSH_OPTIONS, f"{host}:{folder}/{tag}/{name}", str(part)], check=False)
+            if p.returncode != 0 or not part.is_file():
+                why = p.stderr.strip() or f"exit code {p.returncode}"
+                problems.append(f"missing: {dist / name} (cannot copy it from {folder}/{tag}: {why})")
+                continue
+            listed = dist / f"{name}.sha256"
+            if listed.is_file():
+                want = (listed.read_text(encoding="utf-8").split() or [""])[0]
+                actual = file_sha256(part)
+                if want.lower() != actual:
+                    problems.append(f"sha256 of the copied {name} does not match: {actual} (.sha256 says {want}); "
+                                    "not kept")
+                    continue
+            part.rename(dist / name)
+        finally:
+            part.unlink(missing_ok=True)
+    return problems
 
 
 def private_words(root: Path) -> list[bytes]:
@@ -514,6 +584,77 @@ def existing_release(tag: str) -> list[str] | None:
     return sorted(a["name"] for a in json.loads(p.stdout).get("assets", []))
 
 
+def already_released(tag: str) -> bool:
+    """True when GitHub has the release with the same files. Stops when it has other files (never overwritten)."""
+    have = existing_release(tag)
+    if have is None:
+        return False
+    if have != sorted(upload_names(tag)):
+        raise ReleaseError(f"release {tag} already exists with other assets (never overwritten): {have}")
+    return True
+
+
+def check_github_access() -> None:
+    """gh is logged in and may push to the repository (only reads)."""
+    p = gh(["api", f"repos/{GITHUB_REPO}", "--jq", ".permissions.push"], check=False)
+    if p.returncode != 0:
+        raise ReleaseError(f"gh cannot use {GITHUB_REPO} (gh auth login?): {p.stderr.strip() or p.stdout.strip()}")
+    if p.stdout.strip() != "true":
+        raise ReleaseError(f"the account of gh may not push to {GITHUB_REPO}")
+
+
+def prepare(root: Path, tag: str, dist: Path, rev: str, source: str | None) -> int:
+    """Get everything ready for sending, and list all that is not ready at once. Sends nothing."""
+    problems: list[str] = []
+
+    def step(func, *args):
+        try:
+            return func(*args)
+        except ReleaseError as e:
+            problems.append(str(e))
+            return None
+
+    print(f"Prepare release {tag} in {dist}")
+    print("1. Files")
+    problems += step(fetch_missing, dist, tag, source) or []
+    assets = []
+    for name in asset_names(tag):
+        # What is missing is in the list already
+        if (dist / name).is_file() and (dist / f"{name}.sha256").is_file():
+            asset = step(check_asset, dist, name)
+            if asset:
+                assets.append(asset)
+                print(f"  sha256 matches: {name}  {asset.sha256}")
+    print("2. GitHub")
+    before = len(problems)
+    step(check_github_access)
+    if len(problems) == before:
+        there = step(already_released, tag)
+        if there is not None:
+            print(f"  gh may push to {GITHUB_REPO}; release {tag} "
+                  + ("is already there with the same files (sending will do nothing)" if there else "is not there yet"))
+    print("3. Scan")
+    snap = step(snapshot, root, rev)
+    found: list[str] = []
+    if snap:
+        print(f"  source: {len(snap.files)} files of {snap.rev} ({snap.commit[:12]})")
+        version = source_version(snap)
+        if version and f"v{version}" != tag:
+            print(f"  note: the source is version {version}, the release is {tag} (chosen with --version)")
+        dirty = dirty_public(root, snap) if rev == "HEAD" else []
+        if dirty:
+            print(f"  note: uncommitted changes, not sent: {', '.join(dirty)}")
+        allow = release_checks.load_allow(root)
+        found = scan_public_files(root, snap.files, allow)
+        found += scan_zips(root, [a.path for a in assets], known_names(snap.files), allow)
+        problems += [f"cannot be sent: {x}" for x in found]
+        print(f"  {len(found)} things that cannot be sent in the source and {len(assets)} zips")
+    if problems:
+        raise ReleaseError(f"release {tag} is not ready (nothing was sent):\n  " + "\n  ".join(problems))
+    print(f"Ready: release {tag} can be sent (nothing was sent yet)")
+    return 0
+
+
 def write_snapshot(repo: Path, files: list[PublicFile]) -> None:
     """Empty repo (except .git) and put the files of the snapshot there."""
     for p in repo.iterdir():
@@ -556,7 +697,7 @@ def create_release(tag: str, assets: list[Asset]) -> None:
     with tempfile.TemporaryDirectory(prefix="arq-notes-") as tmp:
         notes = Path(tmp) / "notes.md"
         notes.write_text(release_notes(tag, assets), encoding="utf-8")
-        uploads = [str(p) for a in assets for p in (a.path, a.path.with_name(a.path.name + ".sha256"))]
+        uploads = [str(assets[0].path.with_name(n)) for n in upload_names(tag)]
         gh(["release", "create", tag, *uploads, "--repo", GITHUB_REPO, "--target", GITHUB_BRANCH,
             "--title", f"ArQ {tag}", "--notes-file", str(notes)])
     print(f"made release {tag}: https://github.com/{GITHUB_REPO}/releases/tag/{tag}")
@@ -571,15 +712,24 @@ def source_version(snap: Snapshot) -> str | None:
 
 def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
     ap = argparse.ArgumentParser(description="Publish a snapshot of the ArQ source and the zips to GitHub")
-    ap.add_argument("--dry-run", action="store_true", help="only list and check what would be sent")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="only list and check what would be sent")
+    mode.add_argument("--prepare", action="store_true",
+                      help="copy the missing files, check everything, and list what is not ready (sends nothing)")
+    ap.add_argument("--from", dest="source", metavar="HOST:DIR",
+                    help="with --prepare: where the build machine keeps the zips (DIR/v<version>/), for scp")
     ap.add_argument("--version", help="version of the release (default: pyproject.toml), e.g. 0.15.0")
     ap.add_argument("--dist", type=Path, help="folder of the zips (default dist/windows/v<version>/)")
     ap.add_argument("--rev", default="HEAD", help="commit of the source to send (default HEAD)")
     args = ap.parse_args(argv)
+    if args.source and not args.prepare:
+        ap.error("--from is only for --prepare")
     try:
         version = (args.version or read_version(root)).removeprefix("v")
         tag = f"v{version}"
         dist = args.dist or root / "dist" / "windows" / tag
+        if args.prepare:
+            return prepare(root, tag, dist, args.rev, args.source)
         snap = snapshot(root, args.rev)
         assets = collect_assets(dist, tag)
         print_plan(tag, snap, source_version(snap), assets)
@@ -595,13 +745,9 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         if args.dry_run:
             print("(--dry-run: nothing was sent)")
             return 0
-        have = existing_release(tag)
-        if have is not None:
-            want = sorted(n for a in assets for n in (a.path.name, a.path.name + ".sha256"))
-            if have == want:
-                print(f"release {tag} already exists with the same assets (nothing to do)")
-                return 0
-            raise ReleaseError(f"release {tag} already exists with other assets (never overwritten): {have}")
+        if already_released(tag):
+            print(f"release {tag} already exists with the same assets (nothing to do)")
+            return 0
         push_source(snap, tag)
         create_release(tag, assets)
         return 0

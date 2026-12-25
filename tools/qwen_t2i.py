@@ -29,7 +29,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from qwen_edit import MODEL_DIR, NEGATIVE_DEFAULT, _num, _q, _request, simple_sigmas  # noqa: E402
+from qwen_edit import (  # noqa: E402
+    MODEL_DIR,
+    NEGATIVE_DEFAULT,
+    _num,
+    _q,
+    _request,
+    fast_cache,
+    simple_sigmas,
+)
 
 MODELS = MODEL_DIR  # ARQ_MODEL_DIR (as in qwen_edit.py)
 MODEL_2512 = f"{MODELS}/DiffusionModels/qwen_image_2512_fp8_e4m3fn.safetensors"
@@ -58,6 +66,7 @@ class T2IParams:
     attention: str = "flash"
     vae_tile: int = 512
     save_path: str = ""               # for sd-cli: save the image to this path
+    fast: bool = False                # fast mode: skip some steps (qwen_edit.fast_cache)
 
 
 def render_t2i_script(p: T2IParams) -> str:
@@ -80,6 +89,7 @@ def render_t2i_script(p: T2IParams) -> str:
     tiling_arg = (f", tiling = tiling(tile_size_w = {int(p.vae_tile)}, tile_size_h = {int(p.vae_tile)})"
                   if p.vae_tile > 0 else "")
     sigmas = simple_sigmas(p.steps, p.shift)
+    cache = fast_cache(len(sigmas) - 1, p.eta) if p.fast else ""
     backend = _q(p.device)
     params_backend = _q(p.params_backend)
     return f"""# version: 0.0.0
@@ -121,7 +131,7 @@ fn main({main_args}) {{
     rng = make_rng("cpu", seed = seed)
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, rng = rng, method = {_q(method)}, eta = {_num(p.eta)},
-                    extra_args = {_q(extra)})
+                    extra_args = {_q(extra)}{cache})
     pixels = vae_decode(vae, dit_to_vae_latents(vae, latent){tiling_arg})
 {finish}
 }}
@@ -180,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--params-backend", default=d.params_backend)
     ap.add_argument("--attention", default=d.attention, choices=["auto", "flash", "off"])
     ap.add_argument("--vae-tile", type=int, default=d.vae_tile)
+    ap.add_argument("--fast", action="store_true", help="fast mode (as in qwen_edit.py)")
     ap.add_argument("--print-script", action="store_true")
     ap.add_argument("--save-path", default="", help="with --print-script: path to save the image to (for sd-cli)")
     ap.add_argument("--poll", type=float, default=1.0, help="seconds between status checks (shorter to time steps)")
@@ -187,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     p = T2IParams(prompt=a.prompt, negative=a.negative, steps=a.steps, cfg=a.cfg, seed=a.seed, width=a.width,
                   height=a.height, shift=a.shift, eta=a.eta, sampler=a.sampler, cfg_norm=a.cfg_norm, model=a.model,
                   text_encoder=a.text_encoder, vae=a.vae, device=a.device, params_backend=a.params_backend,
-                  attention=a.attention, vae_tile=a.vae_tile, save_path=a.save_path)
+                  attention=a.attention, vae_tile=a.vae_tile, save_path=a.save_path, fast=a.fast)
     if a.print_script:
         print(render_t2i_script(p))
         return 0

@@ -37,6 +37,7 @@ public sealed class McpHandler(IArqBackend backend)
         props["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out to use ArQ UI's setting." };
         props["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of images (each with the next seed). Default 1." };
         props["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first image. Leave out for a random one." };
+        props["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the image differs a little from the normal one with the same seed (some steps are estimated from the ones before). false: the normal image. Leave out to use ArQ UI's setting." };
         props["model"] = new JsonObject { ["type"] = "string", ["description"] = "Model name from list_models. Leave out to use the one chosen in ArQ UI." };
         return props;
     }
@@ -161,7 +162,7 @@ public sealed class McpHandler(IArqBackend backend)
                         var (bytes, mime) = backend.Preview(image.Png);
                         content.Add(new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(bytes), ["mimeType"] = mime });
                     }
-                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, seed {i.Seed}, {i.Steps} steps)");
+                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, seed {i.Seed}, {i.Steps} steps{(i.Fast ? ", fast mode" : "")})");
                     content.Add(new JsonObject { ["type"] = "text", ["text"] = string.Join("\n", lines) });
                     return new JsonObject { ["content"] = content, ["isError"] = false };
                 }

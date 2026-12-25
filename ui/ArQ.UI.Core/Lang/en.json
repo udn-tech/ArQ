@@ -61,6 +61,8 @@
  "count": "Images",
  "seed": "Seed",
  "seedRandom": "empty = random",
+ "fast": "Fast mode (the image changes a little)",
+ "fastTip": "Off: the same image as always.\nOn: some of the steps are estimated from the ones before instead of computed, so it is faster.\nThe same seed gives an image that differs a little. With 25xx models it changes more (background shapes, the turn of a head).\nWith fewer than 6 steps nothing is skipped.",
  "outputFolder": "Output folder",
  "generate": "Generate",
  "stop": "Stop",

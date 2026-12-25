@@ -1,9 +1,9 @@
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..33c977c
+index 0000000..0fc012b
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1900 @@
+@@ -0,0 +1,1922 @@
 +// ArQ: turn a ComfyUI workflow (API format) for Qwen-Image 2.1 into a DGL program.
 +//
 +// The Qwen-Image 2.1 runtime's counterpart of the reader in ArQ's 25xx runtime (same request, same
@@ -87,6 +87,7 @@ index 0000000..33c977c
 +        std::string device2       = "";
 +        std::string params_backend = "cpu";
 +        std::string attention     = "flash";
++        bool fast                 = false;  // skip some steps: the image changes a little (qwen_edit.fast_cache)
 +    };
 +
 +    struct ImageInput {
@@ -1401,6 +1402,20 @@ index 0000000..33c977c
 +            return out;
 +        }
 +
++        // Fast mode: the first and last steps are always computed, and with fewer steps than FAST_MIN_STEPS all of them.
++        constexpr size_t FAST_MIN_STEPS  = 6;
++        constexpr size_t FAST_LONG_STEPS = 16;  // from here on "taylorseer" skips two steps in a row, below one
++        constexpr int FAST_WARMUP_STEPS  = 3;
++
++        // The step cache of the fast mode as the last argument of sample(), or "" (the same as qwen_edit.fast_cache).
++        inline std::string fast_cache(const Plan& p) {
++            const size_t steps = p.sigmas.size() - 1;
++            if (!p.options.fast || steps < FAST_MIN_STEPS)
++                return "";
++            return ",\n                    cache = cache(mode = \"taylorseer\", max_warmup_steps = " + std::to_string(FAST_WARMUP_STEPS) +
++                   ", taylorseer_skip_interval = " + (steps >= FAST_LONG_STEPS ? "2" : "1") + ")";
++        }
++
 +        inline std::string sample_lines(const Plan& p) {
 +            std::string out = "    sigmas = tensor::vector([" + sigma_list(p.sigmas) + "])\n";
 +            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
@@ -1408,7 +1423,7 @@ index 0000000..33c977c
 +            out += "    latent = sample(start, sigmas, predict = guided, rng = rng, method = \"euler\", eta = 0.0";
 +            if (p.latent.mask)
 +                out += ",\n                    base = base, denoise_mask = denoise_mask";
-+            out += ")\n";
++            out += fast_cache(p) + ")\n";
 +            out += "    pixels = vae_decode(vae, dit_to_vae_latents(vae, latent)" + tiling_arg(p.options) + ")\n";
 +            out += "    return image::encode(pixels, format = \"png\")\n";
 +            return out;
@@ -1428,6 +1443,8 @@ index 0000000..33c977c
 +            body += "                        params_backend = " + quote(o.params_backend) + ", attn_type = " + quote(o.attention);
 +            if (!p.model.prefix_cache)
 +                body += ", model_args = \"qwen_image_2_1_prefix_cache=false\"";
++            if (o.fast && is_gguf(p.model_path))
++                body += ", wtype = \"bf16\"";  // quantized weights are multiplied as BF16 (the matrix units of the GPU take it)
 +            body += ")\n";
 +            return body;
 +        }
@@ -1586,8 +1603,12 @@ index 0000000..33c977c
 +                        throw bad("attention must be auto, flash or off");
 +                    o.attention = s;
 +                }
++            } else if (k == "fast") {
++                if (!v.is_boolean())
++                    throw bad("fast must be true or false");
++                o.fast = v.get<bool>();
 +            } else {
-+                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention)");
++                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention, fast)");
 +            }
 +        }
 +        return o;
@@ -1856,6 +1877,7 @@ index 0000000..33c977c
 +            {"denoise", s.denoise},
 +            {"shift", p.model.shift ? json(*p.model.shift) : json(FLUX_MU)},
 +            {"prefix_cache", p.model.prefix_cache},
++            {"fast", p.options.fast},
 +            {"model", p.model_path},
 +            {"text_encoder", p.text_path},
 +            {"vae", p.vae_path},

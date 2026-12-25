@@ -226,6 +226,39 @@ public class WorkflowBuilderTests
         Assert.Equal(1.0, (double)WorkflowBuilder.RequestBody(square, seed)["options"]!["ref_megapixels"]!);
     }
 
+    /// <summary>Fast mode is an option of sd-server: the workflow stays the same, and with the mode off so does the request.</summary>
+    [Fact]
+    public void FastModeIsOnlyAnOption()
+    {
+        static GenerationRequest T2I(bool fast) => new()
+        {
+            Mode = Mode.T2I, Prompt = "a cat", Steps = 25, Width = 1024, Height = 1024, Runtime = QwenRuntime.Qwen21, Fast = fast,
+            Model = "qwen-image-2.1-custom-Q8_0.gguf", TextEncoder = "qwen3vl_8b_bf16.safetensors", Vae = "qwen_image_2.1_vae_bf16.safetensors",
+        };
+        var on = WorkflowBuilder.RequestBody(T2I(true), 3);
+        Assert.Equal("""{"fast":true}""", on["options"]!.ToJsonString());
+        on.Remove("options");
+        Assert.Equal(WorkflowBuilder.RequestBody(T2I(false), 3).ToJsonString(), on.ToJsonString());
+        // a 2.1 GGUF is loaded in another precision in fast mode, so the preload has to know the mode too
+        var (r, _) = Cases["t2i_21_gguf.json"];
+        var preload = WorkflowBuilder.PreloadBody(WorkflowBuilder.PreloadRequest(Mode.T2I, r.Model, false, r.TextEncoder, r.Vae, r.Runtime, fast: true));
+        Assert.Equal("""{"fast":true}""", preload["options"]!.ToJsonString());
+    }
+
+    /// <summary>A 25xx edit has its reference area in the options too.</summary>
+    [Fact]
+    public void FastModeKeepsTheOtherOptions()
+    {
+        var r = new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "hat", Width = 1024, Height = 1024, Model = "Qwen-Rapid-AIO-example.safetensors",
+            ModelIsCheckpoint = true, SourceImage = [1], Fast = true,
+        };
+        var options = WorkflowBuilder.RequestBody(r, 1)["options"]!;
+        Assert.Equal(1.0, (double)options["ref_megapixels"]!);
+        Assert.True((bool)options["fast"]!);
+    }
+
     [Fact]
     public void T2ISendsNoOptions()
     {

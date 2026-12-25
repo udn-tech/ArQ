@@ -68,6 +68,67 @@ def test_cli_print_script(capsys):
     assert "weight = 0.7" in out and check_dgl.check(out) == []
 
 
+def _cache(src: str) -> str:
+    """The cache = ... argument of the sample() call, or ""."""
+    call = src[src.index("latent = sample("):src.index("pixels = vae_decode(")]
+    return call.split("cache = ", 1)[1].rstrip().removesuffix(")") if "cache = " in call else ""
+
+
+def test_fast_mode_adds_only_the_step_cache():
+    """One true / false field. Without it the script is the one from before; with it only sample() differs."""
+    assert EditParams().fast is False and qwen_edit.Edit21Params().fast is False
+    for params, render in ((EditParams, qwen_edit.render_script),
+                           (qwen_edit.Edit21Params, qwen_edit.render_script_21)):
+        off, on = render(params(steps=8)), render(params(steps=8, fast=True))
+        assert render(params(steps=8, fast=False)) == off
+        assert _cache(off) == "" and check_dgl.check(on) == []
+        assert _cache(on) != "" and on.replace(qwen_edit.fast_cache(8, params().eta), "") == off
+
+
+def test_fast_mode_follows_the_sampler():
+    """taylorseer would leave the noise an ancestral sampler adds in the image (seen with euler_ancestral)."""
+    taylor = 'cache(mode = "taylorseer", max_warmup_steps = 3, taylorseer_skip_interval = 1)'
+    assert _cache(qwen_edit.render_script_21(qwen_edit.Edit21Params(steps=8, fast=True))) == taylor
+    assert _cache(qwen_edit.render_script(EditParams(steps=8, sampler="euler", eta=0.0, fast=True))) == taylor
+    for p in (EditParams(steps=8, fast=True), EditParams(steps=8, sampler="euler_a", eta=1.0, fast=True)):
+        assert _cache(qwen_edit.render_script(p)).startswith('cache(mode = "spectrum", ')
+
+
+def test_fast_mode_strength_follows_the_steps():
+    assert [qwen_edit.fast_cache(n, eta) for n in (1, 4, 5) for eta in (0.0, 0.5)] == [""] * 6
+    assert all("skip_interval = 1)" in qwen_edit.fast_cache(n, 0.0) for n in (6, 15))
+    assert all("skip_interval = 2)" in qwen_edit.fast_cache(n, 0.0) for n in (16, 25, 50))
+    assert all("window_size = 2," in qwen_edit.fast_cache(n, 0.5) for n in (6, 15, 16, 50))
+    # 2.1 with its own sigmas: the length of the list counts, not steps
+    turbo = qwen_edit.Edit21Params(sigmas=list(qwen_edit.TURBO21_SIGMAS), fast=True)
+    assert "skip_interval = 1)" in _cache(qwen_edit.render_script_21(turbo))
+
+
+@pytest.mark.parametrize("bad", ["false", "true", 1, None])
+def test_fast_must_be_a_boolean(bad):
+    """A settings file may hold "false" by mistake; as a string it would count as true."""
+    with pytest.raises(ValueError, match="fast"):
+        qwen_edit.render_script(EditParams(fast=bad))
+    with pytest.raises(ValueError, match="fast"):
+        qwen_edit.render_script_21(qwen_edit.Edit21Params(fast=bad))
+
+
+def test_fast_21_loads_a_gguf_as_bf16():
+    def load(**kw) -> str:
+        src = qwen_edit.render_script_21(qwen_edit.Edit21Params(**kw))
+        assert check_dgl.check(src) == []
+        return src[src.index("load_dit("):src.index("model = model_l")]
+
+    assert 'wtype = "bf16"' in load(model="D:/m/qwen-image-2.1-custom-Q8_0.gguf", fast=True)
+    assert "wtype" not in load(model="D:/m/qwen-image-2.1-custom-Q8_0.gguf")
+    assert "wtype" not in load(model="D:/m/qwen-image-2.1-custom.safetensors", fast=True)
+
+
+def test_fast_argument(capsys):
+    assert "cache(" in _printed(capsys, "--fast") and "cache(" not in _printed(capsys)
+    assert "cache(" in _printed(capsys, "--fast", "--runtime", "21")
+
+
 # ---- Qwen-Image 2.1 ----
 
 def _printed(capsys, *argv: str) -> str:

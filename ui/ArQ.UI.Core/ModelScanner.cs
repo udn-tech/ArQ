@@ -454,6 +454,17 @@ public static class ModelScanner
             ? model.Bytes
             : stepBytes.GetOrAdd((model.FullPath, model.Bytes), _ => StepBytes(model.FullPath) ?? model.Bytes);
 
+    /// <summary>The 2.1 diffusion model in BF16 (every 2.1 model has the same tensors).</summary>
+    public const long Bf16Bytes21 = 14_230_000_000;
+
+    /// <summary>The bytes the weights of a model take in main memory: the file, except that fast mode reads a 2.1 GGUF
+    /// as BF16.</summary>
+    public static long LoadedBytes(ModelFile model, bool fast) =>
+        fast && model.Runtime == QwenRuntime.Qwen21 && IsGguf(model.Name) ? Math.Max(model.Bytes, Bf16Bytes21) : model.Bytes;
+
+    public static long StepBytes(ModelFile model, bool fast) =>
+        model.Runtime == QwenRuntime.Qwen21 ? LoadedBytes(model, fast) : StepBytes(model);
+
     static long? StepBytes(string path)
     {
         const string prefix = "model.diffusion_model.";

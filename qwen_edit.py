@@ -117,6 +117,7 @@ class EditParams:
     # VAE tile size (pixels; 0 = no tiles; 1 MP in one go takes more than 16 GB)
     vae_tile: int = 512
     save_path: str = ""              # for sd-cli: save the image to this path (empty: return a PNG)
+    fast: bool = False               # fast mode: skip some steps (see fast_cache). The image changes a little
 
 
 def simple_sigmas(steps: int, shift: float) -> list[float]:
@@ -136,12 +137,46 @@ def _num(x: float) -> str:
     return r if ("." in r or "e" in r) else r + ".0"
 
 
+def _bool(value: object, name: str) -> bool:
+    """A true / false setting. A string such as "false" is refused, since it would count as true."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false: {value!r}")
+    return value
+
+
+# Fast mode: some steps are not computed but estimated from the ones before, with a step cache of stable-diffusion.cpp.
+# With fewer steps than FAST_MIN_STEPS nothing is skipped. The first and the last steps are always computed: they decide
+# the composition and the fine detail.
+FAST_MIN_STEPS = 6
+FAST_LONG_STEPS = 16   # from here on "taylorseer" skips two steps in a row, below one
+FAST_WARMUP_STEPS = 3
+
+
+def fast_cache(steps: int, eta: float) -> str:
+    """The step cache of the fast mode as the last argument of sample(), or "" when there are too few steps.
+
+    A sampler that adds new noise at every step (eta > 0) needs "spectrum", which extends the denoised image. The output
+    of the model, which "taylorseer" extends, still holds the noise of the step before, and that noise would stay in the
+    image. Such images also change more, so only every other step is skipped.
+    """
+    if steps < FAST_MIN_STEPS:
+        return ""
+    if eta > 0:
+        args = ('mode = "spectrum", spectrum_w = 0.0, spectrum_window_size = 2, spectrum_flex_window = 0.0, '
+                f"spectrum_warmup_steps = {FAST_WARMUP_STEPS}, spectrum_stop_percent = 0.95")
+    else:
+        args = (f'mode = "taylorseer", max_warmup_steps = {FAST_WARMUP_STEPS}, '
+                f"taylorseer_skip_interval = {2 if steps >= FAST_LONG_STEPS else 1}")
+    return f",\n                    cache = cache({args})"
+
+
 def render_script(p: EditParams) -> str:
     """The DGL program with the request filled in (fn main(image, prompt, negative))."""
     text_path = p.text_encoder or p.model
     vae_path = p.vae or p.model
     use_negative = p.cfg != 1.0
     sigmas = simple_sigmas(p.steps, p.shift)
+    cache = fast_cache(len(sigmas) - 1, p.eta) if _bool(p.fast, "fast") else ""
     if p.sampler == "res4lyf_euler":
         method, eta, extra = "euler_a", p.eta, "noise_mode=hard,normalize_noise=true"
     else:
@@ -263,7 +298,7 @@ fn main({main_args}) {{
     rng = make_rng("cpu", seed = seed)
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, rng = rng, method = {_q(method)}, eta = {_num(eta)},
-                    extra_args = {_q(extra)})
+                    extra_args = {_q(extra)}{cache})
     pixels = vae_decode(vae, dit_to_vae_latents(vae, latent){tiling_arg})
 {finish}
 }}
@@ -301,6 +336,7 @@ class Edit21Params:
     # References are encoded in one go up to VAE21_WHOLE_ENCODE (the same latent as ComfyUI)
     vae_tile: int = 512
     save_path: str = ""
+    fast: bool = False               # fast mode: skip some steps, load a GGUF as BF16. The image changes a little
 
 
 def flux_simple_sigmas(steps: int, mu: float = 0.69) -> list[float]:
@@ -356,6 +392,10 @@ def render_script_21(p: Edit21Params) -> str:
         raise ValueError("set both width and height")
     use_negative = p.cfg != 1.0
     sigmas = p.sigmas or flux_simple_sigmas(p.steps, p.shift)
+    fast = _bool(p.fast, "fast")
+    cache = fast_cache(len(sigmas) - 1, p.eta) if fast else ""
+    # quantized weights are multiplied as BF16, which the matrix units of the GPU take as it is
+    wtype = ', wtype = "bf16"' if fast and p.model.lower().endswith(".gguf") else ""
     names = [f"image{i}" if i > 1 else "image" for i in range(1, p.images + 1)]
     if p.save_path:
         main_args = ", ".join(names)
@@ -416,7 +456,7 @@ var {{
 {helpers}fn main({main_args}) {{
 {prompt_lines}{decode_lines}{scale_lines}{size_lines}
     model_l0 = load_dit(model_path, family = "qwen_image_2_1", backend = {_q(p.device)},
-                        params_backend = {_q(p.params_backend)}, attn_type = {_q(p.attention)})
+                        params_backend = {_q(p.params_backend)}, attn_type = {_q(p.attention)}{wtype})
 {lora_lines}    model = model_l{len(p.loras)}
     text = load_text_encoder(text_path, family = "qwen_image_2_1", backend = {_q(p.device)},
                              params_backend = {_q(p.params_backend)})
@@ -430,7 +470,7 @@ var {{
     sigmas = tensor::vector([{", ".join(_num(x) for x in sigmas)}])
     rng = make_rng("cpu", seed = seed)
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
-    latent = sample(start, sigmas, predict = guided, rng = rng, method = {_q(p.sampler)}, eta = {_num(p.eta)})
+    latent = sample(start, sigmas, predict = guided, rng = rng, method = {_q(p.sampler)}, eta = {_num(p.eta)}{cache})
     pixels = vae_decode(vae, dit_to_vae_latents(vae, latent){tiling_arg})
 {finish}
 }}
@@ -612,6 +652,8 @@ def _workflow_main(a: argparse.Namespace) -> int:
             values[key] = getattr(a, key)
     options = {"vae_tile": vae_tile, "ref_megapixels": a.ref_megapixels, "multi_gpu": a.multi_gpu,
                "device": a.device, "device2": a.device2, "params_backend": a.params_backend, "attention": a.attention}
+    if a.fast:
+        options["fast"] = True
     t0 = time.time()
     try:
         png, st = run_workflow(server, workflow, images, values, options, dry_run=a.dry_run)
@@ -654,6 +696,7 @@ def _main_21(a: argparse.Namespace) -> int:
         if value is not None:
             setattr(d, key, value)
     d.megapixels = a.megapixels
+    d.fast = a.fast
     d.loras = _parse_loras(a.lora)
     d.device, d.params_backend, d.attention, d.save_path = a.device, a.params_backend, a.attention, a.save_path
     try:
@@ -717,6 +760,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--attention", default="flash", choices=["auto", "flash", "off"])
     ap.add_argument("--ref-megapixels", type=float, default=1.0, help="area of the reference latent (workflow: 1.0)")
     ap.add_argument("--vae-tile", type=int, default=None, help="VAE tile (pixels; 0 = no tiles; default 512)")
+    ap.add_argument("--fast", action="store_true",
+                    help="fast mode: some steps are estimated from the ones before (the image changes a little)")
     ap.add_argument("--print-script", action="store_true")
     ap.add_argument("--save-path", default="", help="with --print-script: path to save the image to (for sd-cli)")
     ap.add_argument("--workflow", help="a ComfyUI workflow in API format (sd-server reads it as it is)")
@@ -748,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
                    loras=_parse_loras(a.lora), ref_timestep_zero=a.ref_timestep_zero, device=a.device,
                    device2=a.device2, multi_gpu=a.multi_gpu, params_backend=a.params_backend, attention=a.attention,
                    vae_tile=value(a.vae_tile, 512), ref_megapixels=a.ref_megapixels,
-                   save_path=a.save_path)
+                   save_path=a.save_path, fast=a.fast)
     if a.print_script:
         print(render_script(p))
         return 0

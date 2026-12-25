@@ -14,6 +14,9 @@ public sealed record GeneratedImage(string Path, long Seed, int Width, int Heigh
 
     public byte[]? SourceImage { get; init; }
 
+    /// <summary>Made in fast mode.</summary>
+    public bool Fast { get; init; }
+
     /// <summary>How long sd-server took for this image (from sending the job to the saved file).</summary>
     public TimeSpan Elapsed { get; init; }
 }
@@ -48,10 +51,13 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
         return Enumerable.Range(0, count).Select(i => start + i).ToArray();
     }
 
-    /// <summary>The file name keeps the settings: ArQ_20261223-213000_t2i_seed42_steps8_1024x1024.png</summary>
-    public static string FileName(Mode mode, long seed, int steps, int width, int height, DateTime time) =>
-        string.Create(CultureInfo.InvariantCulture,
-            $"ArQ_{time:yyyyMMdd-HHmmss}_{(mode == Mode.Edit ? "edit" : "t2i")}_seed{seed}_steps{steps}_{width}x{height}.png");
+    /// <summary>The file name keeps the settings: ArQ_20261223-213000_t2i_seed42_steps8_1024x1024.png (steps8_fast in fast mode)</summary>
+    public static string FileName(Mode mode, long seed, int steps, int width, int height, DateTime time, bool fast = false)
+    {
+        var speed = fast ? "_fast" : "";
+        return string.Create(CultureInfo.InvariantCulture,
+            $"ArQ_{time:yyyyMMdd-HHmmss}_{(mode == Mode.Edit ? "edit" : "t2i")}_seed{seed}_steps{steps}{speed}_{width}x{height}.png");
+    }
 
     /// <summary>A path in dir that does not exist yet (adds _2, _3… before .png).</summary>
     public static string UniquePath(string dir, string name)
@@ -83,7 +89,7 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                 var png = await client.RunAsync(body, new SyncProgress<JobProgress>(p => progress?.Report(new GenerationProgress(index + 1, seeds.Length, p))), ct);
                 // the size of the image itself: an edit comes out in the source's exact ratio (Sizes.EditOutput)
                 var size = ImageInfo.Size(png) ?? new ImageSize(r.Width, r.Height);
-                var path = UniquePath(outputDir, FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now));
+                var path = UniquePath(outputDir, FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, r.Fast));
                 await File.WriteAllBytesAsync(path, png, CancellationToken.None);
                 var image = new GeneratedImage(path, seeds[i], size.Width, size.Height, r.Steps, png)
                 {
@@ -91,6 +97,7 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                     Prompt = r.Prompt,
                     SourcePath = r.Mode == Mode.Edit ? r.SourcePath : "",
                     SourceImage = r.Mode == Mode.Edit ? r.SourceImage : null,
+                    Fast = r.Fast,
                     Elapsed = watch.Elapsed,
                 };
                 done.Add(image);

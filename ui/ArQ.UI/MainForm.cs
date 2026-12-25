@@ -8,7 +8,7 @@ namespace ArQ.UI;
 public sealed class MainForm : Form, IArqBackend
 {
     // ---- state ----
-    readonly string settingsPath = AppSettings.DefaultPath();
+    readonly string settingsPath;
     readonly AppSettings s;
     readonly Localizer L;
     readonly EngineManager engine;
@@ -92,6 +92,9 @@ public sealed class MainForm : Form, IArqBackend
     readonly NumericUpDown t2iCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
     readonly TextBox t2iSeed = new() { Width = 180 };
 
+    // for both tabs: fast mode (the image changes a little)
+    readonly CheckBox fast = new() { AutoSize = true };
+
     // bottom
     readonly TextBox outputFolder = new() { ReadOnly = true, Width = 520 };
     readonly Button outputBrowse = new() { AutoSize = true };
@@ -125,8 +128,14 @@ public sealed class MainForm : Form, IArqBackend
     readonly Label apiHelp = new() { AutoSize = true, MaximumSize = new Size(940, 0), ForeColor = SystemColors.GrayText };
     readonly Label apiState = new() { AutoSize = true, MaximumSize = new Size(940, 0) };
 
-    public MainForm()
+    public MainForm() : this(AppSettings.DefaultPath())
     {
+    }
+
+    /// <summary>With another settings file (the tests must not touch the user's).</summary>
+    internal MainForm(string settingsFile)
+    {
+        settingsPath = settingsFile;
         s = AppSettings.Load(settingsPath);
         if (string.IsNullOrEmpty(s.Language))
             s.Language = Localizer.DefaultLanguage(CultureInfo.CurrentUICulture);
@@ -448,6 +457,7 @@ public sealed class MainForm : Form, IArqBackend
         Add(tabs, SizeType.Absolute, 380);
         tabsRow = r.RowCount - 1;
         tabs.SizeChanged += (_, _) => FitTabs();
+        Add(Bind(fast, "fast"));
         Add(memNote);
 
         // output + generate
@@ -527,6 +537,7 @@ public sealed class MainForm : Form, IArqBackend
         t2iSteps.Name = "t2iSteps";
         t2iCount.Name = "t2iCount";
         t2iSeed.Name = "t2iSeed";
+        fast.Name = "fast";
         outputFolder.Name = "outputFolder";
         outputBrowse.Name = "outputBrowse";
         outputOpen.Name = "outputOpen";
@@ -588,6 +599,11 @@ public sealed class MainForm : Form, IArqBackend
             runCts?.Cancel();
             stop.Enabled = false;
             SetStatus("statusStopping");
+        };
+        fast.CheckedChanged += (_, _) =>
+        {
+            SaveSettings();
+            UpdateMemNote();
         };
         tabs.SelectedIndexChanged += (_, _) =>
         {
@@ -686,6 +702,7 @@ public sealed class MainForm : Form, IArqBackend
         foreach (var a in Sizes.T2I)
             aspect.Items.Add(a.Aspect);
         aspect.SelectedIndex = Math.Max(0, Array.FindIndex(Sizes.T2I, a => a.Aspect == s.T2I.Aspect));
+        fast.Checked = s.Fast;
         editMode = s.Tab == "edit";
         tabs.SelectedTab = editMode ? editTab : t2iTab;
         apiPort.Value = s.ApiPort;
@@ -718,6 +735,7 @@ public sealed class MainForm : Form, IArqBackend
         if (t2iSize.SelectedItem is Choice<ImageSize> sz)
             s.T2I.Size = $"{sz.Value.Width}x{sz.Value.Height}";
         s.Tab = editMode ? "edit" : "t2i";
+        s.Fast = fast.Checked;
         s.ApiEnabled = apiOn.Checked;
         s.ApiPort = (int)apiPort.Value;
         try
@@ -811,6 +829,7 @@ public sealed class MainForm : Form, IArqBackend
         apiTab.Text = T("tabApi");
         editLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
         t2iLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
+        tips.SetToolTip(fast, T("fastTip"));
         editSeed.PlaceholderText = T("seedRandom");
         t2iSeed.PlaceholderText = T("seedRandom");
         RelabelCombo(longSide);
@@ -1087,12 +1106,12 @@ public sealed class MainForm : Form, IArqBackend
         long modelBytes = 0;
         if (model != null)
         {
-            modelBytes = model.Bytes;
+            modelBytes = ModelScanner.LoadedBytes(model, fast.Checked);
             if (!model.IsCheckpoint)
                 modelBytes += ((textEncoder.SelectedItem as ModelFile)?.Bytes ?? 0) + ((vae.SelectedItem as ModelFile)?.Bytes ?? 0);
         }
         var loraBytes = (edit ? editLoras : t2iLoras).Value.Sum(l => scan.Find(ModelKind.Lora, l.Name)?.Bytes ?? 0);
-        return (modelBytes, loraBytes, model == null ? 0 : ModelScanner.StepBytes(model));
+        return (modelBytes, loraBytes, model == null ? 0 : ModelScanner.StepBytes(model, fast.Checked));
     }
 
     void UpdateMemNote()
@@ -1201,7 +1220,7 @@ public sealed class MainForm : Form, IArqBackend
 
     /// <summary>The same for the models of a request (sd-server is started for it).</summary>
     static GenerationRequest PreloadRequest(GenerationRequest r) =>
-        WorkflowBuilder.PreloadRequest(r.Mode, r.Model, r.ModelIsCheckpoint, r.TextEncoder, r.Vae, r.Runtime);
+        WorkflowBuilder.PreloadRequest(r.Mode, r.Model, r.ModelIsCheckpoint, r.TextEncoder, r.Vae, r.Runtime, r.Fast);
 
     /// <summary>--max-ram from the memory free right now (before sd-server starts, after our old one has stopped).</summary>
     void MeasureRam()
@@ -1222,7 +1241,7 @@ public sealed class MainForm : Form, IArqBackend
         if (!checkpoint && (te == null || v == null))
             return null;
         return WorkflowBuilder.PreloadRequest(edit ? Mode.Edit : Mode.T2I, model.Name, checkpoint,
-            checkpoint ? "" : te!.Name, checkpoint ? "" : v!.Name, model.Runtime);
+            checkpoint ? "" : te!.Name, checkpoint ? "" : v!.Name, model.Runtime, fast.Checked);
     }
 
     /// <summary>Writes the preload body next to the engine log; null when there is nothing to preload.</summary>
@@ -1374,6 +1393,7 @@ public sealed class MainForm : Form, IArqBackend
             Runtime = model.Runtime,
             TextEncoder = checkpoint ? "" : te!.Name,
             Vae = checkpoint ? "" : v!.Name,
+            Fast = fast.Checked,
         };
     }
 
@@ -1612,7 +1632,8 @@ public sealed class MainForm : Form, IArqBackend
             (int)t2iSteps.Value,
             maxPixels,
             SharedFor(QwenRuntime.Qwen21).TextEncoder?.Name ?? "",
-            SharedFor(QwenRuntime.Qwen21).Vae?.Name ?? "");
+            SharedFor(QwenRuntime.Qwen21).Vae?.Name ?? "",
+            fast.Checked);
         if (InvokeRequired)
             Invoke(Read);
         else

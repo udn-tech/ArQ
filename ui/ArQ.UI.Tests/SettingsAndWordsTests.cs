@@ -15,6 +15,7 @@ public class SettingsTests
         var s = AppSettings.Load(path);
         Assert.StartsWith("arq_", s.ApiKey);
         Assert.False(s.ApiEnabled);
+        Assert.False(s.Fast); // off until the user turns it on
         Assert.Equal(8, s.Edit.Steps);
         s.Language = "en";
         s.ModelFolder = @"C:\path\to\StabilityMatrix\Data\Models";
@@ -25,6 +26,7 @@ public class SettingsTests
         s.Tab = "edit";
         s.ApiEnabled = true;
         s.ApiPort = 7999;
+        s.Fast = true;
         s.Save(path);
         var back = AppSettings.Load(path);
         Assert.Equal("en", back.Language);
@@ -35,6 +37,7 @@ public class SettingsTests
         Assert.Equal("edit", back.Tab);
         Assert.True(back.ApiEnabled);
         Assert.Equal(7999, back.ApiPort);
+        Assert.True(back.Fast);
         Assert.Equal(s.ApiKey, back.ApiKey);
     }
 

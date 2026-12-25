@@ -258,6 +258,24 @@ def test_values_sigmas_and_steps(exe, models):
 @pytest.mark.parametrize("options,ok", [
     ({"vae_tile": 0, "ref_megapixels": 1.0, "multi_gpu": "none", "attention": "flash"}, True),
     ({"multi_gpu": "layer", "device2": "SYCL1"}, True),
+    ({"fast": True}, True), ({"fast": "true"}, False),
     ({"multi_gpu": "layer"}, False), ({"multi_gpu": "cfg", "device2": "SYCL1"}, False), ({"unknown": 1}, False)])
 def test_options(exe, models, options, ok):
     assert build(exe, models, load("custom_qwen_image_21_edit.json"), options=options)["ok"] is ok
+
+
+@pytest.mark.parametrize("gguf", [False, True])
+def test_fast_matches_the_client(exe, models, gguf):
+    """The step cache, and a GGUF loaded as BF16 (also by --arq-preload, or the job would read it again)."""
+    p, name = params(models, seed=7, fast=True), "custom_qwen_image_21_edit.json"
+    if gguf:
+        name = "custom_qwen_image_21_edit_gguf_lora.json"
+        p.model = f"{models}/DiffusionModels/qwen-image-2.1-custom-Q8_0.gguf"
+        p.loras = [qwen_edit.Lora(f"{models}/Lora/qwen21-style.safetensors", 1.0)]
+    on = build(exe, models, load(name), values={"seed": 7}, options={"fast": True})
+    off = build(exe, models, load(name), values={"seed": 7})
+    assert (on["values"]["fast"], off["values"]["fast"]) == (True, False)
+    assert workflow_dgl.compare(on["source"], qwen_edit.render_script_21(p)) == []
+    for part in ("source", "preload"):
+        assert ('wtype = "bf16"' in on[part]) is gguf
+        assert "wtype" not in off[part]

@@ -85,6 +85,9 @@ public sealed class AppSettings
     public int ApiPort { get; set; } = DefaultApiPort;
     public string ApiKey { get; set; } = "";
     public int EnginePort { get; set; } = EngineLaunch.DefaultPort;
+    /// <summary>Fast mode, for both tabs: some steps are estimated from the ones before, so the image changes a little.
+    /// False (the default): the same image as always.</summary>
+    public bool Fast { get; set; }
     /// <summary>How the image window compares an edit with its source: "single", "side" (the default) or "slide".</summary>
     public string ViewerCompare { get; set; } = CompareView.Key(CompareView.Default);
 

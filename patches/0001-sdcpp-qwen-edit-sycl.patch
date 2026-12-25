@@ -2961,10 +2961,10 @@ index e97aff0..edbef0c 100644
      }
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..844d8f6
+index 0000000..32a2d48
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1971 @@
+@@ -0,0 +1,1997 @@
 +// ArQ: turn a ComfyUI workflow (API format) for the Qwen-Image family into a DGL program.
 +//
 +// The builder does not translate nodes one by one. It walks back from the save node, checks that
@@ -3048,6 +3048,7 @@ index 0000000..844d8f6
 +        std::string device2       = "";
 +        std::string params_backend = "cpu";
 +        std::string attention     = "flash";
++        bool fast                 = false;  // skip some steps: the image changes a little (qwen_edit.fast_cache)
 +    };
 +
 +    struct ImageInput {
@@ -4362,6 +4363,26 @@ index 0000000..844d8f6
 +            return out;
 +        }
 +
++        // Fast mode: the first and last steps are always computed, and with fewer steps than FAST_MIN_STEPS all of them.
++        constexpr size_t FAST_MIN_STEPS  = 6;
++        constexpr size_t FAST_LONG_STEPS = 16;  // from here on "taylorseer" skips two steps in a row, below one
++        constexpr int FAST_WARMUP_STEPS  = 3;
++
++        // The step cache of the fast mode as the last argument of sample(), or "" (the same as qwen_edit.fast_cache).
++        // A sampler that adds new noise at every step needs "spectrum", which extends the denoised image: the output of
++        // the model, which "taylorseer" extends, holds the noise of the step before, and that would stay in the image.
++        inline std::string fast_cache(const Plan& p) {
++            const size_t steps = p.sigmas.size() - 1;
++            if (!p.options.fast || steps < FAST_MIN_STEPS)
++                return "";
++            if (p.sampler.eta > 0)
++                return ",\n                    cache = cache(mode = \"spectrum\", spectrum_w = 0.0, spectrum_window_size = 2, "
++                       "spectrum_flex_window = 0.0, spectrum_warmup_steps = " +
++                       std::to_string(FAST_WARMUP_STEPS) + ", spectrum_stop_percent = 0.95)";
++            return ",\n                    cache = cache(mode = \"taylorseer\", max_warmup_steps = " + std::to_string(FAST_WARMUP_STEPS) +
++                   ", taylorseer_skip_interval = " + (steps >= FAST_LONG_STEPS ? "2" : "1") + ")";
++        }
++
 +        inline std::string sample_lines(const Plan& p) {
 +            std::string out = "    sigmas = tensor::vector([" + sigma_list(p.sigmas) + "])\n";
 +            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
@@ -4370,7 +4391,7 @@ index 0000000..844d8f6
 +                   ", eta = " + py_float(p.sampler.eta) + ",\n                    extra_args = " + quote(p.sampler.extra);
 +            if (p.latent.mask)
 +                out += ", base = base, denoise_mask = denoise_mask";
-+            out += ")\n";
++            out += fast_cache(p) + ")\n";
 +            out += "    pixels = vae_decode(vae, dit_to_vae_latents(vae, latent)" + tiling_arg(p.options) + ")\n";
 +            out += "    return image::encode(pixels, format = \"png\")\n";
 +            return out;
@@ -4628,8 +4649,12 @@ index 0000000..844d8f6
 +                        throw bad("attention must be auto, flash or off");
 +                    o.attention = s;
 +                }
++            } else if (k == "fast") {
++                if (!v.is_boolean())
++                    throw bad("fast must be true or false");
++                o.fast = v.get<bool>();
 +            } else {
-+                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention)");
++                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention, fast)");
 +            }
 +        }
 +        return o;
@@ -4884,6 +4909,7 @@ index 0000000..844d8f6
 +            {"cfg", s.cfg},
 +            {"denoise", s.denoise},
 +            {"eta", s.eta},
++            {"fast", p.options.fast},
 +            {"model_sampling", p.model.shift ? "ModelSamplingAuraFlow" : "ModelSamplingFlux"},
 +            {"shift", p.model.shift.value_or(default_flux_shift)},
 +            {"cfg_norm", p.cfg_norm},

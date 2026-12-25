@@ -100,6 +100,29 @@ public class ApiRequestTests
         Assert.Equal((1664, 928), (sized.Width, sized.Height));
     }
 
+    /// <summary>fast: what the request says, else the check box in the window.</summary>
+    [Theory]
+    [InlineData("""{"prompt": "a cat"}""", false, false)]
+    [InlineData("""{"prompt": "a cat"}""", true, true)]
+    [InlineData("""{"prompt": "a cat", "fast": true}""", false, true)]
+    [InlineData("""{"prompt": "a cat", "fast": false}""", true, false)]
+    public void FastModeFollowsTheRequestThenTheWindow(string json, bool window, bool expected)
+    {
+        using var t = new TempDir();
+        var c = Context(t) with { Fast = window };
+        Assert.Equal(expected, ApiRequests.Parse(J(json), Mode.T2I, c).Fast);
+        Assert.Equal(window, (bool)ApiRequests.Catalog(c)["default_fast"]!);
+    }
+
+    [Fact]
+    public void FastModeMustBeABoolean()
+    {
+        using var t = new TempDir();
+        Assert.Contains("fast", Assert.Throws<ApiException>(() => ApiRequests.Parse(J("""{"prompt": "a cat", "fast": "yes"}"""), Mode.T2I, Context(t))).Message);
+        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() != McpHandler.ToolList))
+            Assert.Equal("boolean", tool!["inputSchema"]!["properties"]!["fast"]!["type"]!.ToString());
+    }
+
     [Fact]
     public void EditTakesTheImageAndTheLongSide()
     {
@@ -462,6 +485,8 @@ public class GeneratorTests
         Assert.InRange(r[0], 0, Generator.MaxRandomSeed);
         Assert.Equal("ArQ_20261223-213005_edit_seed42_steps8_1024x768.png",
             Generator.FileName(Mode.Edit, 42, 8, 1024, 768, new DateTime(2026, 12, 23, 21, 30, 5)));
+        Assert.Equal("ArQ_20261223-213005_t2i_seed42_steps25_fast_1024x1024.png",
+            Generator.FileName(Mode.T2I, 42, 25, 1024, 1024, new DateTime(2026, 12, 23, 21, 30, 5), fast: true));
         using var t = new TempDir();
         File.WriteAllBytes(Path.Combine(t.Path, "a.png"), []);
         Assert.Equal(Path.Combine(t.Path, "a_2.png"), Generator.UniquePath(t.Path, "a.png"));

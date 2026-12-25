@@ -389,7 +389,7 @@ public class ImageViewerTests
         control.GetType().GetMethod(method, BindingFlags.NonPublic | BindingFlags.Instance, [typeof(EventArgs)])!.Invoke(control, [EventArgs.Empty]);
 
     /// <summary>Windows want a single-threaded apartment; an assertion that fails there fails the test.</summary>
-    static void OnWindowThread(Action test)
+    internal static void OnWindowThread(Action test)
     {
         Exception? error = null;
         var thread = new Thread(() =>

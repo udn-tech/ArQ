@@ -52,6 +52,12 @@ def test_cfg1_and_sdcli():
     assert "out_w = 1024" in src and "out_h = 768" in src and "tiling(" not in src and 'method = "euler"' in src
 
 
+def test_fast_mode_adds_only_the_step_cache():
+    on, off = (qwen_t2i.render_t2i_script(T2IParams(steps=20, fast=f)) for f in (True, False))
+    assert "spectrum_window_size = 2" in on and check_dgl.check(on) == []
+    assert on.replace(qwen_t2i.fast_cache(20, 0.5), "") == off
+
+
 def test_bad_size():
     with pytest.raises(ValueError):
         qwen_t2i.render_t2i_script(T2IParams(width=1000))

@@ -93,10 +93,38 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
    or both under a divider you drag. The left and right keys, or the round arrow that comes up when the mouse is near
    a side, go to the picture made before or after it. Photos taken upright on a phone or camera (EXIF orientation) are turned upright
    before they are sent to the engine.
+   **Fast mode (the image changes a little)** is a check box under the tabs, off at first. See [Fast mode](#fast-mode).
 5. Optional: on the **API and MCP** tab, open an HTTP API and an MCP server so that other apps and AI agents
    can make pictures while ArQ UI is open. Requests from other PCs need the key shown in the window.
 
 The window speaks English and Japanese. Settings are kept in `%LOCALAPPDATA%\ArQ-UI\settings.json`.
+
+## Fast mode
+
+ArQ has two modes. With fast mode off, the default, every step is computed and the image is the same as without this feature.
+With fast mode on, some steps are not computed but estimated from the steps before. The same seed then gives the same
+composition with small differences in fine detail.
+
+- Steps skipped with Qwen-Image 2.1: 2 of 8, 12 of 25. With 25xx models: 2 of 8, 8 of 20. With fewer than 6 steps nothing is skipped.
+  The first and the last steps are always computed. The engine log shows the count.
+- Qwen-Image 2.1 with a quantized `.gguf` model: fast mode also converts the weights to BF16 when it loads them, because the
+  matrix units of the GPU take BF16 directly. The file does not change. It needs about 14 GB of RAM for the model instead of 8 GB.
+- Images of 25xx models change more than those of 2.1: background shapes, small signs, sometimes the turn of a head.
+
+| 1 image on an Arc Pro B50, weights already in RAM | Off | On |
+|---|---|---|
+| 2.1 edit, 1024 x 1024, 25 steps | 57 s | 31 s |
+| 2.1 text to image, 1024 x 1024, 25 steps | 52 s | 29 s |
+| 2.1 edit with a Q8_0 GGUF, 8 steps | 77-84 s | 28-30 s |
+| 25xx edit (AIO), 1024 x 1024, 8 steps | 38 s | 29 s |
+| 25xx text to image (2512), 1328 x 1328, 20 steps, CFG 4 | 149 s | 90 s |
+
+| Where | How to turn it on |
+|---|---|
+| ArQ UI | the check box; it is remembered |
+| HTTP API and MCP of ArQ UI | `"fast": true` in the request (left out: the check box decides) |
+| `POST /arq/v1/workflow` | `"options": {"fast": true}` |
+| `qwen_edit.py` | `--fast`, or `EditParams(fast=True)` / `Edit21Params(fast=True)` |
 
 ## Use the engine only
 
@@ -123,6 +151,7 @@ For Qwen-Image 2.1, use `start_server21.bat 7862 --max-ram 40 --max-vram "SYCL0=
   (`images`) and values to replace (`values`: `prompt`, `negative`, `seed`, `steps`, `cfg`, `denoise`).
   `sd-server` takes KSampler with `euler` or `euler_ancestral` and the `simple` or `beta` scheduler; anything it cannot run
   is refused with the names of the nodes.
+  `options` takes values a workflow does not have, such as `"fast": true` ([Fast mode](#fast-mode)).
   It answers with a job to poll. Add `"dry_run": true` to check a workflow without using the GPU.
 - `sd-server` has no authentication. Keep it on `127.0.0.1`; do not open it to the network.
 

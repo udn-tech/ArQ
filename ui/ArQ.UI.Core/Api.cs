@@ -17,7 +17,8 @@ public sealed record ApiContext(
     int T2ISteps,
     long MaxPixels,
     string TextEncoder21 = "",
-    string Vae21 = "")
+    string Vae21 = "",
+    bool Fast = false)
 {
     public string TextEncoderFor(QwenRuntime r) => r == QwenRuntime.Qwen21 ? TextEncoder21 : TextEncoder;
 
@@ -60,6 +61,14 @@ public static class ApiRequests
 
     static string? Str(JsonObject o, string k) => o[k] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
+    static bool? Bool(JsonObject o, string k)
+    {
+        var n = o[k];
+        if (n == null)
+            return null;
+        return n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : throw new ApiException($"{k} must be true or false");
+    }
+
     static long? Long(JsonObject o, string k)
     {
         var n = o[k];
@@ -94,7 +103,7 @@ public static class ApiRequests
     /// the bytes as they are.</summary>
     public static GenerationRequest Parse(JsonObject o, Mode mode, ApiContext c, Func<byte[], int, byte[]>? turn = null)
     {
-        var known = new HashSet<string> { "mode", "prompt", "loras", "steps", "count", "seed", "size", "aspect", "image", "long_side", "model" };
+        var known = new HashSet<string> { "mode", "prompt", "loras", "steps", "count", "seed", "size", "aspect", "image", "long_side", "model", "fast" };
         foreach (var k in o.Select(p => p.Key))
             if (!known.Contains(k))
                 throw new ApiException($"unknown field {k} (known: {string.Join(", ", known)})");
@@ -218,6 +227,7 @@ public static class ApiRequests
             Runtime = runtime,
             TextEncoder = model.IsCheckpoint ? "" : c.TextEncoderFor(runtime),
             Vae = model.IsCheckpoint ? "" : c.VaeFor(runtime),
+            Fast = Bool(o, "fast") ?? c.Fast,
         };
     }
 
@@ -254,6 +264,8 @@ public static class ApiRequests
             ["edit_long_sides"] = new JsonArray(Sizes.LongSides.Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
             ["edit_recommended_long_side"] = Sizes.RecommendedLongSide(c.MaxPixels),
             ["default_steps"] = new JsonObject { ["edit"] = c.EditSteps, ["t2i"] = c.T2ISteps },
+            // fast mode when a request leaves it out: the check box in the window
+            ["default_fast"] = c.Fast,
         };
     }
 
@@ -264,6 +276,7 @@ public static class ApiRequests
             var o = new JsonObject
             {
                 ["file"] = i.Path, ["seed"] = i.Seed, ["width"] = i.Width, ["height"] = i.Height, ["steps"] = i.Steps,
+                ["fast"] = i.Fast,
             };
             if (withPng)
                 o["png_base64"] = Convert.ToBase64String(i.Png);

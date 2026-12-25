@@ -1,9 +1,10 @@
 """Tests of what goes to GitHub (tools/release_github.py, release_repo/, the license texts in the zips).
 
-No network. They check that only a source snapshot (without work rules, version ledger and internal documents), the
-zips and their sha256 are sent, that private information (user folders, mail, LAN addresses, ssh targets, private
-words) stops it, that the commit made for GitHub is a single one without history, and that every file in the zips is
-listed in THIRD_PARTY_NOTICES.txt.
+No network (ssh, scp and gh are stand-ins). They check that only a source snapshot (without work rules, version ledger
+and internal documents), the zips and their sha256 are sent, that private information (user folders, mail, LAN
+addresses, ssh targets, private words) stops it, that the commit made for GitHub is a single one without history, that
+--prepare gets the files and lists what is not ready, and that every file in the zips is listed in
+THIRD_PARTY_NOTICES.txt.
 
 Example values are put together from pieces so that this file passes the scan itself (none are real).
 """
@@ -379,6 +380,166 @@ def test_missing_zip_stops(tmp_path):
         rg.collect_assets(tmp_path, "v9.9.9")
 
 
+class FakeMachines:
+    """Stands in for ssh, scp and gh (git stays real). files is what the build machine has in v9.9.9."""
+
+    def __init__(self, monkeypatch, files: dict[str, bytes]):
+        self.files = files
+        self.online = True
+        self.push = "true"
+        self.release: list[str] | None = None
+        self.calls: list[list[str]] = []
+        self.real = rg.run
+        monkeypatch.setattr(rg, "run", self.run)
+        monkeypatch.setattr(rg.shutil, "which", lambda name: name)
+
+    def run(self, cmd, **kw):
+        if cmd[0] not in ("ssh", "scp", "gh"):
+            assert "push" not in cmd and "clone" not in cmd
+            return self.real(cmd, **kw)
+        self.calls.append(cmd)
+        code, out, err = getattr(self, cmd[0])(cmd)
+        return subprocess.CompletedProcess(cmd, code, out, err)
+
+    def ssh(self, cmd):
+        assert "BatchMode=yes" in cmd and cmd[-2:] == ["builder", "exit"]
+        return (0, "", "") if self.online else (255, "", "connect to host builder: timed out")
+
+    def scp(self, cmd):
+        folder, name = cmd[-2].rsplit("/", 1)
+        assert folder == "builder:packed/windows/v9.9.9"
+        if name not in self.files:
+            return 1, "", "No such file or directory"
+        Path(cmd[-1]).write_bytes(self.files[name])
+        return 0, "", ""
+
+    def gh(self, cmd):
+        if cmd[1] == "api":
+            return (0, self.push + "\n", "") if self.push else (1, "", "not logged in")
+        assert cmd[1:3] == ["release", "view"], "prepare only reads"
+        if self.release is None:
+            return 1, "", "release not found"
+        return 0, json.dumps({"assets": [{"name": n} for n in self.release]}), ""
+
+    def copied(self) -> list[str]:
+        return [c[-2].rsplit("/", 1)[1] for c in self.calls if c[0] == "scp"]
+
+
+@pytest.fixture
+def machines(tmp_path, monkeypatch):
+    """A repo without zips, and a build machine that has the four files."""
+    made = _make_dist(tmp_path, "v9.9.9", {"README.txt": b"hello"})
+    fake = FakeMachines(monkeypatch, {f.name: f.read_bytes() for f in made.iterdir()})
+    fake.root = _repo(tmp_path, {})
+    fake.dist = fake.root / "dist" / "windows" / "v9.9.9"
+    return fake
+
+
+PREPARE = ["--prepare", "--from", "builder:packed/windows/"]
+
+
+def test_prepare_copies_what_is_missing(machines, capsys):
+    assert rg.main(PREPARE, root=machines.root) == 0
+    assert {f.name: f.read_bytes() for f in machines.dist.iterdir()} == machines.files
+    assert sorted(machines.copied()) == sorted(rg.upload_names("v9.9.9"))
+    out = capsys.readouterr().out
+    assert "Ready: release v9.9.9" in out and "is not there yet" in out
+
+
+def test_prepare_does_not_copy_again(machines):
+    """Only what is missing is copied. With everything there, the build machine is not even asked."""
+    assert rg.main(PREPARE, root=machines.root) == 0
+    one = machines.dist / rg.asset_names("v9.9.9")[0]
+    one.unlink()
+    machines.calls.clear()
+    assert rg.main(PREPARE, root=machines.root) == 0
+    assert machines.copied() == [one.name]
+    machines.calls.clear()
+    machines.online = False
+    assert rg.main(PREPARE, root=machines.root) == 0
+    assert rg.main(["--prepare"], root=machines.root) == 0
+    assert {c[0] for c in machines.calls} == {"gh"}
+
+
+def test_prepare_lists_everything_that_is_not_ready(machines, capsys):
+    """A missing zip, the login of gh and private information in the source are shown in one run."""
+    ui, engine = rg.asset_names("v9.9.9")
+    del machines.files[ui]
+    machines.push = ""
+    (machines.root / "qwen_edit.py").write_text(f"# {LAN_IPS[0]}\n")
+    _git(machines.root, "commit", "-q", "-am", "second")
+    assert rg.main(PREPARE, root=machines.root) == 1
+    err = capsys.readouterr().err
+    assert "not ready (nothing was sent)" in err
+    assert f"{ui} (cannot copy it" in err and "No such file" in err
+    assert "gh cannot use" in err and "not logged in" in err
+    assert "qwen_edit.py:1: LAN address" in err
+    assert engine not in err and (machines.dist / engine).is_file()
+
+
+def test_prepare_without_connection(machines, capsys):
+    machines.online = False
+    assert rg.main(PREPARE, root=machines.root) == 1
+    err = capsys.readouterr().err
+    assert "cannot connect to builder" in err and "timed out" in err
+    assert all(f"{n} (not copied)" in err for n in rg.upload_names("v9.9.9"))
+    assert machines.copied() == [] and not machines.dist.exists()
+
+
+def test_prepare_without_from_lists_the_missing_files(machines, capsys):
+    assert rg.main(["--prepare"], root=machines.root) == 1
+    err = capsys.readouterr().err
+    assert all(f"{n} (give --from" in err for n in rg.upload_names("v9.9.9"))
+
+
+def test_prepare_stops_when_a_copied_zip_does_not_match(machines, capsys):
+    """The zip is not kept, so that the next run copies it again. No half copy stays either."""
+    name = rg.asset_names("v9.9.9")[1]
+    good, machines.files[name] = machines.files[name], b"broken"
+    assert rg.main(PREPARE, root=machines.root) == 1
+    assert f"sha256 of the copied {name} does not match" in capsys.readouterr().err
+    assert sorted(f.name for f in machines.dist.iterdir()) == sorted(set(machines.files) - {name})
+    machines.files[name] = good
+    assert rg.main(PREPARE, root=machines.root) == 0
+
+
+def test_prepare_does_not_overwrite_a_zip_that_does_not_match(machines, capsys):
+    assert rg.main(PREPARE, root=machines.root) == 0
+    z = machines.dist / rg.asset_names("v9.9.9")[0]
+    z.write_bytes(b"other")
+    machines.calls.clear()
+    assert rg.main(PREPARE, root=machines.root) == 1
+    assert f"sha256 of {z.name} does not match" in capsys.readouterr().err
+    assert z.read_bytes() == b"other" and machines.copied() == []
+
+
+def test_prepare_looks_at_the_release_on_github(machines, capsys):
+    """The same files: ready (sending does nothing). Other files: not ready, never overwritten."""
+    machines.release = rg.upload_names("v9.9.9")
+    assert rg.main(PREPARE, root=machines.root) == 0
+    assert "already there with the same files" in capsys.readouterr().out
+    machines.release = machines.release[:2]
+    assert rg.main(PREPARE, root=machines.root) == 1
+    assert "already exists with other assets" in capsys.readouterr().err
+    machines.release, machines.push = None, "false"
+    assert rg.main(PREPARE, root=machines.root) == 1
+    assert "may not push" in capsys.readouterr().err
+
+
+def test_sending_stops_without_the_files(machines, monkeypatch):
+    """Sending checks the files itself too, so nothing goes out when --prepare was skipped."""
+    monkeypatch.setattr(rg, "push_source", lambda *a: pytest.fail("sent"))
+    monkeypatch.setattr(rg, "create_release", lambda *a: pytest.fail("sent"))
+    assert rg.main([], root=machines.root) == 1
+    assert machines.calls == []
+
+
+@pytest.mark.parametrize("source", ["builder", ":packed", "-oX=y:packed", "builder:"])
+def test_from_must_be_host_and_folder(source):
+    with pytest.raises(rg.ReleaseError, match="HOST:DIR"):
+        rg.parse_source(source)
+
+
 def test_notices_cover_every_packed_file():
     text = NOTICES.read_text(encoding="utf-8")
     for name in ENGINE_BIN:
@@ -409,7 +570,11 @@ def test_two_runtimes_are_packed_and_documented():
 
 def test_ledger_releases_with_this_script():
     ledger = json.loads((ROOT / "makimura-versions.json").read_text(encoding="utf-8"))
-    assert ledger["main"]["release"] == ["python3 tools/release_github.py"]
+    ready, send = ledger["main"]["release"]  # the steps run in this order, and stop at the first that fails
+    assert ready.startswith("python3 tools/release_github.py --prepare --from ")
+    assert send == "python3 tools/release_github.py"
+    host, folder = rg.parse_source(ready.split(" --from ", 1)[1])
+    assert host and folder.endswith("/dist/windows")
     assert rg.read_version(ROOT) == ledger["main"]["version"]
 
 

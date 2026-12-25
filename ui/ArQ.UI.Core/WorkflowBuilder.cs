@@ -38,6 +38,9 @@ public sealed class GenerationRequest
 
     public string TextEncoder { get; init; } = "";
     public string Vae { get; init; } = "";
+
+    /// <summary>Fast mode (the sd-server option fast): the image changes a little.</summary>
+    public bool Fast { get; init; }
 }
 
 /// <summary>Builds the ComfyUI workflow (API format) that sd-server reads at POST /arq/v1/workflow (arq_workflow.hpp).
@@ -339,15 +342,21 @@ public static class WorkflowBuilder
             images[ImageKey] = Convert.ToBase64String(r.SourceImage);
         body["images"] = images;
         // Qwen-Image 2.1: the reference is the scaled source itself, so it has the output's size already
+        var options = new JsonObject();
         if (r.Mode == Mode.Edit && r.Runtime == QwenRuntime.Qwen25xx)
-            body["options"] = new JsonObject { ["ref_megapixels"] = RefMegapixels(r) };
+            options["ref_megapixels"] = RefMegapixels(r);
+        // left out when off: the request is then the same as without the mode
+        if (r.Fast)
+            options["fast"] = true;
+        if (options.Count > 0)
+            body["options"] = options;
         return body;
     }
 
     /// <summary>The models of a tab, for sd-server --arq-preload. Only the model files matter: sd-server loads them with
     /// the same arguments as a job of the same tab, so the job finds the weights already read. No LoRA (merges run in jobs).</summary>
     public static GenerationRequest PreloadRequest(Mode mode, string model, bool checkpoint, string textEncoder, string vae,
-        QwenRuntime runtime = QwenRuntime.Qwen25xx) => new()
+        QwenRuntime runtime = QwenRuntime.Qwen25xx, bool fast = false) => new()
     {
         Mode = mode,
         Prompt = "preload",
@@ -359,10 +368,18 @@ public static class WorkflowBuilder
         Runtime = runtime,
         TextEncoder = textEncoder,
         Vae = vae,
+        Fast = fast,
     };
 
-    /// <summary>The body of sd-server --arq-preload: the workflow of <see cref="PreloadRequest"/>, no images.</summary>
-    public static JsonObject PreloadBody(GenerationRequest r) => new() { ["workflow"] = Build(r, 0, preload: true) };
+    /// <summary>The body of sd-server --arq-preload: the workflow of <see cref="PreloadRequest"/>, no images.
+    /// Fast mode goes with it, since it loads a GGUF in another precision.</summary>
+    public static JsonObject PreloadBody(GenerationRequest r)
+    {
+        var body = new JsonObject { ["workflow"] = Build(r, 0, preload: true) };
+        if (r.Fast)
+            body["options"] = new JsonObject { ["fast"] = true };
+        return body;
+    }
 
     public static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 }

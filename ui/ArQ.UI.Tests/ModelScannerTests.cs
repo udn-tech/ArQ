@@ -183,5 +183,11 @@ public class ModelScannerTests
         var gguf = Path.Combine(t.Path, "qwen-image-2512-Q8_0.gguf");
         File.WriteAllBytes(gguf, [1, 2, 3]);
         Assert.Equal(3, ModelScanner.StepBytes(new ModelFile(ModelKind.EditModel, "qwen-image-2512-Q8_0.gguf", "Unet", gguf, 3)));
+        // fast mode reads a 2.1 GGUF as BF16; nothing else changes
+        var q8 = new ModelFile(ModelKind.T2IModel, "qwen-image-2.1-custom-Q8_0.gguf", "Unet", gguf, 7_600_000_000) { Runtime = QwenRuntime.Qwen21 };
+        Assert.Equal((7_600_000_000, ModelScanner.Bf16Bytes21), (ModelScanner.LoadedBytes(q8, false), ModelScanner.LoadedBytes(q8, true)));
+        Assert.Equal((7_600_000_000, ModelScanner.Bf16Bytes21), (ModelScanner.StepBytes(q8, false), ModelScanner.StepBytes(q8, true)));
+        Assert.Equal(5000, ModelScanner.StepBytes(File_("qwen_image_2.1_bf16.safetensors", "DiffusionModels", "", QwenRuntime.Qwen21), true));
+        Assert.Equal(607, ModelScanner.StepBytes(File_("Qwen-Rapid-AIO-example.safetensors", "StableDiffusion", "model.diffusion_model."), true));
     }
 }

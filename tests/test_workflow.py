@@ -300,6 +300,8 @@ def test_bad_models_are_rejected_by_name(exe, models, node, field, value, reason
     {"multi_gpu": "layer"},
     {"multi_gpu": "both", "device2": "SYCL1"},
     {"attention": "sdpa"},
+    {"fast": "true"},
+    {"fast": 1},
     {"unknown": 1},
 ])
 def test_bad_options_are_rejected(exe, models, options):
@@ -316,6 +318,38 @@ def test_options_reach_the_dgl(exe, models):
         shift=3.0, eta=0.5, sampler="res4lyf_euler", cfg_norm=1.0, vae_tile=0, multi_gpu="cfg", device2="SYCL1",
         ref_megapixels=0.5, model=f"{models}/StableDiffusion/Qwen-Rapid-AIO-example.safetensors"))
     assert workflow_dgl.compare(res["source"], py) == []
+
+
+@pytest.mark.parametrize("steps", [1, 5, 6, 8, 15, 16, 20])
+def test_fast_matches_the_client(exe, models, steps):
+    wf = load("custom_qwen_image_i2i.json")
+    p = qwen_edit.EditParams(
+        prompt="", negative=wf["138:130"]["inputs"]["prompt"], steps=steps, cfg=1.0, seed=1, megapixels=1.0,
+        shift=3.0, eta=0.5, sampler="res4lyf_euler", cfg_norm=1.0, fast=True,
+        model=f"{models}/StableDiffusion/Qwen-Rapid-AIO-example.safetensors")
+    res = build(exe, models, wf, values={"seed": 1, "steps": steps}, options={"fast": True})
+    assert res["values"]["fast"] is True
+    assert workflow_dgl.compare(res["source"], qwen_edit.render_script(p)) == []
+    # off, or left out: the script from before
+    p.fast = False
+    for options in (None, {"fast": False}):
+        res = build(exe, models, wf, values={"seed": 1, "steps": steps}, options=options)
+        assert res["values"]["fast"] is False
+        assert workflow_dgl.compare(res["source"], qwen_edit.render_script(p)) == []
+
+
+def test_fast_with_the_ancestral_sampler(exe, models):
+    """The settings of the Qwen-Rapid-AIO v23 (euler_ancestral): none of 4 steps is skipped."""
+    wf = load("official_qwen_rapid_aio_edit.json")
+    assert "cache(" not in build(exe, models, wf, options={"fast": True})["source"]
+    src = build(exe, models, wf, values={"steps": 8}, options={"fast": True})["source"]
+    assert qwen_edit.fast_cache(8, 1.0).strip(", \n") in src and check_dgl.check(src) == []
+
+
+def test_fast_keeps_the_mask_of_an_inpaint(exe, models):
+    res = build(exe, models, load("arq_qwen_image_edit_2511_inpaint.json"), values={"steps": 8}, options={"fast": True})
+    call = " ".join(res["source"].split())
+    assert "denoise_mask = denoise_mask, cache = cache(" in call and check_dgl.check(res["source"]) == []
 
 
 @pytest.mark.parametrize("values", [{"seed": -1}, {"steps": 0}, {"cfg": "x"}, {"denoise": 1.5}, {"width": 512}])
