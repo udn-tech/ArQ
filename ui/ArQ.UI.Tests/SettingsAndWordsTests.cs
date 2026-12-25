@@ -49,12 +49,15 @@ public class SettingsTests
         Assert.Equal((6, 25, 8), (s.Edit.StepsOf(StepProfile.Qwen25xx), s.Edit.StepsOf(StepProfile.Qwen21), s.Edit.StepsOf(StepProfile.Qwen21Turbo)));
         Assert.Equal(20, s.T2I.StepsOf(StepProfile.Qwen25xx));
         Assert.Empty(s.Edit.LorasOf(QwenRuntime.Qwen21));
+        Assert.Equal(4, s.Edit.StepsOf(StepProfile.RapidAio));
+        s.Edit.SetSteps(StepProfile.RapidAio, 5);
         s.Edit.SetSteps(StepProfile.Qwen21, 30);
         s.Edit.SetLoras(QwenRuntime.Qwen21, [new("b.safetensors", 0.5)]);
         s.TextEncoder21 = "te21.safetensors";
         s.Save(path);
         var back = AppSettings.Load(path);
         Assert.Equal((6, 30, 8), (back.Edit.Steps, back.Edit.Steps21, back.Edit.Steps21Turbo));
+        Assert.Equal(5, back.Edit.StepsRapidAio);
         Assert.Equal("a.safetensors", back.Edit.LorasOf(QwenRuntime.Qwen25xx).Single().Name);
         Assert.Equal("b.safetensors", back.Edit.LorasOf(QwenRuntime.Qwen21).Single().Name);
         Assert.Equal(("te25.safetensors", "te21.safetensors"), (back.TextEncoder, back.TextEncoder21));

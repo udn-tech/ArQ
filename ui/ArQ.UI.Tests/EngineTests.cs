@@ -36,6 +36,9 @@ public class EngineTests
         Assert.Equal(StepProfile.Qwen25xx, Runtimes.Profile(QwenRuntime.Qwen25xx, "z_turbo.safetensors"));
         Assert.Equal(StepProfile.Qwen21, Runtimes.Profile(QwenRuntime.Qwen21, "qwen_image_2.1_bf16.safetensors"));
         Assert.Equal(StepProfile.Qwen21Turbo, Runtimes.Profile(QwenRuntime.Qwen21, "Qwen-Image-2.1-Turbo.safetensors"));
+        Assert.Equal(StepProfile.RapidAio, Runtimes.Profile(QwenRuntime.Qwen25xx, "Qwen-Rapid-AIO-example-v23.safetensors"));
+        Assert.Equal(StepProfile.Qwen25xx, Runtimes.Profile(QwenRuntime.Qwen25xx, "Qwen-Rapid-AIO-example-v11.4.safetensors"));
+        Assert.Equal(4, Runtimes.DefaultSteps(Mode.Edit, StepProfile.RapidAio));
         Assert.Equal((8, 20, 25, 8), (Runtimes.DefaultSteps(Mode.Edit, StepProfile.Qwen25xx), Runtimes.DefaultSteps(Mode.T2I, StepProfile.Qwen25xx),
             Runtimes.DefaultSteps(Mode.Edit, StepProfile.Qwen21), Runtimes.DefaultSteps(Mode.T2I, StepProfile.Qwen21Turbo)));
     }

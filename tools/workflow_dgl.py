@@ -167,7 +167,7 @@ def _dit(prefix: str = "", timestep_zero: bool = False) -> dict[str, list[int]]:
     t = {f"{prefix}img_in.weight": [3072, 64], f"{prefix}transformer_blocks.0.img_mod.1.weight": [18432, 3072],
          f"{prefix}txt_norm.weight": [3584]}
     if timestep_zero:
-        t["__index_timestep_zero__"] = []
+        t[f"{prefix}__index_timestep_zero__"] = []
     return t
 
 
@@ -223,6 +223,9 @@ def write_fake_models(root: Path) -> Path:
     aio = {**_dit("model.diffusion_model."), **_text("text_encoders.qwen25_7b.transformer."), **_vae("vae.")}
     files = {
         "StableDiffusion/Qwen-Rapid-AIO-example.safetensors": aio,
+        # the versions made from Qwen-Image-Edit-2511 carry its mark
+        "StableDiffusion/Qwen-Rapid-AIO-example-v23.safetensors": {
+            **aio, **_dit("model.diffusion_model.", timestep_zero=True)},
         "DiffusionModels/qwen_image_2512_fp8_e4m3fn.safetensors": _dit("model.diffusion_model."),
         "DiffusionModels/qwen_image_fp8_e4m3fn.safetensors": _dit("model.diffusion_model."),
         "DiffusionModels/qwen_image_edit_fp8_e4m3fn.safetensors": _dit(),

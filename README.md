@@ -69,7 +69,9 @@ ArQ reads `.safetensors` files with the names that the Comfy-Org (ComfyUI) templ
 | VAE for 2.1 | `qwen_image_2.1_vae_bf16.safetensors` | `VAE` | `vae` |
 | LoRA (optional) | a LoRA made for the same generation (25xx or 2.1) | `Lora` | `loras` |
 
-All-in-one edit checkpoints (Qwen-Rapid-AIO) in `StableDiffusion` / `checkpoints` also work.
+All-in-one edit checkpoints (Qwen-Rapid-AIO) in `StableDiffusion` / `checkpoints` also work. ArQ UI reads the version in the
+file name: after v11 (up to the current v23) it uses the settings the author gives, `euler_ancestral` / `beta` at CFG 1, starting at
+4 steps. v11 and older, and files without a version in the name, keep the earlier settings. So keep the version in the name.
 Models derived from Qwen-Image 2.1 work when their structure is unchanged; ArQ tells them apart by the file itself, not by its name.
 GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux, Z-Image) are not supported.
 
@@ -119,6 +121,8 @@ For Qwen-Image 2.1, use `start_server21.bat 7862 --max-ram 40 --max-vram "SYCL0=
   (This cache is used by the 25xx engine only.)
 - `POST /arq/v1/workflow` (both engines) takes a ComfyUI workflow in API format (`workflow`), input images as base64
   (`images`) and values to replace (`values`: `prompt`, `negative`, `seed`, `steps`, `cfg`, `denoise`).
+  `sd-server` takes KSampler with `euler` or `euler_ancestral` and the `simple` or `beta` scheduler; anything it cannot run
+  is refused with the names of the nodes.
   It answers with a job to poll. Add `"dry_run": true` to check a workflow without using the GPU.
 - `sd-server` has no authentication. Keep it on `127.0.0.1`; do not open it to the network.
 

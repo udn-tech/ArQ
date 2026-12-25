@@ -36,9 +36,11 @@ EXPECTED = {
         [("Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors", 1.0), ("qwen_style_lora.safetensors", 0.7)],
         4, 1.0, []),
     "edit_aio_lora.json": ("edit", [1024, 768], [("qwen_style_lora.safetensors", 0.7)], 8, 1.0, ["image"]),
+    "edit_aio_v23.json": ("edit", [1024, 768], [("qwen_style_lora.safetensors", 0.7)], 4, 1.0, ["image"]),
     "edit_2511.json": ("edit", [768, 1024], [], 40, 4.0, ["image"]),
     # what sd-server --arq-preload gets (WorkflowBuilder.PreloadBody); only the model names are used
     "preload_edit_aio.json": ("edit", [1024, 1024], [], 8, 1.0, ["image"]),
+    "preload_edit_aio_v23.json": ("edit", [1024, 1024], [], 8, 1.0, ["image"]),
     "preload_t2i_2512.json": ("t2i", [1024, 1024], [], 8, 4.0, []),
 }
 
@@ -125,6 +127,18 @@ def test_aio_edit_uses_the_custom_sampler(exe, models):
     assert v["references"] == 1
 
 
+def test_new_aio_edit_uses_the_official_settings(exe, models):
+    """The Qwen-Rapid-AIO after v11: the settings of tests/workflows/official_qwen_rapid_aio_edit.json."""
+    res = workflow_dgl.build(json.loads((ARQUI / "edit_aio_v23.json").read_text(encoding="utf-8")), [models], exe=exe)
+    v = res["values"]
+    assert (v["sampler"], v["scheduler"], v["eta"]) == ("KSampler euler_ancestral", "beta", 1.0)
+    assert (v["model_sampling"], v["shift"], v["cfg_norm"]) == ("ModelSamplingFlux", 1.15, 0.0)
+    assert v["ref_timestep_zero"] is True  # from the weights
+    path = ROOT / "tests" / "workflows" / "official_qwen_rapid_aio_edit.json"
+    official = json.loads(path.read_text(encoding="utf-8"))
+    assert v["sigmas"] == workflow_dgl.build(official, [models], exe=exe)["values"]["sigmas"]
+
+
 def test_2511_uses_timestep_zero(exe, models):
     res = workflow_dgl.build(json.loads((ARQUI / "edit_2511.json").read_text(encoding="utf-8")), [models], exe=exe)
     assert res["values"]["ref_timestep_zero"] is True
@@ -164,6 +178,7 @@ def test_preload_dgl_loads_what_the_job_loads(exe, models, name):
 
 
 @pytest.mark.parametrize("preload,job", [("preload_edit_aio.json", "edit_aio_lora.json"),
+                                         ("preload_edit_aio_v23.json", "edit_aio_v23.json"),
                                          ("preload_t2i_2512.json", "t2i_2512.json")])
 def test_arqui_preload_matches_the_tab_job(exe, models, preload, job):
     """The models sd-server loads for ArQ UI's preload.json (no LoRA, no source image) are those of a job

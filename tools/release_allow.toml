@@ -61,6 +61,9 @@ names = [
     "wan2.1_vace_1.3B_fp16.safetensors", "wan_2.1_vae.safetensors", "z_image_turbo_bf16.safetensors",
     # Made-up example names
     "Qwen-2.1-Turbo-8steps.safetensors", "Qwen-Image-2.1-Turbo.safetensors", "Qwen-Rapid-AIO-example.safetensors",
+    "Qwen-Rapid-AIO-example-v11.4.safetensors", "Qwen-Rapid-AIO-example-v12.safetensors",
+    "Qwen-Rapid-AIO-example-v18.1.safetensors", "Qwen-Rapid-AIO-example-v23.safetensors",
+    "Qwen-Rapid-AIO-v1-8step.safetensors", "qwen_rapid_aio_example_V23.safetensors",
     "a.safetensors", "b.safetensors", "bad.safetensors", "merged.safetensors", "merged21.safetensors",
     "model.safetensors", "my-finetune.safetensors", "none.safetensors", "nope.safetensors",
     "qwen-edit-detail.safetensors", "qwen-image-2.1-custom-Q8_0.gguf", "qwen-image-2.1-custom.safetensors",
@@ -112,7 +115,8 @@ others = [
 ]
 # Projects, and files of stable-diffusion.cpp and ggml
 upstream = [
-    "sd.cpp", "stable-diffusion.cpp", "context.h", "convert.hpp", "diffusion_model.h", "executor.h", "fattn.hpp",
+    "sd.cpp", "stable-diffusion.cpp", "context.h", "convert.hpp", "diffusion_model.h", "element_wise.hpp",
+    "executor.h", "fattn.hpp",
     "ggml-ext.h", "ggml_compat.h", "ggml_extend_backend.h", "memory_budget.h", "model_value.h",
 ]
 # Only in the README.txt of the zips: DLLs of Windows that the programs load

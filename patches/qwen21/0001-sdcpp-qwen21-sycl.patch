@@ -2208,6 +2208,222 @@ index b5201a7..b3eb121 100644
      DGLModelSourceOptions download;
      std::string output_dir;
      std::vector<std::string> api_keys;
+diff --git a/src/core/arq_cache.hpp b/src/core/arq_cache.hpp
+new file mode 100644
+index 0000000..67d6c17
+--- /dev/null
++++ b/src/core/arq_cache.hpp
+@@ -0,0 +1,66 @@
++#ifndef __SD_CORE_ARQ_CACHE_HPP__
++#define __SD_CORE_ARQ_CACHE_HPP__
++
++#include <cstddef>
++#include <list>
++#include <utility>
++
++// ArQ: results kept in host memory for an equal request later (modulation per timestep, latents per image).
++// Keys are compared whole, never by a hash alone. The entry unused for longest leaves first when the byte limit is
++// reached. Standard library only, so the tests build it without ggml.
++
++namespace sd {
++    template <class Key, class Value>
++    class ArqLruCache {
++        struct Entry {
++            Key key;
++            Value value;
++            size_t bytes;
++        };
++        std::list<Entry> entries_;  // most recently used first
++        size_t bytes_ = 0;
++
++    public:
++        // The entry counts as used now. The pointer stays valid until the entry is replaced or dropped.
++        template <class Wanted>
++        Value* find(const Wanted& key) {
++            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++                if (it->key == key) {
++                    entries_.splice(entries_.begin(), entries_, it);
++                    return &entries_.front().value;
++                }
++            }
++            return nullptr;
++        }
++
++        // False (and nothing dropped) when the value alone is over the limit.
++        bool put(Key key, Value value, size_t bytes, size_t limit) {
++            if (bytes > limit) {
++                return false;
++            }
++            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++                if (it->key == key) {
++                    bytes_ -= it->bytes;
++                    entries_.erase(it);
++                    break;
++                }
++            }
++            while (bytes_ > limit - bytes) {
++                bytes_ -= entries_.back().bytes;
++                entries_.pop_back();
++            }
++            entries_.push_front({std::move(key), std::move(value), bytes});
++            bytes_ += bytes;
++            return true;
++        }
++
++        void clear() {
++            entries_.clear();
++            bytes_ = 0;
++        }
++        size_t size() const { return entries_.size(); }
++        size_t bytes() const { return bytes_; }
++    };
++}  // namespace sd
++
++#endif  // __SD_CORE_ARQ_CACHE_HPP__
+diff --git a/src/core/arq_prefix_store.hpp b/src/core/arq_prefix_store.hpp
+new file mode 100644
+index 0000000..fc927eb
+--- /dev/null
++++ b/src/core/arq_prefix_store.hpp
+@@ -0,0 +1,138 @@
++#ifndef __SD_CORE_ARQ_PREFIX_STORE_HPP__
++#define __SD_CORE_ARQ_PREFIX_STORE_HPP__
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++// ArQ: the K/V of a prompt and its reference images, kept in main memory from one job to the next. The prefix never looks
++// at the image being drawn, so a job that changes only the seed can take them as they are.
++// A key holds the inputs themselves and is compared whole, never by a hash alone. The owner is the runner: it has one set
++// of weights and LoRAs, and drops its entries when it goes away. Standard library only, so the tests build it alone.
++
++namespace sd {
++    struct ArqPrefixKey {
++        const void* owner = nullptr;
++        std::vector<int64_t> settings;             // shapes, types and switches the values depend on
++        std::vector<std::vector<uint8_t>> inputs;  // the bytes of every input tensor
++
++        void add(const void* data, size_t bytes) {
++            const auto* at = static_cast<const uint8_t*>(data);
++            inputs.emplace_back(at, at + bytes);
++        }
++        size_t bytes() const {
++            size_t total = settings.size() * sizeof(int64_t);
++            for (const auto& input : inputs) {
++                total += input.size();
++            }
++            return total;
++        }
++        bool operator==(const ArqPrefixKey& other) const {
++            return owner == other.owner && settings == other.settings && inputs == other.inputs;
++        }
++    };
++
++    // The tensors one after the other, in the order the owner reads them back.
++    struct ArqPrefixValues {
++        std::unique_ptr<uint8_t[]> data;
++        size_t bytes = 0;
++    };
++
++    class ArqPrefixStore {
++        struct Entry {
++            ArqPrefixKey key;
++            std::shared_ptr<const ArqPrefixValues> values;
++            size_t bytes;
++        };
++        mutable std::mutex mutex_;
++        std::list<Entry> entries_;  // most recently used first
++        std::atomic<size_t> bytes_{0};
++
++        void erase(std::list<Entry>::iterator it) {
++            bytes_ -= it->bytes;
++            entries_.erase(it);
++        }
++
++    public:
++        static ArqPrefixStore& instance() {
++            static ArqPrefixStore store;
++            return store;
++        }
++
++        // The entry counts as used now. What is returned stays valid even when the entry is dropped meanwhile.
++        std::shared_ptr<const ArqPrefixValues> find(const ArqPrefixKey& key) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++                if (it->key == key) {
++                    entries_.splice(entries_.begin(), entries_, it);
++                    return entries_.front().values;
++                }
++            }
++            return nullptr;
++        }
++
++        // Drops the entries unused for longest until `bytes` more stay within the limit. False when they never can.
++        bool make_room(size_t bytes, size_t limit) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            if (bytes > limit) {
++                return false;
++            }
++            while (bytes_ > limit - bytes) {
++                erase(std::prev(entries_.end()));
++            }
++            return true;
++        }
++
++        bool put(ArqPrefixKey key, ArqPrefixValues values, size_t limit) {
++            const size_t bytes = key.bytes() + values.bytes;
++            if (!make_room(bytes, limit)) {
++                return false;
++            }
++            auto kept = std::make_shared<const ArqPrefixValues>(std::move(values));
++            std::lock_guard<std::mutex> lock(mutex_);
++            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
++                if (it->key == key) {
++                    erase(it);
++                    break;
++                }
++            }
++            entries_.push_front({std::move(key), std::move(kept), bytes});
++            bytes_ += bytes;
++            return true;
++        }
++
++        void drop_owner(const void* owner) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            for (auto it = entries_.begin(); it != entries_.end();) {
++                auto current = it++;
++                if (current->key.owner == owner) {
++                    erase(current);
++                }
++            }
++        }
++
++        // False when there was nothing to drop.
++        bool clear() {
++            std::lock_guard<std::mutex> lock(mutex_);
++            const bool any = !entries_.empty();
++            entries_.clear();
++            bytes_ = 0;
++            return any;
++        }
++
++        size_t bytes() const { return bytes_; }
++        size_t size() const {
++            std::lock_guard<std::mutex> lock(mutex_);
++            return entries_.size();
++        }
++    };
++}  // namespace sd
++
++#endif  // __SD_CORE_ARQ_PREFIX_STORE_HPP__
 diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
 index 1c44e9c..3d85887 100644
 --- a/src/core/compute_workspace.cpp
@@ -2260,6 +2476,818 @@ index 1c44e9c..3d85887 100644
          }
          peak_scheduler_bytes_.clear();
          return true;
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 0990923..4290e19 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -1,6 +1,8 @@
+ #include "core/execution_engine.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdlib>
+ #include <deque>
+ #include <exception>
+ #include <unordered_set>
+@@ -24,7 +26,41 @@ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine()
+ }
+ 
+ namespace sd {
++    // ArQ: ARQ_SEGMENT_STATS=1 logs, per graph, where its time went outside and inside the device's work.
++    struct SegmentStats {
++        enum Phase { PLAN, BIND, CAPACITY, WEIGHTS, ALLOC, INPUTS, SUBMIT, WAIT, CAPTURE, FINISH, N };
++        using clock = std::chrono::steady_clock;
++        const bool on = enabled();
++        double ms[N]  = {};
++        clock::time_point first = clock::now(), last = first;
++
++        static bool enabled() {
++            static const bool value = [] {
++                const char* env = std::getenv("ARQ_SEGMENT_STATS");
++                return env != nullptr && std::atoi(env) != 0;
++            }();
++            return value;
++        }
++        // The time since the previous mark belongs to this phase.
++        void mark(Phase phase) {
++            if (!on)
++                return;
++            const auto now = clock::now();
++            ms[phase] += std::chrono::duration<double, std::milli>(now - last).count();
++            last = now;
++        }
++        void report(const char* name, size_t segments) const {
++            if (on)
++                LOG_INFO(
++                    "ArQ segments: %s, %zu: %.1f ms (plan %.1f, bind %.1f, capacity %.1f, weights %.1f, alloc %.1f, inputs %.1f, "
++                    "submit %.1f, wait %.1f, capture %.1f, finish %.1f)",
++                    name, segments, std::chrono::duration<double, std::milli>(clock::now() - first).count(), ms[PLAN], ms[BIND],
++                    ms[CAPACITY], ms[WEIGHTS], ms[ALLOC], ms[INPUTS], ms[SUBMIT], ms[WAIT], ms[CAPTURE], ms[FINISH]);
++        }
++    };
++
+     class GraphExecution {
++        SegmentStats stats_;
+         ExecutionEngine& engine_;
+         ExecutionSession& session_;
+         const ComputeTask& task_;
+@@ -505,10 +541,12 @@ namespace sd {
+             weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
+             if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
+                 manager_->residency().prefetch_next_model();
++            stats_.mark(SegmentStats::SUBMIT);
+             if (defer_sync)
+                 return true;
+         }
+         session_.workspace_.synchronize();
++        stats_.mark(SegmentStats::WAIT);
+         if (status != GGML_STATUS_SUCCESS) {
+             last_compute_status_ = status;
+             LOG_ERROR("%s compute failed: %s", task_.description.c_str(), ggml_status_to_string(status));
+@@ -722,6 +760,7 @@ namespace sd {
+             }
+         } active{*this, weights, segment_progress};
+ 
++        stats_.mark(SegmentStats::PLAN);
+         for (size_t index = 0; index < plan.segments.size(); ++index) {
+             const auto& segment = plan.segments[index];
+             const bool last     = index + 1 == plan.segments.size();
+@@ -805,6 +844,7 @@ namespace sd {
+                 sd_backend_is(primary.backend, "CUDA") && manager && manager->residency().weights_ready(weights.params(index))) {
+                 checkout_scratch();
+             }
++            stats_.mark(SegmentStats::BIND);
+             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
+             size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
+             auto ensure_capacity   = [&]() {
+@@ -842,6 +882,7 @@ namespace sd {
+                 }
+                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
+             };
++            stats_.mark(SegmentStats::CAPACITY);
+             const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
+             if (prepared != AllocStatus::Success) {
+                 record_failure(prepared);
+@@ -851,6 +892,7 @@ namespace sd {
+                 ready = weights.ready_prefix(index + 1);
+                 segment_progress.weights_ready(ready);
+             }
++            stats_.mark(SegmentStats::WEIGHTS);
+             // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+             if (!session_.workspace_.prepare(measurement)) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+@@ -861,6 +903,7 @@ namespace sd {
+                 record_failure(capacity);
+                 return fail_segment("workspace capacity check");
+             }
++            stats_.mark(SegmentStats::CAPACITY);
+             // The retained scheduler size includes the previous plan's scratch. Even
+             // an exact match can require arena growth, so let allocations trim the pool.
+             const bool had_cached_scratch = scratch != nullptr;
+@@ -903,12 +946,15 @@ namespace sd {
+             if (session_.workspace_.scheduler() != nullptr) {
+                 track_compute_buffer(session_.workspace_.cpu_backend());
+             }
++            stats_.mark(SegmentStats::ALLOC);
+             const auto allocated_capacity = ensure_capacity();
+             if (allocated_capacity != AllocStatus::Success) {
+                 record_failure(allocated_capacity);
+                 return fail_segment("allocated capacity check");
+             }
++            stats_.mark(SegmentStats::CAPACITY);
+             copy_data_to_backend_tensor(segment_graph);
++            stats_.mark(SegmentStats::INPUTS);
+             auto scheduler        = session_.workspace_.scheduler();
+             const bool defer_sync = overlap && !last && !sd_get_backend_eval_callback() && new_cache_bytes == 0 &&
+                                     !cache_outputs.empty() && cache_outputs.size() == segment.output_node_indices.size() &&
+@@ -949,6 +995,7 @@ namespace sd {
+                 return fail_segment("output caching");
+             }
+             sync_runtime_residency();
++            stats_.mark(SegmentStats::CAPTURE);
+             if (last) {
+                 if (read_outputs && !read_outputs()) {
+                     return fail_segment("output finalization");
+@@ -966,6 +1013,7 @@ namespace sd {
+                 return fail_segment("workspace synchronization");
+             }
+             segment_progress.computed(index + 1);
++            stats_.mark(SegmentStats::FINISH);
+             // Final outputs and callbacks can still refer to cuts until this point.
+             if (last) {
+                 release_cuts(session_.cut_cache_.prune(segment.future_cut_names));
+@@ -982,6 +1030,7 @@ namespace sd {
+             session_.logged_segment_count_ = plan.segments.size();
+         }
+         segment_progress.finish();
++        stats_.report(task_.description.c_str(), plan.segments.size());
+         return true;
+     }
+ 
+@@ -1134,6 +1183,19 @@ namespace sd {
+         sync_residency(session);
+     }
+ 
++    bool ExecutionEngine::restore_cache(ExecutionSession& session, const std::function<AllocStatus(RunnerCache&)>& fill) {
++        if (session.executing_ || !start(session)) {
++            return false;
++        }
++        const bool restored = fill(session.cache_) == AllocStatus::Success;
++        ggml_backend_synchronize(session.backend_);
++        if (!restored) {
++            session.cache_.clear();
++        }
++        sync_residency(session);
++        return restored;
++    }
++
+     void ExecutionEngine::discard_graph(ExecutionSession& session) {
+         GGML_ASSERT(!session.executing_);
+         session.cache_.graph_end(false);
+diff --git a/src/core/execution_engine.h b/src/core/execution_engine.h
+index d205ffb..09bf42d 100644
+--- a/src/core/execution_engine.h
++++ b/src/core/execution_engine.h
+@@ -101,6 +101,8 @@ namespace sd {
+         bool start(ExecutionSession& session);
+         void end(ExecutionSession& session);
+         void clear_cache(ExecutionSession& session);
++        // ArQ: takes main memory's copy of persistent tensors back, counting them as this session's device memory.
++        bool restore_cache(ExecutionSession& session, const std::function<AllocStatus(RunnerCache&)>& fill);
+         void discard_graph(ExecutionSession& session);
+         // Graphs, input data and output callbacks remain borrowed until execute returns.
+         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 559af64..22d1116 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -661,6 +661,10 @@ ggml_tensor* ggml_ext_cast_f32(GGMLRunnerContext* runner_ctx, ggml_tensor* a) {
+         out             = ggml_reshape(ctx, out, a);
+         // auto out = ggml_cast(ctx, a, GGML_TYPE_F32);
+         return out;
++    } else if (sd_backend_is(backend, "SYCL") && (a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16) && ggml_is_contiguous(a)) {
++        // ArQ: the multiply by one below is a matmul with one row and one column on the inside there, ~30 ms for one MLP
++        // weight of a LoRA merge. The copy gives the same exact F32 values.
++        return ggml_cast(ctx, a, GGML_TYPE_F32);
+     } else {
+         auto out         = ggml_reshape_2d(ctx, a, 1, ggml_nelements(a));
+         ggml_tensor* one = ggml_ext_ones(runner_ctx, 1, 1, 1, 1);  // [1,]
+@@ -850,7 +854,13 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+         if (kv_scale != 1.0f) {
+             k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
+         }
+-        k_in = ggml_cast(ctx, k_in, GGML_TYPE_F16);
++        // ArQ: SYCL's flash attention (oneDNN SDPA) takes the query in F16 too. Cast it in the graph, so the RoPE kernel
++        // before writes F16 directly (sycl_extensions.cpp); a key that is F16 already (joined with a kept prefix) is used
++        // as it is.
++        const bool sycl = sd_backend_is(backend, "SYCL");
++        if (!(sycl && k_in->type == GGML_TYPE_F16 && ggml_is_contiguous(k_in))) {
++            k_in = ggml_cast(ctx, k_in, GGML_TYPE_F16);
++        }
+ 
+         if (kv_scale != 1.0f) {
+             v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
+@@ -879,7 +889,13 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+             mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
+         }
+ 
+-        auto out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++        ggml_tensor* out = nullptr;
++        if (sycl && q_in->type == GGML_TYPE_F32) {
++            out = ggml_flash_attn_ext(ctx, ggml_cast(ctx, q_in, GGML_TYPE_F16), k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++        }
++        if (out == nullptr || !ggml_backend_supports_op(backend, out)) {
++            out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++        }
+         if (!ggml_backend_supports_op(backend, out)) {
+             return nullptr;
+         }
+diff --git a/src/core/ggml_extensions.cpp b/src/core/ggml_extensions.cpp
+index 41c2c5d..dc27c26 100644
+--- a/src/core/ggml_extensions.cpp
++++ b/src/core/ggml_extensions.cpp
+@@ -863,6 +863,9 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
+         return;
+     }
+     if (!cpu) {
++#ifdef SYCL_LANGUAGE_VERSION
++        sd_ggml_register_sycl_extensions(device);  // ArQ (sycl_extensions.cpp)
++#endif
+ #ifdef SD_BACKEND_EXTENSIONS
+ #ifdef SD_USE_VULKAN
+         // The fragment layout probe needs an initialized backend to submit GPU work.
+diff --git a/src/core/ggml_extensions.h b/src/core/ggml_extensions.h
+index 82257cd..3bf989c 100644
+--- a/src/core/ggml_extensions.h
++++ b/src/core/ggml_extensions.h
+@@ -4,6 +4,10 @@
+ #include "ggml-backend.h"
+ 
+ void sd_ggml_register_extensions(ggml_backend_t backend);
++#ifdef SYCL_LANGUAGE_VERSION
++// ArQ: registers the SYCL kernels of sycl_extensions.cpp (no-op for devices of other backends)
++void sd_ggml_register_sycl_extensions(ggml_backend_dev_t device);
++#endif
+ void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
+ 
+ #ifndef SD_USE_UPSTREAM_GGML
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 113e10a..3764c25 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -265,6 +265,11 @@ protected:
+         return !execution_session_.cache().empty();
+     }
+ 
++    // ArQ: see ExecutionEngine::restore_cache
++    bool restore_cache_tensors(const std::function<sd::AllocStatus(sd::RunnerCache&)>& fill) {
++        return execution_engine_->restore_cache(execution_session_, fill);
++    }
++
+ public:
+     bool runner_start();
+ 
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+index 9c10a08..c1fa5bf 100644
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -163,6 +163,21 @@ namespace sd {
+         return AllocStatus::Success;
+     }
+ 
++    AllocStatus RunnerCache::restore(const std::string& name, ggml_type type, int64_t ne0, int64_t ne1, const void* data) {
++        auto context = std::unique_ptr<ggml_context, decltype(&ggml_free)>(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
++        if (context == nullptr) {
++            return AllocStatus::Failed;
++        }
++        AllocStatus status;
++        auto entry = CachedTensor::allocate(backend_, name, ggml_new_tensor_2d(context.get(), type, ne0, ne1), status);
++        if (entry == nullptr) {
++            return status;
++        }
++        ggml_backend_tensor_set(entry->tensor, data, 0, ggml_nbytes(entry->tensor));
++        committed_[name] = std::move(entry);
++        return AllocStatus::Success;
++    }
++
+     void RunnerCache::graph_end(bool success) {
+         // Graph inputs can still reference the previous generation until graph end.
+         if (success) {
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+index f0888a2..583cb6e 100644
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -46,6 +46,8 @@ namespace sd {
+         size_t resident_bytes(ggml_backend_dev_t device) const;
+         bool empty() const { return committed_.empty(); }
+         AllocStatus capture(ggml_cgraph* graph);
++        // ArQ: puts a 2D tensor kept in host memory back on the device, as if a graph had captured it.
++        AllocStatus restore(const std::string& name, ggml_type type, int64_t ne0, int64_t ne1, const void* data);
+         void graph_end(bool success);
+         void clear();
+     };
+diff --git a/src/core/sycl_extensions.cpp b/src/core/sycl_extensions.cpp
+new file mode 100644
+index 0000000..e76cf58
+--- /dev/null
++++ b/src/core/sycl_extensions.cpp
+@@ -0,0 +1,496 @@
++// ArQ: SYCL kernels for sd.cpp's registered operators.
++//
++// The CUDA, Vulkan, Metal and CPU backends run sd.rope_apply.v1 as one kernel. Without a SYCL kernel the
++// operator is unsupported there, and ggml_ext_rope_apply falls back to a chain of generic ops per q/k
++// tensor (two permute + cont copies, two repeats, two muls and an add, all over the full tensor).
++// For Qwen-Image 2.1 that was about a fifth of a denoising step. This file registers one SYCL kernel for it.
++//
++// One work-group handles one token of one batch for all heads: the token's rotation table is read once instead of once
++// per head, and the work-items need no 64-bit division. When the rotated tensor only feeds a cast to F16 (the query and
++// the key of flash attention), or SCALE and that cast, the kernel also does those and writes F16 directly (ext fusion
++// match).
++//
++// The RMS_NORM + MUL (norm weight) before the RoPE and the F16 cast after it run as one more kernel (sd.rms_rope.sycl,
++// registered on RMS_NORM like the Vulkan one). A sub-group of 16 work-items takes one (token, head) row; the arithmetic
++// is the same as the separate ops (rsqrt of the mean square, then (scale * x) * w, then the RoPE products and sums each
++// rounded). Only the order of the sum of squares differs. ARQ_SYCL_RMS_ROPE=0 turns it off.
++//
++// The SYCL queue comes from ggml-sycl ("ggml_ext_sycl_queue_v1"): the backend's in-order
++// queue, so the kernel is ordered with the native ops around it. ARQ_SYCL_ROPE=0 turns it off;
++// ARQ_SYCL_ROPE_FUSE=0 keeps the SCALE and the cast as separate ops.
++
++#include "core/ggml_extensions.h"
++
++#if defined(SYCL_LANGUAGE_VERSION) && !defined(SD_USE_UPSTREAM_GGML)
++#include <sycl/sycl.hpp>
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "ggml-ext.h"
++#include "core/util.h"
++
++namespace {
++    // Returns the backend's in-order sycl::queue (as void *); exported by ggml-sycl with ArQ's patch.
++    using sycl_queue_fn = void* (*)(ggml_backend_t backend);
++
++    sycl_queue_fn sycl_queue_query(ggml_backend_dev_t device) {
++        auto reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
++        return reg ? reinterpret_cast<sycl_queue_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_sycl_queue_v1"))
++                   : nullptr;
++    }
++
++    struct RopeStrides {
++        int64_t x[4];
++        int64_t pe[4];
++    };
++
++    struct RopeShape {
++        int32_t half_dim;  // pairs per head
++        int32_t rot_half;  // rotated pairs per head (the rest is copied)
++        int32_t heads;
++        int64_t tokens;
++    };
++
++    // Same arithmetic as the CPU and CUDA kernels: separate rounding of each product and of the sum
++    // (no FMA contraction), like the unfused mul/add graph. With OUT_F16 the result is then multiplied by
++    // scale, offset by bias (SCALE) and rounded to F16 (the cast), as the separate ops would do.
++    // Work-group (token, batch); its work-items walk the pairs of all heads of that token.
++    template <bool interleaved, bool OUT_F16>
++    void rope_token(const float* __restrict__ x, const float* __restrict__ pe, void* __restrict__ dst,
++                    const RopeShape& sh, const RopeStrides& st, float scale, float bias, int64_t token, int64_t batch,
++                    int tid, int wg) {
++#pragma clang fp contract(off)
++        const float* x_tok = x + token * st.x[2] + batch * st.x[3];
++        const float* m_tok = pe + token * st.pe[3];
++        const int32_t pairs = sh.heads * sh.half_dim;
++        for (int32_t p = tid; p < pairs; p += wg) {
++            const int32_t head  = p / sh.half_dim;
++            const int32_t j     = p - head * sh.half_dim;
++            const bool rotate   = j < sh.rot_half;
++            const int32_t i0    = interleaved || !rotate ? 2 * j : j;
++            const int32_t i1    = interleaved || !rotate ? 2 * j + 1 : j + sh.rot_half;
++            const float* x_row  = x_tok + head * st.x[1];
++            const float a       = x_row[i0 * st.x[0]];
++            const float b       = x_row[i1 * st.x[0]];
++            const int64_t row   = token + sh.tokens * (head + (int64_t) sh.heads * batch);
++            const int64_t o     = row * sh.half_dim * 2;
++            float r0, r1;
++            if (!rotate) {
++                r0 = a;
++                r1 = b;
++            } else {
++                const float* m = m_tok + j * st.pe[2];
++                const float c  = m[0];
++                const float s  = m[st.pe[1]];
++                if (interleaved) {
++                    const float p0 = a * c;
++                    const float p1 = b * m[st.pe[0]];
++                    const float p2 = a * s;
++                    const float p3 = b * m[st.pe[0] + st.pe[1]];
++                    r0             = p0 + p1;
++                    r1             = p2 + p3;
++                } else {
++                    const float p0 = a * c;
++                    const float p1 = b * s;
++                    const float p2 = a * s;
++                    const float p3 = b * c;
++                    r0             = p0 - p1;
++                    r1             = p2 + p3;
++                }
++            }
++            if constexpr (OUT_F16) {
++                sycl::half* out = static_cast<sycl::half*>(dst) + o;
++                const float t0  = r0 * scale;
++                const float t1  = r1 * scale;
++                out[i0]         = sycl::half(t0 + bias);
++                out[i1]         = sycl::half(t1 + bias);
++            } else {
++                float* out = static_cast<float*>(dst) + o;
++                out[i0]    = r0;
++                out[i1]    = r1;
++            }
++        }
++    }
++
++    bool rope_supports(ggml_backend_dev_t, const ggml_tensor* rope, void*) {
++        if (!sd_ggml_rope_describe(rope)) {
++            return false;
++        }
++        const auto* x  = rope->src[0];
++        const auto* pe = rope->src[1];
++        for (int i = 0; i < 4; ++i) {
++            if (x->nb[i] % sizeof(float) || pe->nb[i] % sizeof(float)) {
++                return false;
++            }
++        }
++        return x->ne[0] / 2 <= INT32_MAX / 2 && x->ne[1] * (x->ne[0] / 2) <= INT32_MAX && ggml_nelements(x) / 2 <= INT64_MAX / 2;
++    }
++
++    bool rope_fuse_enabled() {
++        static const bool enabled = [] {
++            const char* env = std::getenv("ARQ_SYCL_ROPE_FUSE");
++            return env == nullptr || env[0] != '0';
++        }();
++        return enabled;
++    }
++
++    // rope -> SCALE -> CPY to a contiguous F16 tensor of the same shape (ggml_cast), each read only by the next
++    // (ggml_ext_can_fuse checks the uses): the key. rope -> CPY to F16 without the SCALE: the query.
++    int rope_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
++        // ggml_cgraph is opaque here; the accessors take a non-const graph but do not change it
++        auto* g = const_cast<ggml_cgraph*>(graph);
++        if (!rope_fuse_enabled() || first + 1 >= ggml_graph_n_nodes(g)) {
++            return 0;
++        }
++        const ggml_tensor* rope = ggml_graph_node(g, first);
++        if (!rope_supports(device, rope, nullptr)) {
++            return 0;
++        }
++        auto is_cast = [&](const ggml_tensor* cast, const ggml_tensor* from) {
++            return cast->op == GGML_OP_CPY && cast->src[0] == from && cast->type == GGML_TYPE_F16 &&
++                   ggml_is_contiguous(cast) && ggml_are_same_shape(cast, rope);
++        };
++        const ggml_tensor* next = ggml_graph_node(g, first + 1);
++        if (is_cast(next, rope)) {
++            return 2;
++        }
++        if (first + 2 >= ggml_graph_n_nodes(g) || next->op != GGML_OP_SCALE || next->src[0] != rope ||
++            next->type != GGML_TYPE_F32 || !ggml_is_contiguous(next) || !ggml_are_same_shape(next, rope)) {
++            return 0;
++        }
++        return is_cast(ggml_graph_node(g, first + 2), next) ? 3 : 0;
++    }
++
++    ggml_status rope_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void*) {
++        const auto* dst = nodes[count - 1];
++        // As in the CUDA kernel: an output that already has storage may share it with an input.
++        *workspace = dst->data || dst->buffer || dst->view_src ? ggml_nbytes(dst) : 0;
++        return GGML_STATUS_SUCCESS;
++    }
++
++    void rope_destroy(void*, void*) {}
++
++    bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
++        const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);
++        return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
++    }
++
++    template <bool interleaved, bool OUT_F16>
++    void rope_launch(sycl::queue* queue, const float* xp, const float* pp, void* output, const RopeShape& sh,
++                     const RopeStrides& st, float scale, float bias, int64_t batches) {
++        constexpr int wg = 256;
++        const sycl::nd_range<2> range(sycl::range<2>((size_t) batches, (size_t) sh.tokens * wg), sycl::range<2>(1, wg));
++        queue->parallel_for(range, [=](sycl::nd_item<2> item) {
++            rope_token<interleaved, OUT_F16>(xp, pp, output, sh, st, scale, bias, (int64_t) item.get_group(1),
++                                             (int64_t) item.get_group(0), (int) item.get_local_id(1), wg);
++        });
++    }
++
++    ggml_status rope_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int count, void*, void*) {
++        auto query = sycl_queue_query(ggml_backend_get_device(context->backend));
++        if (!query || count < 1 || count > 3) {
++            return GGML_STATUS_FAILED;
++        }
++        auto* queue = static_cast<sycl::queue*>(query(context->backend));
++        if (!queue) {
++            return GGML_STATUS_FAILED;
++        }
++        auto* rope       = nodes[0];
++        auto* final_node = nodes[count - 1];
++        const bool f16   = count > 1;  // 2: cast only, 3: SCALE and cast
++        const auto* x    = rope->src[0];
++        const auto* pe   = rope->src[1];
++        const bool alias = overlaps(final_node, x) || overlaps(final_node, pe);
++        if (alias && !context->workspace) {
++            return GGML_STATUS_FAILED;
++        }
++        void* output = alias ? ggml_backend_buffer_get_base(context->workspace) : final_node->data;
++        int32_t interleaved = 1;
++        std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
++        float scale = 1.f, bias = 0.f;
++        if (count == 3) {
++            std::memcpy(&scale, (const float*) nodes[1]->op_params + 0, sizeof(float));
++            std::memcpy(&bias, (const float*) nodes[1]->op_params + 1, sizeof(float));
++        }
++
++        RopeStrides st;
++        for (int i = 0; i < 4; ++i) {
++            st.x[i]  = x->nb[i] / sizeof(float);
++            st.pe[i] = pe->nb[i] / sizeof(float);
++        }
++        RopeShape sh;
++        sh.half_dim           = (int32_t) (x->ne[0] / 2);
++        sh.rot_half           = (int32_t) pe->ne[2];
++        sh.heads              = (int32_t) x->ne[1];
++        sh.tokens             = x->ne[2];
++        const int64_t batches = x->ne[3];
++        const auto* xp        = static_cast<const float*>(x->data);
++        const auto* pp        = static_cast<const float*>(pe->data);
++        try {
++            if (interleaved) {
++                f16 ? rope_launch<true, true>(queue, xp, pp, output, sh, st, scale, bias, batches)
++                    : rope_launch<true, false>(queue, xp, pp, output, sh, st, scale, bias, batches);
++            } else {
++                f16 ? rope_launch<false, true>(queue, xp, pp, output, sh, st, scale, bias, batches)
++                    : rope_launch<false, false>(queue, xp, pp, output, sh, st, scale, bias, batches);
++            }
++            if (alias) {
++                queue->memcpy(final_node->data, output, ggml_nbytes(final_node));
++            }
++        } catch (const sycl::exception& e) {
++            LOG_ERROR("sd.rope_apply.sycl: %s", e.what());
++            return GGML_STATUS_FAILED;
++        }
++        return GGML_STATUS_SUCCESS;
++    }
++
++    // ---- RMS_NORM + MUL + RoPE [+ SCALE] + F16 cast ----
++
++    bool rms_rope_enabled() {
++        static const bool enabled = [] {
++            const char* env = std::getenv("ARQ_SYCL_RMS_ROPE");
++            return env == nullptr || env[0] != '0';
++        }();
++        return enabled && rope_fuse_enabled();
++    }
++
++    bool is_rope(const ggml_tensor* node) {
++        return node && node->op == GGML_OP_CUSTOM && ggml_ext_op_get(node) == sd_ggml_rope_op();
++    }
++
++    // rms = RMS_NORM(x) and mul = MUL(rms, w) with w one row of d floats; x is [d, heads, tokens, 1] with unit
++    // element stride
++    bool rms_part_ok(const ggml_tensor* rms, const ggml_tensor* mul) {
++        if (!rms || !mul || rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || mul->op != GGML_OP_MUL ||
++            mul->src[0] != rms || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, rms)) {
++            return false;
++        }
++        const auto* x = rms->src[0];
++        const auto* w = mul->src[1];
++        return x && w && x->type == GGML_TYPE_F32 && ggml_are_same_shape(x, rms) && x->nb[0] == sizeof(float) &&
++               x->nb[1] % sizeof(float) == 0 && x->nb[2] % sizeof(float) == 0 && x->ne[3] == 1 &&
++               w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == x->ne[0] && ggml_nelements(w) == w->ne[0];
++    }
++
++    // RMS_NORM + MUL whose result only the RoPE reads, for a shape the kernel takes
++    bool rms_rope_chain_ok(const ggml_tensor* rms, const ggml_tensor* mul, const ggml_tensor* rope) {
++        if (!is_rope(rope) || rope->src[0] != mul || !rope_supports(nullptr, rope, nullptr) || !rms_part_ok(rms, mul)) {
++            return false;
++        }
++        return mul->ne[3] == 1 && mul->ne[0] % 2 == 0 && mul->ne[0] <= 1024 && mul->ne[2] * mul->ne[1] <= INT32_MAX;
++    }
++
++    // the F16 cast of the RoPE (q), or SCALE then the cast (k), as in rope_match
++    bool rms_rope_cast_ok(const ggml_tensor* rope, const ggml_tensor* scale, const ggml_tensor* cast) {
++        if (scale && (scale->op != GGML_OP_SCALE || scale->src[0] != rope || scale->type != GGML_TYPE_F32 ||
++                      !ggml_is_contiguous(scale) || !ggml_are_same_shape(scale, rope))) {
++            return false;
++        }
++        return cast && cast->op == GGML_OP_CPY && cast->src[0] == (scale ? scale : rope) && cast->type == GGML_TYPE_F16 &&
++               ggml_is_contiguous(cast) && ggml_are_same_shape(cast, rope);
++    }
++
++    // nodes: RMS_NORM, MUL, RoPE, [SCALE], CPY to F16
++    int rms_rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
++        auto* g = const_cast<ggml_cgraph*>(graph);
++        const int n = ggml_graph_n_nodes(g);
++        if (!rms_rope_enabled() || first + 3 >= n) {
++            return 0;
++        }
++        auto node = [&](int i) { return ggml_graph_node(g, i); };
++        const auto* rope = node(first + 2);
++        if (!rms_rope_chain_ok(node(first), node(first + 1), rope)) {
++            return 0;
++        }
++        if (rms_rope_cast_ok(rope, nullptr, node(first + 3))) {
++            return 4;
++        }
++        return first + 4 < n && rms_rope_cast_ok(rope, node(first + 3), node(first + 4)) ? 5 : 0;
++    }
++
++    struct RmsPart {
++        const float* x;
++        const float* w;
++        int64_t      head_stride;   // floats
++        int64_t      token_stride;  // floats
++        int64_t      tokens;
++        float        eps;
++    };
++
++    template <bool interleaved>
++    void rms_rope_launch(sycl::queue* queue, const RmsPart& A, const float* pe, const int64_t* pst,
++                         sycl::half* out, int32_t heads, int32_t half_dim, int32_t rot_half, float scale, float bias) {
++        constexpr int sg = 16, rows_per_wg = 8;
++        const int64_t tokens = A.tokens;
++        const int64_t rows   = tokens * heads;
++        const int64_t groups = (rows + rows_per_wg - 1) / rows_per_wg;
++        const int64_t s0 = pst[0], s1 = pst[1], s2 = pst[2], s3 = pst[3];
++        queue->parallel_for(
++            sycl::nd_range<1>(sycl::range<1>((size_t) groups * sg * rows_per_wg), sycl::range<1>(sg * rows_per_wg)),
++            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++#pragma clang fp contract(off)
++                const auto    sub  = item.get_sub_group();
++                const int     lane = (int) sub.get_local_linear_id();
++                const int64_t row  = (int64_t) item.get_group(0) * rows_per_wg + (int64_t) sub.get_group_linear_id();
++                if (row >= rows) {
++                    return;  // the whole sub-group
++                }
++                const int64_t token = row / heads;
++                const int32_t head  = (int32_t) (row - token * heads);
++                const float*  xr    = A.x + token * A.token_stride + head * A.head_stride;
++                const float*  w     = A.w;
++                const float   eps   = A.eps;
++                const int32_t d     = half_dim * 2;
++                float         acc   = 0.f;
++                for (int32_t i = lane; i < d; i += sg) {
++                    const float v = xr[i];
++                    acc += v * v;
++                }
++                acc              = sycl::reduce_over_group(sub, acc, sycl::plus<float>());
++                const float mean = acc / d;
++                const float rs   = sycl::rsqrt(mean + eps);
++                const float* m_tok = pe + token * s3;
++                sycl::half*  o     = out + (token + tokens * head) * d;
++                for (int32_t j = lane; j < half_dim; j += sg) {
++                    const bool    rotate = j < rot_half;
++                    const int32_t i0     = interleaved || !rotate ? 2 * j : j;
++                    const int32_t i1     = interleaved || !rotate ? 2 * j + 1 : j + rot_half;
++                    const float   ta     = rs * xr[i0];
++                    const float   tb     = rs * xr[i1];
++                    const float   a      = ta * w[i0];
++                    const float   b      = tb * w[i1];
++                    float         r0, r1;
++                    if (!rotate) {
++                        r0 = a;
++                        r1 = b;
++                    } else {
++                        const float* m = m_tok + j * s2;
++                        const float  c = m[0];
++                        const float  s = m[s1];
++                        if (interleaved) {
++                            const float p0 = a * c;
++                            const float p1 = b * m[s0];
++                            const float p2 = a * s;
++                            const float p3 = b * m[s0 + s1];
++                            r0             = p0 + p1;
++                            r1             = p2 + p3;
++                        } else {
++                            const float p0 = a * c;
++                            const float p1 = b * s;
++                            const float p2 = a * s;
++                            const float p3 = b * c;
++                            r0             = p0 - p1;
++                            r1             = p2 + p3;
++                        }
++                    }
++                    const float t0 = r0 * scale;
++                    const float t1 = r1 * scale;
++                    o[i0]          = sycl::half(t0 + bias);
++                    o[i1]          = sycl::half(t1 + bias);
++                }
++            });
++    }
++
++    ggml_status rms_rope_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int count, void*,
++                                 void*) {
++        auto query = sycl_queue_query(ggml_backend_get_device(context->backend));
++        if (!query || (count != 4 && count != 5)) {
++            return GGML_STATUS_FAILED;
++        }
++        auto* queue = static_cast<sycl::queue*>(query(context->backend));
++        if (!queue) {
++            return GGML_STATUS_FAILED;
++        }
++        const auto* rope  = nodes[2];
++        auto*       final_node = nodes[count - 1];
++        const auto* pe    = rope->src[1];
++        auto part = [](const ggml_tensor* rms, const ggml_tensor* mul) {
++            const auto* x = rms->src[0];
++            RmsPart     p;
++            p.x            = static_cast<const float*>(x->data);
++            p.w            = static_cast<const float*>(mul->src[1]->data);
++            p.head_stride  = x->nb[1] / sizeof(float);
++            p.token_stride = x->nb[2] / sizeof(float);
++            p.tokens       = x->ne[2];
++            std::memcpy(&p.eps, rms->op_params, sizeof(float));
++            return p;
++        };
++        const RmsPart A = part(nodes[0], nodes[1]);
++        const bool alias = overlaps(final_node, nodes[0]->src[0]) || overlaps(final_node, nodes[1]->src[1]) ||
++                           overlaps(final_node, pe);
++        if (alias && !context->workspace) {
++            return GGML_STATUS_FAILED;
++        }
++        void* output = alias ? ggml_backend_buffer_get_base(context->workspace) : final_node->data;
++        int32_t interleaved = 1;
++        std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
++        float scale = 1.f, bias = 0.f;
++        if (count == 5) {
++            std::memcpy(&scale, (const float*) nodes[3]->op_params + 0, sizeof(float));
++            std::memcpy(&bias, (const float*) nodes[3]->op_params + 1, sizeof(float));
++        }
++        int64_t pst[4];
++        for (int i = 0; i < 4; ++i) {
++            pst[i] = pe->nb[i] / sizeof(float);
++        }
++        const auto* x = nodes[1];
++        const int32_t heads = (int32_t) x->ne[1], half_dim = (int32_t) (x->ne[0] / 2), rot_half = (int32_t) pe->ne[2];
++        try {
++            auto* o = static_cast<sycl::half*>(output);
++            const auto* pp = static_cast<const float*>(pe->data);
++            interleaved ? rms_rope_launch<true>(queue, A, pp, pst, o, heads, half_dim, rot_half, scale, bias)
++                        : rms_rope_launch<false>(queue, A, pp, pst, o, heads, half_dim, rot_half, scale, bias);
++            if (alias) {
++                queue->memcpy(final_node->data, output, ggml_nbytes(final_node));
++            }
++        } catch (const sycl::exception& e) {
++            LOG_ERROR("sd.rms_rope.sycl: %s", e.what());
++            return GGML_STATUS_FAILED;
++        }
++        return GGML_STATUS_SUCCESS;
++    }
++}  // namespace
++
++void sd_ggml_register_sycl_extensions(ggml_backend_dev_t device) {
++    if (!sycl_queue_query(device)) {
++        return;
++    }
++    const char* env = std::getenv("ARQ_SYCL_ROPE");
++    if (env != nullptr && env[0] == '0') {
++        LOG_INFO("sd.rope_apply.sycl: off (ARQ_SYCL_ROPE=0)");
++        return;
++    }
++    ggml_ext_kernel_desc desc = {};
++    desc.abi_version          = GGML_EXT_ABI_VERSION;
++    desc.name                 = "sd.rope_apply.sycl.v1";
++    desc.op                   = GGML_OP_CUSTOM;
++    desc.custom_op            = sd_ggml_rope_op();
++    desc.priority             = 100;
++    desc.supports             = rope_supports;
++    desc.match                = rope_match;
++    desc.prepare              = rope_prepare;
++    desc.destroy              = rope_destroy;
++    desc.execute              = rope_execute;
++    GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
++    LOG_INFO("sd.rope_apply.sycl: registered for %s", ggml_backend_dev_name(device));
++    if (rms_rope_enabled()) {
++        ggml_ext_kernel_desc fused = {};
++        fused.abi_version          = GGML_EXT_ABI_VERSION;
++        fused.name                 = "sd.rms_rope.sycl.v1";
++        fused.op                   = GGML_OP_RMS_NORM;
++        fused.priority             = 200;
++        fused.match                = rms_rope_match;
++        fused.prepare              = rope_prepare;
++        fused.destroy              = rope_destroy;
++        fused.execute              = rms_rope_execute;
++        GGML_ASSERT(ggml_ext_register_kernel(device, &fused));
++        LOG_INFO("sd.rms_rope.sycl: registered for %s", ggml_backend_dev_name(device));
++    }
++}
++
++#endif
 diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
 index f586207..3623ccf 100644
 --- a/src/dgl/bindings/registration.cpp
@@ -2323,6 +3351,626 @@ index f586207..3623ccf 100644
  
          auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
          dit_loader.arguments.push_back(model_path("weights_override", false));
+diff --git a/src/dgl/models/vae.cpp b/src/dgl/models/vae.cpp
+index 4512631..45a56ac 100644
+--- a/src/dgl/models/vae.cpp
++++ b/src/dgl/models/vae.cpp
+@@ -1,5 +1,8 @@
+ #include "dgl/models/vae.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ #include "model/vae/geometry.hpp"
+ 
+ #include "core/backend_fit.h"
+@@ -137,10 +140,51 @@ namespace sd::dgl::models {
+         }
+     }
+ 
++    static bool arq_same_bytes(const sd::Tensor<float>& a, const sd::Tensor<float>& b) {
++        return a.shape() == b.shape() && std::memcmp(a.data(), b.data(), static_cast<size_t>(a.numel()) * sizeof(float)) == 0;
++    }
++
++    bool VAE::ArqEncodeKey::operator==(const ArqEncodeKey& other) const {
++        return settings == other.settings && tiling_args == other.tiling_args && arq_same_bytes(pixels, other.pixels);
++    }
++
+     sd::Tensor<float> VAE::encode_vae_latents(const sd::Tensor<float>& x, bool posterior_mode, const std::shared_ptr<RNG>& rng) {
+         if (decode_only_)
+             throw std::runtime_error("this TAE was loaded with decode_only and cannot encode");
+         report_run_progress("vae_encode");
++        static const int mode = [] {
++            const char* value = std::getenv("ARQ_VAE_CACHE");
++            return value != nullptr && value[0] != '\0' ? std::atoi(value) : 1;
++        }();
++        static const size_t limit_bytes = [] {
++            const char* value   = std::getenv("ARQ_VAE_CACHE_MB");
++            const long long mib = value != nullptr && value[0] != '\0' ? std::atoll(value) : 128;
++            return mib > 0 ? static_cast<size_t>(mib) << 20 : static_cast<size_t>(0);
++        }();
++        if (mode <= 0 || limit_bytes == 0 || !posterior_mode || !sd_version_is_qwen_image(version()) || uses_tae())
++            return arq_encode_uncached(x, posterior_mode, rng);
++
++        const auto& tiling = vae_tiling_params;
++        ArqEncodeKey key{x,
++                         {double(tiling.enabled), double(tiling.temporal_tiling), double(tiling.tile_size_w), double(tiling.tile_size_h),
++                          tiling.target_overlap, tiling.rel_size_w, tiling.rel_size_h, double(circular_x), double(circular_y)},
++                         tiling.extra_tiling_args ? tiling.extra_tiling_args : ""};
++        const auto* kept = arq_encoded_.find(key);
++        if (kept && mode != 2) {
++            LOG_INFO("vae_encode: the latent of this image is kept from an earlier encode");
++            return *kept;
++        }
++        auto latents = arq_encode_uncached(x, posterior_mode, rng);
++        if (kept) {
++            LOG_INFO("arq vae cache cmp: %s", arq_same_bytes(latents, *kept) ? "same bytes" : "DIFFERENT");
++        } else if (!latents.empty()) {
++            const auto bytes = static_cast<size_t>(x.numel() + latents.numel()) * sizeof(float);
++            arq_encoded_.put(std::move(key), latents, bytes, limit_bytes);
++        }
++        return latents;
++    }
++
++    sd::Tensor<float> VAE::arq_encode_uncached(const sd::Tensor<float>& x, bool posterior_mode, const std::shared_ptr<RNG>& rng) {
+         // Qwen 2.1 expands each vision slot into four reference latent tokens.
+         const auto alignment = version() == VERSION_QWEN_IMAGE_2_1 ? 32 : get_vae_scale_factor();
+         auto adjusted        = sd::fit_image_tensor(x, alignment, "vae_encode");
+diff --git a/src/dgl/models/vae.h b/src/dgl/models/vae.h
+index cf8c8e9..ef59916 100644
+--- a/src/dgl/models/vae.h
++++ b/src/dgl/models/vae.h
+@@ -1,7 +1,11 @@
+ #ifndef __SD_DGL_MODELS_VAE_H__
+ #define __SD_DGL_MODELS_VAE_H__
+ 
++#include <string>
++#include <vector>
++
+ #include "config.h"
++#include "core/arq_cache.hpp"
+ #include "core/tensor.hpp"
+ #include "dgl/models/fwd.h"
+ #include "dgl/models/model_runtime.h"
+@@ -27,6 +31,21 @@ namespace sd::dgl::models {
+         bool decode_only_       = false;
+         sd_vae_format_t format_ = SD_VAE_FORMAT_AUTO;
+ 
++        // ArQ: latents of the images encoded last (posterior mode only, so no random numbers are skipped). An entry
++        // is reused when the pixels, their shape and the tiling and padding settings are all equal; the pixels are
++        // compared themselves, not a hash. Another VAE file or a VAE LoRA is another object, and a changed file
++        // clears the entries. ARQ_VAE_CACHE=0 turns it off, =2 encodes anyway and compares (a log line per encode).
++        // ARQ_VAE_CACHE_MB bounds pixels plus latents (default 128); the entry unused for longest goes first.
++        struct ArqEncodeKey {
++            Tensor<float> pixels;
++            std::vector<double> settings;
++            std::string tiling_args;
++            bool operator==(const ArqEncodeKey& other) const;
++        };
++        sd::ArqLruCache<ArqEncodeKey, Tensor<float>> arq_encoded_;
++        void invalidate_cached_state() override { arq_encoded_.clear(); }
++        Tensor<float> arq_encode_uncached(const Tensor<float>& input, bool posterior_mode, const std::shared_ptr<RNG>& rng);
++
+     public:
+         SDVersion version() const { return runtime_.version; }
+         int get_latent_channel() const;
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+index a9cd456..91c4357 100644
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -1006,6 +1006,29 @@ struct LoraModel : public GGMLRunner {
+         return out_diff;
+     }
+ 
++    // ArQ: the parts of a diff that joins one LoRA per block of rows (gate_layer and proj into gate_up), or an empty list
++    static std::vector<ggml_tensor*> row_blocks(ggml_tensor* diff, const ggml_tensor* weight) {
++        std::vector<ggml_tensor*> parts;
++        while (diff->op == GGML_OP_RESHAPE && ggml_are_same_shape(diff, diff->src[0])) {
++            diff = diff->src[0];
++        }
++        for (; diff->op == GGML_OP_CONCAT && diff->op_params[0] == 1; diff = diff->src[0]) {
++            parts.insert(parts.begin(), diff->src[1]);
++        }
++        if (parts.empty()) {
++            return parts;
++        }
++        parts.insert(parts.begin(), diff);
++        int64_t rows = 0;
++        for (const auto* part : parts) {
++            if (ggml_n_dims(part) != 2 || part->ne[0] != weight->ne[0] || part->type != GGML_TYPE_F32) {
++                return {};
++            }
++            rows += part->ne[1];
++        }
++        return ggml_n_dims(weight) == 2 && rows == weight->ne[1] ? parts : std::vector<ggml_tensor*>();
++    }
++
+     ggml_cgraph* build_lora_graph(const std::map<std::string, ggml_tensor*>& model_tensors,
+                                   const std::set<std::string>& model_tensor_names,
+                                   const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights,
+@@ -1049,6 +1072,23 @@ struct LoraModel : public GGMLRunner {
+                 continue;
+             }
+ 
++            // ArQ: merge such a diff block by block. The values are the same, the graph needs half of the memory (fewer
++            // weights have to leave the device for it), and each block can run as one matmul (arq-fused.cpp in ggml-sycl).
++            if (sd_backend_is(runtime_backend, "SYCL") && model_tensor->type == GGML_TYPE_BF16 && ggml_is_contiguous(model_tensor) &&
++                !ggml_backend_buffer_is_host(model_tensor->buffer)) {
++                const auto parts = row_blocks(diff, model_tensor);
++                int64_t row      = 0;
++                for (auto* part : parts) {
++                    auto* rows   = ggml_view_2d(compute_ctx, model_tensor, model_tensor->ne[0], part->ne[1], model_tensor->nb[1], row * model_tensor->nb[1]);
++                    auto* merged = ggml_add_inplace(compute_ctx, ggml_ext_cast_f32(&runner_ctx, rows), part);
++                    ggml_build_forward_expand(gf, ggml_cpy(compute_ctx, merged, rows));
++                    row += part->ne[1];
++                }
++                if (!parts.empty()) {
++                    continue;
++                }
++            }
++
+             ggml_tensor* original_tensor = model_tensor;
+             if (!sd_backend_is_cpu(runtime_backend) && ggml_backend_buffer_is_host(original_tensor->buffer)) {
+                 model_tensor = ggml_dup_tensor(compute_ctx, model_tensor);
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index cae00b9..c490b64 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -1,8 +1,16 @@
+ #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
+ #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
+ 
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <new>
++
++#include "core/arq_prefix_store.hpp"
+ #include "core/pe_cache.h"
+ #include "model/diffusion/qwen_image.hpp"
++#include "weights/residency.h"
+ 
+ namespace Qwen {
+ 
+@@ -129,7 +137,8 @@ namespace Qwen {
+         enum class Mode {
+             NONE,
+             STORE,
+-            REUSE
++            REUSE,
++            PREFIX  // ArQ: the prefix alone, up to the K/V of the last layer
+         };
+         Mode mode = Mode::NONE;
+         std::string name;
+@@ -137,6 +146,7 @@ namespace Qwen {
+         int64_t prefix_length = 0;
+         ggml_type type        = GGML_TYPE_F32;
+         bool* flash_attn_used = nullptr;
++        bool last_layer       = false;  // PREFIX: nothing after its K/V is needed
+     };
+ 
+     class QwenImage21ZeroCenterRMSNorm : public RMSNorm {
+@@ -178,6 +188,12 @@ namespace Qwen {
+             }
+         }
+ 
++        // ArQ: K and V of this type go into flash attention as they are.
++        static bool takes_f16_kv(GGMLRunnerContext* ctx, ggml_type type) {
++            return type == GGML_TYPE_F16 && sd_backend_is(ctx->backend, "SYCL") && ctx->attn_type == SDAttentionType::FLASH &&
++                   (ctx->attn_scale <= 0.f || ctx->attn_scale == 1.f);
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<QwenImage21Segment>& segments, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+             int64_t heads = x->ne[0] / dim_head;
+             auto project  = [&](const char* name) {
+@@ -208,6 +224,25 @@ namespace Qwen {
+                 };
+                 persist(k, 1, "k");
+                 persist(v, 2, "v");
++            } else if (cache.mode == QwenImage21PrefixCache::Mode::PREFIX) {
++                if (!cache.last_layer) {
++                    ctx->expand_graph(q);
++                }
++                auto persist = [&](ggml_tensor* tensor, const char* name) {
++                    auto copy = ggml_cast(ctx->ggml_ctx, ggml_reshape_2d(ctx->ggml_ctx, tensor, x->ne[0], cache.prefix_length), cache.type);
++                    sd::ggml_graph_cut::mark_graph_cut(copy, cache.cut_group, name);
++                    ctx->persist_cache_tensor(cache.name + "." + name, copy);
++                    return copy;
++                };
++                auto kept_k = persist(k, "k");
++                auto kept_v = persist(v, "v");
++                if (cache.last_layer) {
++                    return nullptr;
++                }
++                if (takes_f16_kv(ctx, cache.type)) {
++                    k = ggml_reshape_4d(ctx->ggml_ctx, kept_k, dim_head, k->ne[1], heads, 1);
++                    v = ggml_reshape_4d(ctx->ggml_ctx, kept_v, dim_head, heads, v->ne[2], 1);
++                }
+             }
+             auto attend = [&](ggml_tensor* aq, ggml_tensor* ak, ggml_tensor* av, ggml_tensor* mask) {
+                 bool used_flash_attn = false;
+@@ -222,6 +257,12 @@ namespace Qwen {
+                 auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
+                 auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
+                 GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
++                // ArQ: flash attention takes K and V in F16. Cast the new part and join it with an F16 prefix as it is,
++                // instead of widening the prefix to F32 and casting all of it back in every block.
++                if (takes_f16_kv(ctx, prefix_k->type) && takes_f16_kv(ctx, prefix_v->type)) {
++                    k = ggml_cast(ctx->ggml_ctx, k, GGML_TYPE_F16);
++                    v = ggml_cast(ctx->ggml_ctx, v, GGML_TYPE_F16);
++                }
+                 if (prefix_k->type != k->type) {
+                     prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
+                 }
+@@ -237,8 +278,9 @@ namespace Qwen {
+                 for (size_t i = 0; i < segments.size(); ++i) {
+                     const auto& segment = segments[i];
+                     auto sq             = ggml_ext_slice(ctx, q, 1, segment.start, segment.end);
+-                    auto sk             = ggml_ext_slice(ctx, k, 1, 0, segment.end);
+-                    auto sv             = ggml_ext_slice(ctx, v, 2, 0, segment.end);
++                    // ArQ: the last segment takes all of k, and a slice of v is a contiguous view
++                    auto sk             = segment.end == k->ne[1] ? k : ggml_ext_slice(ctx, k, 1, 0, segment.end);
++                    auto sv             = segment.end == v->ne[2] ? v : ggml_ext_slice(ctx, v, 2, 0, segment.end, false);
+                     auto out            = attend(sq, sk, sv, masks[i]);
+                     result              = result == nullptr ? out : ggml_concat(ctx->ggml_ctx, result, out, 1);
+                 }
+@@ -275,16 +317,22 @@ namespace Qwen {
+             if (prefix_length == 0) {
+                 return apply(x, rows[0]);
+             }
+-            auto target = apply(ggml_ext_slice(runner_ctx, x, 1, prefix_length, x->ne[1]), rows[0]);
+-            auto prefix = apply(ggml_ext_slice(runner_ctx, x, 1, 0, prefix_length), rows[1]);
++            // ArQ: slices of whole rows are contiguous views, no copy is needed
++            auto target = apply(ggml_ext_slice(runner_ctx, x, 1, prefix_length, x->ne[1], false), rows[0]);
++            auto prefix = apply(ggml_ext_slice(runner_ctx, x, 1, 0, prefix_length, false), rows[1]);
+             return ggml_concat(ctx, prefix, target, 1);
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
+-            const int64_t prefix_length = cache.mode == QwenImage21PrefixCache::Mode::REUSE ? 0 : layout.prefix_length;
++            // Zero: every row takes the first modulation. For PREFIX that one is of timestep 0.
++            const bool whole            = cache.mode == QwenImage21PrefixCache::Mode::REUSE || cache.mode == QwenImage21PrefixCache::Mode::PREFIX;
++            const int64_t prefix_length = whole ? 0 : layout.prefix_length;
+             auto h                      = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
+             h                           = modulate(ctx, h, modulation[0], prefix_length);
+             h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache);
++            if (h == nullptr) {
++                return nullptr;
++            }
+             x                           = ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[1], prefix_length, true));
+             h                           = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
+             h                           = modulate(ctx, h, modulation[2], prefix_length);
+@@ -354,8 +402,13 @@ namespace Qwen {
+                 auto layer_cache        = cache;
+                 layer_cache.name        = cache.name + "." + std::to_string(i);
+                 layer_cache.cut_group   = "qwen_image_2_1." + layer;
++                layer_cache.last_layer  = i + 1 == config.num_layers;
+                 auto block              = std::dynamic_pointer_cast<QwenImage21TransformerBlock>(blocks[layer]);
+                 joint                   = block->forward(ctx, joint, mod, pe, layout, masks, layer_cache);
++                if (joint == nullptr) {
++                    // The K/V are what this pass is for. A graph needs an output of its own, so give it a small one.
++                    return ggml_dup(ctx->ggml_ctx, timestep);
++                }
+                 sd::ggml_graph_cut::mark_graph_cut(joint, layer_cache.cut_group, "joint");
+             }
+             if (cache.mode != QwenImage21PrefixCache::Mode::REUSE) {
+@@ -432,6 +485,8 @@ namespace Qwen {
+             model.init(params_ctx, weights, prefix);
+         }
+ 
++        ~QwenImage21Runner() override { sd::ArqPrefixStore::instance().drop_owner(this); }
++
+         std::string get_desc() override { return "qwen_image_2_1"; }
+ 
+         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) override {
+@@ -452,6 +507,143 @@ namespace Qwen {
+             return true;
+         }
+ 
++        // ArQ: ARQ_PREFIX_KV. 0: the first step computes the prefix together with the image, as upstream does. 1: a pass of
++        // its own computes the prefix before the first step, and its K/V stay in main memory for a later job with the
++        // same prompt, references, size, weights and LoRAs. 2: compute them anyway and compare them with the kept ones.
++        static int prefix_kv_mode() {
++            static const int mode = [] {
++                const char* value = std::getenv("ARQ_PREFIX_KV");
++                return value != nullptr && value[0] != '\0' ? std::atoi(value) : 1;
++            }();
++            return mode;
++        }
++
++        // Main memory the kept K/V may take (ARQ_PREFIX_KV_MB). Weights come first: see Residency::arq_kept_results_limit().
++        size_t prefix_kv_limit() const {
++            static const size_t limit = [] {
++                const char* value   = std::getenv("ARQ_PREFIX_KV_MB");
++                const long long mib = value != nullptr && value[0] != '\0' ? std::atoll(value) : 4608;
++                return mib > 0 ? static_cast<size_t>(mib) << 20 : static_cast<size_t>(0);
++            }();
++            if (residency_manager.expired()) {
++                return limit;
++            }
++            const std::shared_ptr manager(residency_manager);
++            return std::min(limit, manager->residency().arq_kept_results_limit());
++        }
++
++        sd::ArqPrefixKey prefix_kv_key(const QwenImage21PrefixCache& cache, const DiffusionParams& inputs) const {
++            sd::ArqPrefixKey key;
++            key.owner = this;
++            auto add  = [&](const auto& tensor) {
++                key.settings.push_back(static_cast<int64_t>(tensor.dim()));
++                key.settings.insert(key.settings.end(), tensor.shape().begin(), tensor.shape().end());
++            };
++            auto add_float = [&](float value) {
++                int32_t bits;
++                std::memcpy(&bits, &value, sizeof(bits));
++                key.settings.push_back(bits);
++            };
++            key.settings = {cache.prefix_length, cache.type, static_cast<int64_t>(attn_type), circular_x_enabled, circular_y_enabled, requantize_to_i8,
++                            reinterpret_cast<intptr_t>(weight_adapter.get())};
++            add_float(linear_scale);
++            add_float(attn_scale);
++            add(*inputs.x);  // the size alone: the prefix does not see the image
++            add(*inputs.context);
++            key.add(inputs.context->data(), static_cast<size_t>(inputs.context->numel()) * sizeof(float));
++            if (const auto* extra = std::get_if<QwenImage21DiffusionExtra>(&inputs.extra); extra != nullptr && extra->image_slots != nullptr) {
++                add(*extra->image_slots);
++                key.add(extra->image_slots->data(), static_cast<size_t>(extra->image_slots->numel()) * sizeof(int32_t));
++            }
++            for (const auto& ref : *inputs.ref_latents) {
++                add(ref);
++                key.add(ref.data(), static_cast<size_t>(ref.numel()) * sizeof(float));
++            }
++            return key;
++        }
++
++        // Visits the K and V of every layer in the order they are kept in.
++        template <class Visit>
++        bool each_prefix_tensor(const QwenImage21PrefixCache& cache, const Visit& visit) const {
++            for (int i = 0; i < config.num_layers; ++i) {
++                for (const char* name : {".k", ".v"}) {
++                    if (!visit(cache.name + "." + std::to_string(i) + name)) {
++                        return false;
++                    }
++                }
++            }
++            return true;
++        }
++
++        // Puts the K/V of the prefix on the device before the first step: from main memory, or by computing them.
++        // False leaves everything to the first step.
++        bool prepare_prefix(const QwenImage21PrefixCache& cache, const DiffusionParams& inputs, const std::function<sd::Tensor<float>(const QwenImage21PrefixCache&)>& run) {
++            // A prompt alone is short: a pass of its own would cost more than it saves.
++            if (prefix_kv_mode() <= 0 || inputs.ref_latents == nullptr || inputs.ref_latents->empty()) {
++                return false;
++            }
++            const size_t tensor_bytes = ggml_row_size(cache.type, config.hidden_size) * static_cast<size_t>(cache.prefix_length);
++            const size_t bytes        = tensor_bytes * 2 * static_cast<size_t>(config.num_layers);
++            auto& store               = sd::ArqPrefixStore::instance();
++            const auto start          = std::chrono::steady_clock::now();
++            auto elapsed              = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
++            auto key                  = prefix_kv_key(cache, inputs);
++            const auto kept           = store.find(key);
++            if (kept != nullptr && prefix_kv_mode() != 2) {
++                size_t offset = 0;
++                const bool restored = kept->bytes == bytes && restore_cache_tensors([&](sd::RunnerCache& device) {
++                    auto status = sd::AllocStatus::Success;
++                    each_prefix_tensor(cache, [&](const std::string& name) {
++                        status = device.restore(name, cache.type, config.hidden_size, cache.prefix_length, kept->data.get() + offset);
++                        offset += tensor_bytes;
++                        return status == sd::AllocStatus::Success;
++                    });
++                    return status;
++                });
++                if (restored && has_prefix_cache(cache)) {
++                    LOG_INFO("Qwen Image 2.1: prefix KV of an earlier job reused (%" PRId64 " tokens, %.2f GiB, %.2f s)",
++                             cache.prefix_length, bytes / (1024.0 * 1024.0 * 1024.0), elapsed());
++                    return true;
++                }
++                LOG_WARN("Qwen Image 2.1: the kept prefix KV could not be put back; computing it again");
++            }
++
++            auto pass = cache;
++            pass.mode = QwenImage21PrefixCache::Mode::PREFIX;
++            run(pass);
++            if (last_compute_status() != GGML_STATUS_SUCCESS || !has_prefix_cache(cache)) {
++                return false;
++            }
++            const double computed = elapsed();
++
++            const size_t limit = kept != nullptr ? 0 : prefix_kv_limit();
++            const bool keep    = kept == nullptr && store.make_room(key.bytes() + bytes, limit);
++            sd::ArqPrefixValues values;
++            if (keep || kept != nullptr) {
++                values.data.reset(new (std::nothrow) uint8_t[bytes]);
++            }
++            if (values.data != nullptr) {
++                each_prefix_tensor(cache, [&](const std::string& name) {
++                    ggml_backend_tensor_get(get_cache_tensor_by_name(name), values.data.get() + values.bytes, 0, tensor_bytes);
++                    values.bytes += tensor_bytes;
++                    return true;
++                });
++            }
++            if (kept != nullptr && values.data != nullptr) {
++                size_t different = kept->bytes == bytes ? 0 : bytes;
++                for (size_t i = 0; different == 0 && i < bytes; i += tensor_bytes) {
++                    different += std::memcmp(kept->data.get() + i, values.data.get() + i, tensor_bytes) != 0 ? 1 : 0;
++                }
++                LOG_INFO("Qwen Image 2.1: prefix KV computed again to compare: %s (%zu bytes)", different == 0 ? "same bytes" : "DIFFERENT", bytes);
++            } else if (values.data != nullptr && store.put(std::move(key), std::move(values), limit)) {
++                LOG_INFO("Qwen Image 2.1: prefix KV computed (%" PRId64 " tokens, %.2f s) and kept (%.2f GiB, %.2f s)",
++                         cache.prefix_length, computed, bytes / (1024.0 * 1024.0 * 1024.0), elapsed() - computed);
++            } else {
++                LOG_INFO("Qwen Image 2.1: prefix KV computed (%" PRId64 " tokens, %.2f s), no room to keep it", cache.prefix_length, computed);
++            }
++            return true;
++        }
++
+         sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
+             const auto& x       = tensor_or_empty(inputs.x);
+             const auto& context = tensor_or_empty(inputs.context);
+@@ -497,17 +689,25 @@ namespace Qwen {
+                 }
+                 cache.mode = has_prefix_cache(cache) ? QwenImage21PrefixCache::Mode::REUSE : QwenImage21PrefixCache::Mode::STORE;
+             }
+-            bool flash_attn_used = true;
++            static const auto zero_timestep = sd::Tensor<float>::zeros({1});
++            bool flash_attn_used            = true;
+             auto run             = [&](const QwenImage21PrefixCache& active_cache) {
+                 flash_attn_used    = true;
+                 auto checked_cache = active_cache;
+                 if (prefix_cache_type == GGML_TYPE_COUNT && active_cache.type == GGML_TYPE_F16) {
+                     checked_cache.flash_attn_used = &flash_attn_used;
+                 }
+-                const bool cached = active_cache.mode == QwenImage21PrefixCache::Mode::REUSE;
++                const bool cached      = active_cache.mode == QwenImage21PrefixCache::Mode::REUSE;
++                const bool prefix_only = active_cache.mode == QwenImage21PrefixCache::Mode::PREFIX;
++                auto active_layout     = layout;
++                if (prefix_only) {
++                    active_layout.segments.pop_back();  // the image being drawn
++                }
++                const int64_t first_token = cached ? layout.prefix_length : 0;
++                const int64_t last_token  = prefix_only ? layout.prefix_length : static_cast<int64_t>(layout.positions.size());
+                 mask_data.clear();
+                 if (!cached) {
+-                    for (const auto& segment : layout.segments) {
++                    for (const auto& segment : active_layout.segments) {
+                         sd::Tensor<float> mask;
+                         if (segment.image_index < 0) {
+                             mask = sd::Tensor<float>::zeros({segment.end, segment.end - segment.start});
+@@ -523,28 +723,26 @@ namespace Qwen {
+                 auto build = [&]() {
+                     auto graph = new_graph_custom(QWEN_IMAGE_GRAPH_SIZE * 2);
+                     sd::PECacheKey pe_key("qwen_image_2_1.pe");
+-                    pe_key.add(layout.positions).add(cached).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
++                    pe_key.add(layout.positions).add(first_token).add(last_token).add(config.axes_dim).add(config.head_dim);
+                     pe_key.add(circular_x_enabled).add(circular_y_enabled);
+                     for (const auto& region : layout.rope_layout.images) {
+                         pe_key.add(region.begin).add(region.count).add(region.height_period).add(region.width_period);
+                         pe_key.add(region.height_axis).add(region.width_axis);
+                     }
+                     auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+-                        const auto first_position = layout.positions.begin() + (cached ? layout.prefix_length : 0);
+                         Rope::Embedding embedding;
+-                        embedding.ids.assign(first_position, layout.positions.end());
+-                        const size_t offset             = cached ? static_cast<size_t>(layout.prefix_length) : 0;
++                        embedding.ids.assign(layout.positions.begin() + first_token, layout.positions.begin() + last_token);
++                        const size_t offset             = static_cast<size_t>(first_token);
+                         embedding.positions.token_count = embedding.ids.size();
+                         for (auto region : layout.rope_layout.images) {
+-                            if (region.begin >= offset) {
++                            if (region.begin >= offset && region.begin < static_cast<size_t>(last_token)) {
+                                 region.begin -= offset;
+                                 embedding.positions.images.push_back(region);
+                             }
+                         }
+                         embedding.values     = Rope::embed_nd(embedding.ids, 1, 10000.f, config.axes_dim, embedding.layout, &embedding.frequencies);
+                         auto values          = finish_rope_pe(std::move(embedding));
+-                        const int64_t tokens = static_cast<int64_t>(layout.positions.size()) - (cached ? layout.prefix_length : 0);
+-                        return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, std::move(values));
++                        return sd::Tensor<float>({2, 2, config.head_dim / 2, last_token - first_token}, std::move(values));
+                     }));
+                     std::vector<ggml_tensor*> masks, ref_inputs;
+                     for (const auto& mask : mask_data) {
+@@ -556,16 +754,19 @@ namespace Qwen {
+                         }
+                     }
+                     auto ctx = get_context(graph);
+-                    auto out = model.forward(&ctx, make_input(x), make_input(*inputs.timesteps), cached ? nullptr : make_input(context),
+-                                             ref_inputs, pe, layout, masks, checked_cache);
++                    auto out = model.forward(&ctx, prefix_only ? nullptr : make_input(x), make_input(prefix_only ? zero_timestep : *inputs.timesteps),
++                                             cached ? nullptr : make_input(context), ref_inputs, pe, active_layout, masks, checked_cache);
+                     if (!flash_attn_used) {
+                         return static_cast<ggml_cgraph*>(nullptr);
+                     }
+                     ggml_build_forward_expand(graph, out);
+                     return graph;
+                 };
+-                return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
++                return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false, prefix_only), x.dim());
+             };
++            if (cache.mode == QwenImage21PrefixCache::Mode::STORE && prepare_prefix(cache, inputs, run)) {
++                cache.mode = QwenImage21PrefixCache::Mode::REUSE;
++            }
+             auto result = run(cache);
+             if (result.empty() && !flash_attn_used) {
+                 // Casting an F16 cache back to F32 cannot recover its original values.
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index 30690b4..b3f9e69 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -238,7 +238,14 @@ namespace WAN {
+             if (mode != "none") {
+                 auto resample_1 = std::dynamic_pointer_cast<Conv2d>(blocks["resample.1"]);
+ 
+-                x = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 0, 1, 3, 2));  // (t, c, h, w)
++                // ArQ: with one frame both permutes keep the order in memory, so they need no copy
++                auto swap_frames = [&](ggml_tensor* y) {
++                    if (t == 1 && ggml_is_contiguous(y)) {
++                        return ggml_reshape_4d(ctx->ggml_ctx, y, y->ne[0], y->ne[1], y->ne[3], y->ne[2]);
++                    }
++                    return ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, y, 0, 1, 3, 2));
++                };
++                x = swap_frames(x);  // (t, c, h, w)
+                 if (mode == "upsample2d") {
+                     x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
+                 } else if (mode == "upsample3d") {
+@@ -249,7 +256,7 @@ namespace WAN {
+                     x = ggml_ext_pad(ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+                 }
+                 x = resample_1->forward(ctx, x);
+-                x = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 0, 1, 3, 2));  // (c, t, h, w)
++                x = swap_frames(x);  // (c, t, h, w)
+             }
+ 
+             if (mode == "downsample3d") {
+@@ -340,6 +347,36 @@ namespace WAN {
+             GGML_ASSERT(out_channels * factor % in_channels == 0);
+             repeats = out_channels * factor / in_channels;
+         }
++
++        // ArQ: for one frame the repeats, reshapes and permutes of forward() only copy: the pixel (X, Y) of the output
++        // channel c is the input pixel (X / 2, Y / 2) of channel (((c + 1) * factor_t - 1) * 4 + (Y % 2) * 2 + X % 2) / repeats.
++        // That is one nearest upscale (the same values, without the copies). Returns nullptr for other shapes.
++        ggml_tensor* arq_upsample_frame(GGMLRunnerContext* ctx, ggml_tensor* x, bool first_chunk) {
++            const int64_t W = x->ne[0], H = x->ne[1], C = x->ne[3];
++            if (x->ne[2] != 1 || C != in_channels || factor_s != 2 || (factor_t != 1 && !first_chunk)) {
++                return nullptr;
++            }
++            ggml_tensor* rows = nullptr;
++            int64_t height    = H;
++            if (repeats == 4 * factor_t) {
++                rows = ggml_reshape_3d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), W, H, C);
++            } else if (repeats == 4) {
++                // the last of every factor_t channels
++                rows = ggml_cont(ctx->ggml_ctx, ggml_view_3d(ctx->ggml_ctx, x, W, H, out_channels, x->nb[1], factor_t * x->nb[3], (factor_t - 1) * x->nb[3]));
++            } else if (repeats == 2 && factor_t == 1) {
++                // two channels take turns, one row each
++                rows   = ggml_reshape_4d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), W, H, 2, out_channels);
++                rows   = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, rows, 0, 2, 1, 3));
++                rows   = ggml_reshape_3d(ctx->ggml_ctx, rows, W, 2 * H, out_channels);
++                height = 2 * H;
++            } else {
++                return nullptr;
++            }
++            auto up = height == H ? ggml_upscale(ctx->ggml_ctx, rows, 2, GGML_SCALE_MODE_NEAREST)
++                                  : ggml_interpolate(ctx->ggml_ctx, rows, 2 * W, height, out_channels, 1, GGML_SCALE_MODE_NEAREST);
++            return ggml_reshape_4d(ctx->ggml_ctx, up, 2 * W, 2 * H, 1, out_channels);
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+                              bool first_chunk = false,
+@@ -352,6 +389,10 @@ namespace WAN {
+             int64_t H = x->ne[1];
+             int64_t W = x->ne[0];
+ 
++            if (auto up = arq_upsample_frame(ctx, x, first_chunk)) {
++                return up;
++            }
++
+             auto x_ = x;
+             for (int64_t i = 1; i < repeats; i++) {
+                 x = ggml_concat(ctx->ggml_ctx, x, x_, 2);
 diff --git a/src/model_manager.h b/src/model_manager.h
 index 2fd9160..008b4bd 100644
 --- a/src/model_manager.h
@@ -2357,18 +4005,116 @@ index 4276268..7ac0f2c 100644
          return convert_esrgan_tensor_name(std::move(name));
      }
 diff --git a/src/weights/residency.h b/src/weights/residency.h
-index efb873d..5b0f872 100644
+index efb873d..19938ac 100644
 --- a/src/weights/residency.h
 +++ b/src/weights/residency.h
-@@ -136,6 +136,8 @@ namespace sd::weights {
+@@ -136,6 +136,11 @@ namespace sd::weights {
          size_t max_vram_bytes(ggml_backend_t backend) const { return max_vram_.bytes_for_backend(backend); }
          bool set_max_ram(size_t bytes);
          size_t max_ram() const { return max_ram_bytes_; }
 +        // ArQ: host bytes of weights and their RAM copies, as max_ram counts them.
 +        size_t arq_host_weight_bytes() const { return host_weight_bytes(); }
++        // ArQ: main memory that results kept for a later job may take in all: what they hold now plus what neither
++        // max_ram nor the free memory of the machine (less a reserve) needs for weights.
++        size_t arq_kept_results_limit() const;
          void set_idle_resource_eviction(std::function<bool()> evict) { evict_idle_resource_ = std::move(evict); }
          const std::string& host_memory_error() const { return host_memory_error_; }
          void clear_host_memory_error() { host_memory_error_.clear(); }
+diff --git a/src/weights/residency_capacity.cpp b/src/weights/residency_capacity.cpp
+index 847ccd8..a3dede1 100644
+--- a/src/weights/residency_capacity.cpp
++++ b/src/weights/residency_capacity.cpp
+@@ -6,6 +6,7 @@
+ #include <unordered_set>
+ 
+ #include "weights/memory_budget.h"
++#include "core/arq_prefix_store.hpp"
+ #include "core/ggml_extend_backend.h"
+ #include "core/util.h"
+ #include "weights/accounting.h"
+@@ -215,11 +216,43 @@ namespace sd::weights {
+         return bytes;
+     }
+ 
++    size_t Residency::arq_kept_results_limit() const {
++        constexpr size_t reserve = 4ULL << 30;
++        const size_t kept        = ArqPrefixStore::instance().bytes();
++        const int64_t free       = available_host_memory().available_bytes();
++        size_t limit             = free < 0 || static_cast<size_t>(free) <= reserve ? 0 : static_cast<size_t>(free) - reserve;
++        limit += std::min(kept, SIZE_MAX - limit);
++        if (max_ram_bytes_) {
++            limit = std::min(limit, max_ram_bytes_ - std::min(max_ram_bytes_, host_weight_bytes()));
++        }
++        return limit;
++    }
++
++    static bool drop_kept_results() {
++        const bool dropped = ArqPrefixStore::instance().clear();
++        if (dropped)
++            LOG_INFO("prefix KV kept from an earlier job is dropped: weights need the memory");
++        return dropped;
++    }
++
+     bool Residency::fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const {
+-        const size_t resident     = max_ram_bytes_ ? host_weight_bytes() : 0;
+-        available                 = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
+-        return prefetcher_.reservations().fits_system(pending, pending_device_commit, available) &&
+-               (!max_ram_bytes_ || resident <= max_ram_bytes_);
++        const size_t resident = max_ram_bytes_ ? host_weight_bytes() : 0;
++        const size_t room     = max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
++        const auto fits       = [&] {
++            available = weight_allocation ? room : SIZE_MAX;
++            return prefetcher_.reservations().fits_system(pending, pending_device_commit, available) &&
++                   (!max_ram_bytes_ || resident <= max_ram_bytes_);
++        };
++        // ArQ: results kept for a later job are room for weights and their merged copies. They go when a request needs
++        // their place, and stay when it would not fit without them either.
++        const size_t kept   = ArqPrefixStore::instance().bytes();
++        const size_t wanted = weight_allocation ? pending : 0;
++        if (fits()) {
++            if (kept > room - std::min(room, wanted))
++                drop_kept_results();
++            return true;
++        }
++        return kept != 0 && wanted <= room && drop_kept_results() && fits();
+     }
+ 
+     bool Residency::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit, HostCapacityPolicy policy, const PriorityLimit* limit) {
+@@ -229,6 +262,8 @@ namespace sd::weights {
+         host_memory_error_.clear();
+         if (fits_host_capacity_after_prefetch_reclaim(pending, weight_allocation, pending_device_commit, available))
+             return true;
++        if (drop_kept_results() && fits())
++            return true;
+ 
+         if (!optional) {
+             while (prefetcher_.reclaim_queued_host()) {
+@@ -412,6 +447,7 @@ namespace sd::weights {
+         const int64_t free       = available_host_memory().available_bytes();
+         constexpr size_t reserve = 1024ULL * 1024 * 1024;
+         size_t available         = free < 0 ? 0 : size_t(std::max<int64_t>(free - reserve, 0));
++        available += ArqPrefixStore::instance().bytes();  // ArQ: given up for weights
+         available += std::min(reclaimable, SIZE_MAX - available);
+         const auto weights = max_ram_bytes_ ? std::min(available, max_ram_bytes_ > fixed ? max_ram_bytes_ - fixed : 0) : available;
+         return {weights, available};
+diff --git a/src/weights/residency_reclaim.cpp b/src/weights/residency_reclaim.cpp
+index 032fe50..6177b36 100644
+--- a/src/weights/residency_reclaim.cpp
++++ b/src/weights/residency_reclaim.cpp
+@@ -1,3 +1,4 @@
++#include "core/arq_prefix_store.hpp"
+ #include "weights/residency.h"
+ 
+ #include <algorithm>
+@@ -209,6 +210,8 @@ namespace sd::weights {
+     bool Residency::make_room_for_host_weights(size_t bytes, size_t& available) {
+         if (fits_host_capacity_after_prefetch_reclaim(bytes, true, 0, available))
+             return true;
++        if (ArqPrefixStore::instance().clear() && fits_host_capacity(bytes, true, 0, available))
++            return true;  // ArQ: results kept for a later job go before any weight
+ 
+         // Early segments tend to stay on the device. Give their RAM copies to later
+         // segments before falling back to loading those weights from file on every pass.
 diff --git a/src/weights/weight_transfer.cpp b/src/weights/weight_transfer.cpp
 index e425f95..4bd96ee 100644
 --- a/src/weights/weight_transfer.cpp

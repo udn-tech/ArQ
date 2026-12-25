@@ -2964,7 +2964,7 @@ new file mode 100644
 index 0000000..844d8f6
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1881 @@
+@@ -0,0 +1,1971 @@
 +// ArQ: turn a ComfyUI workflow (API format) for the Qwen-Image family into a DGL program.
 +//
 +// The builder does not translate nodes one by one. It walks back from the save node, checks that
@@ -3135,23 +3135,42 @@ index 0000000..844d8f6
 +
 +        // ---- sigmas -----------------------------------------------------------------------------
 +
-+        // ComfyUI ModelSamplingAuraFlow (multiplier 1) + scheduler "simple", as qwen_edit.simple_sigmas.
-+        // The arithmetic must round exactly like Python, so keep the compiler from fusing or
-+        // reassociating it.
-+        inline std::vector<double> simple_sigmas(int steps, double shift) {
++        // The noise levels of the model, from low to high, as ComfyUI keeps them. With ModelSamplingAuraFlow (multiplier 1):
++        // 1000 levels of the shift. Without it: ComfyUI's default for Qwen-Image, ModelSamplingFlux with mu 1.15 and 10000
++        // levels. The arithmetic must round exactly like Python (qwen_edit.simple_sigmas), so keep the compiler from
++        // fusing or reassociating it.
++        constexpr double default_flux_shift = 1.15;
++
++        inline std::vector<double> sigma_table(const std::optional<double>& shift) {
 +#if defined(__clang__) && !defined(__SYCL_DEVICE_ONLY__)  // the SYCL device pass ignores these with a warning
 +#pragma float_control(precise, on)
 +#pragma clang fp contract(off)
 +#endif
-+            std::vector<double> table(1000);
-+            for (int i = 0; i < 1000; ++i) {
++            std::vector<double> table(shift ? 1000 : 10000);
++            if (!shift) {
++                const double e = std::exp(default_flux_shift);
++                for (size_t i = 0; i < table.size(); ++i) {
++                    volatile double t       = double(i + 1) / double(table.size());
++                    volatile double inverse = 1.0 / t;
++                    volatile double rest    = inverse - 1.0;
++                    volatile double sum     = e + rest;
++                    table[i]                = e / sum;
++                }
++                return table;
++            }
++            for (size_t i = 0; i < table.size(); ++i) {
 +                volatile double t           = double(i + 1) / 1000.0;
-+                volatile double numerator   = shift * t;
-+                volatile double slope       = shift - 1.0;
++                volatile double numerator   = *shift * t;
++                volatile double slope       = *shift - 1.0;
 +                volatile double scaled      = slope * t;
 +                volatile double denominator = 1.0 + scaled;
-+                table[size_t(i)]            = numerator / denominator;
++                table[i]                    = numerator / denominator;
 +            }
++            return table;
++        }
++
++        // Scheduler "simple".
++        inline std::vector<double> simple_sigmas(const std::vector<double>& table, int steps) {
 +            volatile double stride = double(table.size()) / double(steps);
 +            std::vector<double> sigmas;
 +            for (int x = 0; x < steps; ++x) {
@@ -3163,13 +3182,71 @@ index 0000000..844d8f6
 +            return sigmas;
 +        }
 +
++        // The cumulative distribution of Beta(0.6, 0.6) at x in (0, 1), by the continued fraction of the incomplete beta
++        // function (modified Lentz). The distribution is symmetric, so only x < 0.5 is computed: it converges fast there.
++        inline double beta06_cdf(double x) {
++            constexpr double a = 0.6;
++            if (x == 0.5)
++                return 0.5;
++            if (x > 0.5)
++                return 1.0 - beta06_cdf(1.0 - x);
++            static const double norm = std::tgamma(2.0 * a) / (std::tgamma(a) * std::tgamma(a));
++            double c                 = 1.0;
++            double d                 = 1.0 / (1.0 - 2.0 * a * x / (a + 1.0));
++            double fraction          = d;
++            for (int m = 1; m < 300; ++m) {
++                const double even = m * (a - m) * x / ((a + 2 * m - 1.0) * (a + 2 * m));
++                d                 = 1.0 / (1.0 + even * d);
++                c                 = 1.0 + even / c;
++                fraction *= d * c;
++                const double odd = -(a + m) * (2.0 * a + m) * x / ((a + 2 * m) * (a + 2 * m + 1.0));
++                d                = 1.0 / (1.0 + odd * d);
++                c                = 1.0 + odd / c;
++                const double step = d * c;
++                fraction *= step;
++                if (std::abs(step - 1.0) < 1e-16)
++                    break;
++            }
++            return norm * std::pow(x * (1.0 - x), a) * fraction / a;
++        }
++
++        // Scheduler "beta" (alpha = beta = 0.6): the level of step i is rint(ppf(1 - i / steps) * last), and a level that
++        // comes twice in a row is used once (so many steps on a small table give fewer sigmas, as in ComfyUI).
++        // Rounding needs only the distribution at the middles between levels, not its inverse.
++        inline std::vector<double> beta_sigmas(const std::vector<double>& table, int steps) {
++            const auto last = table.size() - 1;
++            std::vector<double> middles(last);
++            for (size_t k = 0; k < last; ++k)
++                middles[k] = beta06_cdf((double(k) + 0.5) / double(last));
++            const double stride = 1.0 / double(steps);
++            std::vector<double> sigmas;
++            size_t previous = table.size();
++            for (int i = 0; i < steps; ++i) {
++                volatile double done = double(i) * stride;  // 1 - done is exactly 0.5 half way: it must not be fused
++                volatile double p    = 1.0 - done;
++                const auto level     = size_t(std::upper_bound(middles.begin(), middles.end(), double(p)) - middles.begin());
++                if (level != previous)
++                    sigmas.push_back(table[level]);
++                previous = level;
++            }
++            sigmas.push_back(0.0);
++            return sigmas;
++        }
++
++        inline std::vector<double> scheduler_sigmas(const std::string& scheduler, const std::optional<double>& shift, int steps) {
++            const auto table = sigma_table(shift);
++            return scheduler == "beta" ? beta_sigmas(table, steps) : simple_sigmas(table, steps);
++        }
++
 +        // KSampler with denoise < 1: ComfyUI computes int(steps / denoise) steps and keeps the last steps + 1.
-+        inline std::vector<double> denoise_sigmas(int steps, double shift, double denoise) {
++        inline std::vector<double> denoise_sigmas(const std::string& scheduler, const std::optional<double>& shift, int steps,
++                                                  double denoise) {
 +            if (denoise > 0.9999)
-+                return simple_sigmas(steps, shift);
++                return scheduler_sigmas(scheduler, shift, steps);
 +            volatile double total = double(steps) / denoise;
-+            const auto all        = simple_sigmas(int(static_cast<long long>(total)), shift);
-+            return std::vector<double>(all.end() - (steps + 1), all.end());
++            const auto all        = scheduler_sigmas(scheduler, shift, int(static_cast<long long>(total)));
++            const auto keep       = std::min(all.size(), size_t(steps) + 1);
++            return std::vector<double>(all.end() - std::ptrdiff_t(keep), all.end());
 +        }
 +
 +        // ---- graph --------------------------------------------------------------------------------
@@ -3491,6 +3568,7 @@ index 0000000..844d8f6
 +            std::optional<LoaderRef> vae;
 +            std::vector<ImageExpr> images;
 +            bool timestep_zero = false;
++            bool ref_method    = false;  // a node chose the reference method (else the weights do, as in ComfyUI)
 +        };
 +
 +        struct Latent {
@@ -3700,11 +3778,13 @@ index 0000000..844d8f6
 +                const auto cls = r.g.cls(id);
 +                if (cls == "FluxKontextMultiReferenceLatentMethod") {
 +                    const auto method = r.text(id, "reference_latents_method");
++                    // the node nearest the sampler wins, as in ComfyUI
 +                    if (method == "index_timestep_zero")
-+                        cond.timestep_zero = true;
++                        cond.timestep_zero = cond.timestep_zero || !cond.ref_method;
 +                    else if (method != "index")
 +                        r.g.reject(id, "reference_latents_method must be index or index_timestep_zero for Qwen-Image (got " + method + ")");
-+                    link = r.g.need_link(id, "conditioning");
++                    cond.ref_method = true;
++                    link            = r.g.need_link(id, "conditioning");
 +                    continue;
 +                }
 +                cond.node = id;
@@ -3796,10 +3876,12 @@ index 0000000..844d8f6
 +                    r.g.reject(id, "unexpected KSampler output");
 +                r.only_links(id, {"model", "positive", "negative", "latent_image", "seed", "steps", "cfg", "sampler_name", "scheduler", "denoise"});
 +                s.sampler_name = r.text(id, "sampler_name");
-+                if (s.sampler_name != "euler")
-+                    r.g.reject(id, "unknown sampler " + s.sampler_name + " (KSampler supports euler)");
-+                s.method = "euler";
-+                s.eta    = 0.0;
++                // euler_ancestral: ComfyUI uses eta 1, and sd.cpp's euler_a does the same steps for flow models
++                const bool ancestral = s.sampler_name == "euler_ancestral";
++                if (s.sampler_name != "euler" && !ancestral)
++                    r.g.reject(id, "unknown sampler " + s.sampler_name + " (KSampler supports euler and euler_ancestral)");
++                s.method = ancestral ? "euler_a" : "euler";
++                s.eta    = ancestral ? 1.0 : 0.0;
 +                s.extra  = "";
 +            } else if (s.cls == "ClownsharKSampler_Beta") {
 +                if (link.slot != 0 && link.slot != 1)
@@ -3822,8 +3904,9 @@ index 0000000..844d8f6
 +                r.g.reject(id, "is not a supported sampler (expected KSampler or ClownsharKSampler_Beta)");
 +            }
 +            s.scheduler = r.text(id, "scheduler");
-+            if (s.scheduler != "simple")
-+                r.g.reject(id, "unknown scheduler " + s.scheduler + " (ArQ supports simple)");
++            const bool beta_ok = s.cls == "KSampler";
++            if (s.scheduler != "simple" && !(beta_ok && s.scheduler == "beta"))
++                r.g.reject(id, "unknown scheduler " + s.scheduler + " (" + s.cls + " supports simple" + (beta_ok ? " and beta" : "") + ")");
 +            s.seed  = r.integer(id, "seed");
 +            s.steps = r.integer(id, "steps");
 +            if (s.steps < 1 || s.steps > 1000)
@@ -3954,6 +4037,11 @@ index 0000000..844d8f6
 +                if (h.shapes.count(p + name))
 +                    return p + name;
 +            return "";
++        }
++
++        // Weights made from Qwen-Image-Edit-2511 carry an empty tensor of this name: their references are at timestep 0.
++        inline bool has_timestep_zero(const Header& h) {
++            return !find_key(h, {"", "model.diffusion_model.", "diffusion_model."}, "__index_timestep_zero__").empty();
 +        }
 +
 +        inline std::string check_dit(const Header& h) {
@@ -4629,8 +4717,6 @@ index 0000000..844d8f6
 +        if (s.seed < 0)
 +            g.reject(s.node, "seed " + std::to_string(s.seed) +
 +                                 " is negative; sd.cpp needs 0 or more (set it in the workflow or pass values.seed)");
-+        if (!p.model.shift)
-+            g.reject(s.node, "the model chain needs ModelSamplingAuraFlow (Qwen-Image samples with shifted flow sigmas)");
 +        if (!(p.positive.clip == p.negative.clip))
 +            g.reject(p.negative.node, "the positive and negative prompts use different text encoders");
 +        std::vector<std::pair<std::string, LoaderRef>> vaes = {{decode.node, decode_vae}};
@@ -4710,6 +4796,9 @@ index 0000000..844d8f6
 +            std::string reason = what == "dit" ? check_dit(*h) : what == "text" ? check_text_encoder(*h, !p.refs.empty()) : check_vae(*h);
 +            if (!reason.empty())
 +                problems.push_back(g.problem(ref.node, ref.input + " " + ref.name + ": " + reason));
++            if (what == "dit" && has_timestep_zero(*h))
++                for (auto* c : {&p.positive, &p.negative})
++                    c->timestep_zero = c->timestep_zero || !c->ref_method;
 +        };
 +        const auto dit_path  = locate(p.model.dit);
 +        const auto text_path = p.positive.clip == p.model.dit ? dit_path : locate(p.positive.clip);
@@ -4766,7 +4855,7 @@ index 0000000..844d8f6
 +            throw Rejected({{"", "", "", "options: multi_gpu must be none, layer or cfg"}});
 +
 +        p.cfg_norm = p.model.cfg_norm.value_or(0.0);
-+        p.sigmas   = denoise_sigmas(int(s.steps), *p.model.shift, s.denoise);
++        p.sigmas   = denoise_sigmas(s.scheduler, p.model.shift, int(s.steps), s.denoise);
 +
 +        Result result;
 +        result.kind     = p.kind;
@@ -4795,7 +4884,8 @@ index 0000000..844d8f6
 +            {"cfg", s.cfg},
 +            {"denoise", s.denoise},
 +            {"eta", s.eta},
-+            {"shift", *p.model.shift},
++            {"model_sampling", p.model.shift ? "ModelSamplingAuraFlow" : "ModelSamplingFlux"},
++            {"shift", p.model.shift.value_or(default_flux_shift)},
 +            {"cfg_norm", p.cfg_norm},
 +            {"model", p.model_path},
 +            {"text_encoder", p.text_path},

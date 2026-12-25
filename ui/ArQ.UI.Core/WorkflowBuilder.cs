@@ -41,9 +41,9 @@ public sealed class GenerationRequest
 }
 
 /// <summary>Builds the ComfyUI workflow (API format) that sd-server reads at POST /arq/v1/workflow (arq_workflow.hpp).
-/// The shapes follow the workflows ArQ was checked with: tests/workflows/custom_qwen_image_i2i.json for the AIO, the Comfy-Org templates
-/// for the separate edit models and Qwen-Image-2512. Text to image takes its size from EmptySD3LatentImage; editing scales the
-/// source to an area (ImageScaleToTotalPixels → VAEEncode) and makes the reference latent the same area.</summary>
+/// The shapes follow the workflows ArQ was checked with: tests/workflows/custom_qwen_image_i2i.json for the AIO up to v11,
+/// official_qwen_rapid_aio_edit.json for its later versions, the Comfy-Org templates for the separate edit models and
+/// Qwen-Image-2512. Text to image takes its size from EmptySD3LatentImage; editing scales the source to an area (ImageScaleToTotalPixels → VAEEncode) and makes the reference latent the same area.</summary>
 public static class WorkflowBuilder
 {
     /// <summary>The negative prompt of the Comfy-Org Qwen-Image-2512 template.</summary>
@@ -78,6 +78,11 @@ public static class WorkflowBuilder
     /// <summary>ModelSamplingAuraFlow shift of the template.</summary>
     public static double Shift(GenerationRequest r) =>
         r.Mode == Mode.T2I || ScannerIs2511(r) ? 3.1 : 3.0;
+
+    /// <summary>The Qwen-Rapid-AIO after v11: euler_ancestral / beta and ComfyUI's default shift (no ModelSamplingAuraFlow).
+    /// Its weights say how the references are timed (the mark of Qwen-Image-Edit-2511), so no node is needed for that.</summary>
+    static bool IsNewAio(GenerationRequest r) =>
+        r.Mode == Mode.Edit && r.Runtime == QwenRuntime.Qwen25xx && r.ModelIsCheckpoint && ModelScanner.IsNewRapidAio(r.Model);
 
     static bool ScannerIs2511(GenerationRequest r) => r.Mode == Mode.Edit && !r.ModelIsCheckpoint && ModelScanner.Is2511(r.Model);
 
@@ -146,9 +151,13 @@ public static class WorkflowBuilder
             w[id] = Node("LoraLoaderModelOnly", new JsonObject { ["lora_name"] = lora.Name, ["strength_model"] = lora.Weight, ["model"] = model });
             model = Link(id);
         }
-        w["4"] = Node("ModelSamplingAuraFlow", new JsonObject { ["shift"] = Shift(r), ["model"] = model });
-        model = Link("4");
-        if (r.Mode == Mode.Edit)
+        var newAio = IsNewAio(r);
+        if (!newAio)
+        {
+            w["4"] = Node("ModelSamplingAuraFlow", new JsonObject { ["shift"] = Shift(r), ["model"] = model });
+            model = Link("4");
+        }
+        if (r.Mode == Mode.Edit && !newAio)
         {
             w["5"] = Node("CFGNorm", new JsonObject { ["strength"] = 1.0, ["pre_cfg"] = false, ["model"] = model });
             model = Link("5");
@@ -173,7 +182,17 @@ public static class WorkflowBuilder
                 ["upscale_method"] = "lanczos", ["megapixels"] = RefMegapixels(r), ["resolution_steps"] = 1, ["image"] = Link("6"),
             });
             w["7"] = Node("VAEEncode", new JsonObject { ["pixels"] = Link("14"), ["vae"] = vae });
-            if (r.ModelIsCheckpoint)
+            if (newAio)
+            {
+                // official_qwen_rapid_aio_edit.json: Plus for both, the negative empty and without images (unused at cfg 1)
+                w["10"] = Node("TextEncodeQwenImageEditPlus",
+                    new JsonObject { ["prompt"] = r.Prompt, ["clip"] = clip, ["vae"] = vae, ["image1"] = Link("6") }, "positive");
+                w["11"] = Node("TextEncodeQwenImageEditPlus",
+                    new JsonObject { ["prompt"] = "", ["clip"] = clip, ["vae"] = vae }, "negative");
+                positive = Link("10");
+                negative = Link("11");
+            }
+            else if (r.ModelIsCheckpoint)
             {
                 // custom_qwen_image_i2i.json: Plus for the positive, TextEncodeQwenImageEdit for the negative
                 w["10"] = Node("TextEncodeQwenImageEditPlus",
@@ -204,7 +223,7 @@ public static class WorkflowBuilder
             }
         }
 
-        if (r.Mode == Mode.Edit && r.ModelIsCheckpoint)
+        if (r.Mode == Mode.Edit && r.ModelIsCheckpoint && !newAio)
         {
             // custom_qwen_image_i2i.json: ClownsharKSampler_Beta linear/euler, eta 0.5, cfg 1
             w["8"] = Node("ClownsharKSampler_Beta", new JsonObject
@@ -218,7 +237,8 @@ public static class WorkflowBuilder
         {
             w["8"] = Node("KSampler", new JsonObject
             {
-                ["seed"] = seed, ["steps"] = r.Steps, ["cfg"] = Cfg(r), ["sampler_name"] = "euler", ["scheduler"] = "simple",
+                ["seed"] = seed, ["steps"] = r.Steps, ["cfg"] = Cfg(r),
+                ["sampler_name"] = newAio ? "euler_ancestral" : "euler", ["scheduler"] = newAio ? "beta" : "simple",
                 ["denoise"] = 1.0, ["model"] = model, ["positive"] = positive, ["negative"] = negative, ["latent_image"] = Link("7"),
             });
         }

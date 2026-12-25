@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ArQ.UI.Core;
 
@@ -472,4 +473,17 @@ public static class ModelScanner
 
     /// <summary>The Qwen-Image-Edit-2511 model (it wants index_timestep_zero and shift 3.1).</summary>
     public static bool Is2511(string name) => name.Contains("2511", StringComparison.Ordinal);
+
+    /// <summary>The version in the name of a Qwen-Rapid-AIO file (11 for v11.4). Null: another file, or no version in it.</summary>
+    public static int? RapidAioVersion(string name)
+    {
+        var m = RapidAioName.Match(name[(name.LastIndexOfAny(['/', '\\']) + 1)..]);
+        return m.Success ? int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : null;
+    }
+
+    static readonly Regex RapidAioName = new(@"rapid[-_ ]?aio.*?[-_ ]v([0-9]{1,4})(?![0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>A Qwen-Rapid-AIO after v11: it runs with the settings its author gives for the current versions
+    /// (WorkflowBuilder). Up to v11, and without a version in the name, the AIO keeps the settings it had.</summary>
+    public static bool IsNewRapidAio(string name) => RapidAioVersion(name) > 11;
 }

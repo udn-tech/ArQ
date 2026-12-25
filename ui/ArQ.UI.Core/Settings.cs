@@ -16,6 +16,10 @@ public sealed class TabSettings
 
     public int Steps21 { get; set; } = Runtimes.Steps21;
     public int Steps21Turbo { get; set; } = Runtimes.StepsTurbo21;
+
+    /// <summary>The steps of the Qwen-Rapid-AIO after v11 (its LoRAs are the 25xx ones).</summary>
+    public int StepsRapidAio { get; set; } = Runtimes.StepsRapidAio;
+
     public int Count { get; set; } = 1;
     public string Seed { get; set; } = "";
 
@@ -44,6 +48,7 @@ public sealed class TabSettings
     {
         StepProfile.Qwen21 => Steps21,
         StepProfile.Qwen21Turbo => Steps21Turbo,
+        StepProfile.RapidAio => StepsRapidAio,
         _ => Steps,
     };
 
@@ -53,6 +58,8 @@ public sealed class TabSettings
             Steps21 = steps;
         else if (p == StepProfile.Qwen21Turbo)
             Steps21Turbo = steps;
+        else if (p == StepProfile.RapidAio)
+            StepsRapidAio = steps;
         else
             Steps = steps;
     }

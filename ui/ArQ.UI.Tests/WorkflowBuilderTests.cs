@@ -28,6 +28,12 @@ public class WorkflowBuilderTests
             Loras = [new("qwen_style_lora.safetensors", 0.7)], SourceImage = Png,
             Model = "Qwen-Rapid-AIO-example.safetensors", ModelIsCheckpoint = true,
         }, 42),
+        ["edit_aio_v23.json"] = (new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "Put a red knitted wool hat on the cat.", Steps = 4, Width = 1024, Height = 768,
+            Loras = [new("qwen_style_lora.safetensors", 0.7)], SourceImage = Png,
+            Model = "Qwen-Rapid-AIO-example-v23.safetensors", ModelIsCheckpoint = true,
+        }, 42),
         ["edit_2511.json"] = (new GenerationRequest
         {
             Mode = Mode.Edit, Prompt = "Make it night.", Steps = 40, Width = 768, Height = 1024, SourceImage = Png,
@@ -79,6 +85,7 @@ public class WorkflowBuilderTests
         var cases = new Dictionary<string, GenerationRequest>
         {
             ["preload_edit_aio.json"] = WorkflowBuilder.PreloadRequest(Mode.Edit, "Qwen-Rapid-AIO-example.safetensors", true, "", ""),
+            ["preload_edit_aio_v23.json"] = WorkflowBuilder.PreloadRequest(Mode.Edit, "Qwen-Rapid-AIO-example-v23.safetensors", true, "", ""),
             ["preload_t2i_2512.json"] = WorkflowBuilder.PreloadRequest(Mode.T2I, "qwen_image_2512_fp8_e4m3fn.safetensors", false,
                 "qwen_2.5_vl_7b_fp8_scaled.safetensors", "qwen_image_vae.safetensors"),
             ["preload_21.json"] = WorkflowBuilder.PreloadRequest(Mode.Edit, "qwen_image_2.1_bf16.safetensors", false,
@@ -152,6 +159,57 @@ public class WorkflowBuilderTests
         Assert.Equal("6", NodeOf(w, "TextEncodeQwenImageEditPlus")["inputs"]!["image1"]![0]!.ToString());
         // the reference latent has the same area, not the 1 MP of TextEncodeQwenImageEditPlus
         Assert.Equal(0.75, (double)body["options"]!["ref_megapixels"]!);
+    }
+
+    /// <summary>The Qwen-Rapid-AIO after v11 gets the settings its author gives: euler_ancestral / beta at cfg 1, the shift ComfyUI
+    /// uses without a node, and an empty negative.</summary>
+    [Fact]
+    public void NewAioHasTheOfficialSettings()
+    {
+        var (r, seed) = Cases["edit_aio_v23.json"];
+        var w = WorkflowBuilder.Build(r, seed);
+        var k = NodeOf(w, "KSampler")["inputs"]!;
+        Assert.Equal((4, 1.0, "euler_ancestral", "beta"), ((int)k["steps"]!, (double)k["cfg"]!, k["sampler_name"]!.ToString(), k["scheduler"]!.ToString()));
+        Assert.DoesNotContain(w, p => p.Value!["class_type"]!.ToString() is "ModelSamplingAuraFlow" or "CFGNorm" or "ClownsharKSampler_Beta" or "FluxKontextMultiReferenceLatentMethod");
+        Assert.Equal("20", k["model"]![0]!.ToString());  // straight from the LoRA
+        Assert.Equal("6", w["10"]!["inputs"]!["image1"]![0]!.ToString());
+        Assert.Equal("", w["11"]!["inputs"]!["prompt"]!.ToString());
+        Assert.Null(w["11"]!["inputs"]!["image1"]);
+        // the size and the reference are made as for the other edits
+        Assert.Equal(0.75, (double)NodeOf(w, "ImageScaleToTotalPixels")["inputs"]!["megapixels"]!);
+        Assert.Equal(0.75, (double)WorkflowBuilder.RequestBody(r, seed)["options"]!["ref_megapixels"]!);
+    }
+
+    /// <summary>Up to v11, and without a version in the name, the AIO workflow is the one it always was.</summary>
+    [Theory]
+    [InlineData("Qwen-Rapid-AIO-example.safetensors")]
+    [InlineData("Qwen-Rapid-AIO-example-v11.4.safetensors")]
+    [InlineData("Qwen-Rapid-AIO-v1-8step.safetensors")]
+    public void OldAioKeepsItsWorkflow(string model)
+    {
+        var (r, seed) = Cases["edit_aio_lora.json"];
+        var old = new GenerationRequest
+        {
+            Mode = r.Mode, Prompt = r.Prompt, Steps = r.Steps, Width = r.Width, Height = r.Height, Loras = r.Loras, SourceImage = Png,
+            Model = model, ModelIsCheckpoint = true,
+        };
+        var text = WorkflowBuilder.Build(old, seed).ToJsonString(WorkflowBuilder.Pretty).Replace("\r\n", "\n") + "\n";
+        Assert.Equal(File.ReadAllText(Repo.Golden("edit_aio_lora.json")).Replace("\r\n", "\n"), text.Replace(model, r.Model));
+    }
+
+    [Theory]
+    [InlineData("Qwen-Rapid-AIO-example.safetensors", null)]
+    [InlineData("Qwen-Rapid-AIO-example-v11.4.safetensors", 11)]
+    [InlineData("Qwen-Rapid-AIO-v1-8step.safetensors", 1)]
+    [InlineData("Qwen-Rapid-AIO-example-v12.safetensors", 12)]
+    [InlineData("v5/Qwen-Rapid-AIO-example-v18.1.safetensors", 18)]
+    [InlineData("v23\\Qwen-Rapid-AIO-example.safetensors", null)]
+    [InlineData("qwen_rapid_aio_example_V23.safetensors", 23)]
+    [InlineData("qwen-image-2.1-merged-aio.safetensors", null)]
+    public void RapidAioVersionComesFromTheName(string name, int? version)
+    {
+        Assert.Equal(version, ModelScanner.RapidAioVersion(name));
+        Assert.Equal(version > 11, ModelScanner.IsNewRapidAio(name));
     }
 
     [Fact]

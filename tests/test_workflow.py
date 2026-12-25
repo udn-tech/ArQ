@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -60,6 +61,7 @@ EXPECTED = {
     "official_qwen_image_edit.json": ("edit", ["image=78"]),
     "official_qwen_image_edit_2509.json": ("edit", ["image=78"]),
     "official_qwen_image_edit_2511.json": ("edit", ["image=41", "image2=83"]),
+    "official_qwen_rapid_aio_edit.json": ("edit", ["image=7", "image2=8"]),
     "custom_qwen_image_inpaint.json": ("inpaint", ["image=78", "mask=79"]),
     "arq_qwen_image_edit_2511_inpaint.json": ("inpaint", ["image=1", "mask=2"]),
     "arq_qwen_image_2512_i2i.json": ("i2i", ["image=1"]),
@@ -174,7 +176,81 @@ def test_fourth_reference_is_rejected(exe, models):
     assert rejected_nodes(build(exe, models, wf)) == [("8", "TextEncodeQwenImageEditPlus")]
 
 
-@pytest.mark.parametrize("field,value", [("sampler_name", "dpmpp_2m"), ("scheduler", "karras")])
+def _f32(values) -> list[float]:
+    return [struct.unpack("<f", struct.pack("<f", x))[0] for x in values]
+
+
+@pytest.mark.parametrize("scheduler", ["beta", "simple"])
+@pytest.mark.parametrize("shift", ["default", "3.0", "3.1"])
+def test_sigmas_match_comfyui(exe, models, scheduler, shift):
+    """Against values made by ComfyUI's own functions. A step off by one level would differ by 1e-5 or more."""
+    known = json.loads((ROOT / "tests" / "comfyui_sigmas.json").read_text(encoding="utf-8"))["sigmas"]
+    cases = {int(k.split("/")[2]): v for k, v in known.items() if k.startswith(f"{shift}/{scheduler}/")}
+    assert {1, 4, 8, 50} <= set(cases)
+    for steps, want in cases.items():
+        wf = load("official_qwen_rapid_aio_edit.json")
+        wf["2"]["inputs"].update(steps=steps, scheduler=scheduler)
+        if shift != "default":
+            wf["10"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"shift": float(shift), "model": ["1", 0]}}
+            wf["2"]["inputs"]["model"] = ["10", 0]
+        res = build(exe, models, wf)
+        assert res["ok"], res.get("error")
+        assert _f32(res["values"]["sigmas"]) == pytest.approx(want, rel=5e-7, abs=0), steps
+
+
+def test_beta_drops_repeated_levels_like_comfyui():
+    known = json.loads((ROOT / "tests" / "comfyui_sigmas.json").read_text(encoding="utf-8"))["sigmas"]
+    assert len(known["3.0/beta/200"]) == 200  # 201 without the repeated level
+    assert len(known["default/beta/200"]) == 201
+
+
+def test_beta_with_denoise_keeps_the_last_sigmas(exe, models):
+    wf = load("arq_qwen_image_2512_i2i.json")
+    wf["10"]["inputs"].update(scheduler="beta", steps=4, denoise=0.5)
+    wf["6"]["inputs"]["shift"] = 3.0
+    res = build(exe, models, wf)
+    known = json.loads((ROOT / "tests" / "comfyui_sigmas.json").read_text(encoding="utf-8"))["sigmas"]
+    assert _f32(res["values"]["sigmas"]) == pytest.approx(known["3.0/beta/8"][-5:], rel=5e-7, abs=0)
+
+
+def test_rapid_aio_v23_shape(exe, models):
+    """The official workflow of the Qwen-Rapid-AIO with the settings of v23: euler_ancestral / beta, 4 steps, cfg 1.
+    It has no model sampling node, so ComfyUI's default shift is used."""
+    res = build(exe, models, load("official_qwen_rapid_aio_edit.json"))
+    v, src = res["values"], res["source"]
+    assert (v["sampler"], v["scheduler"], v["steps"], v["cfg"]) == ("KSampler euler_ancestral", "beta", 4, 1.0)
+    assert (v["model_sampling"], v["shift"]) == ("ModelSamplingFlux", 1.15)
+    assert v["eta"] == 1.0 and v["cfg_norm"] == 0.0 and v["size"] == [768, 768]
+    assert 'method = "euler_a", eta = 1.0' in src and 'extra_args = ""' in src
+    assert v["sigmas"][:2] == pytest.approx([1.0, 0.9367757], rel=1e-6)
+    # the weights carry the mark of 2511, so the references are at timestep 0 without a node, as in ComfyUI
+    assert v["ref_timestep_zero"] is True
+    assert "force_ref_timestep_zero = true" in src
+
+
+def test_reference_method_comes_from_the_node_or_the_weights(exe, models):
+    wf = load("official_qwen_rapid_aio_edit.json")
+    wf["1"]["inputs"]["ckpt_name"] = "Qwen-Rapid-AIO-example.safetensors"  # not made from 2511
+    assert build(exe, models, wf)["values"]["ref_timestep_zero"] is False
+    for method, want in [("index", False), ("index_timestep_zero", True)]:
+        for ckpt in ("Qwen-Rapid-AIO-example.safetensors", "Qwen-Rapid-AIO-example-v23.safetensors"):
+            wf["1"]["inputs"]["ckpt_name"] = ckpt
+            wf["10"] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
+                        "inputs": {"reference_latents_method": method, "conditioning": ["3", 0]}}
+            wf["2"]["inputs"]["positive"] = ["10", 0]
+            assert build(exe, models, wf)["values"]["ref_timestep_zero"] is want
+
+
+def test_clownshark_takes_only_simple(exe, models):
+    wf = load("custom_qwen_image_i2i.json")
+    wf["138:124"]["inputs"].update(scheduler="beta", seed=1)
+    res = build(exe, models, wf)
+    assert rejected_nodes(res) == [("138:124", "ClownsharKSampler_Beta")]
+    assert "beta" in res["error"]
+
+
+@pytest.mark.parametrize("field,value", [("sampler_name", "dpmpp_2m"), ("sampler_name", "sa_solver"),
+                                         ("scheduler", "karras"), ("scheduler", "sgm_uniform")])
 def test_unknown_sampler_or_scheduler_is_rejected(exe, models, field, value):
     wf = load("arq_qwen_image_2512_i2i.json")
     wf["10"]["inputs"][field] = value
