@@ -51,6 +51,9 @@ Invoke-Native { & $Dotnet publish $Project -c Release -r win-x64 --self-containe
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 $Exe = Join-Path $Publish 'ArQ-UI.exe'
 if (-not (Test-Path -LiteralPath $Exe)) { throw "ArQ-UI.exe was not made: $Publish" }
+# A DLL beside the exe would be missing in the zip (packed in the exe it would be unzipped to %TEMP% on the user's PC)
+$Beside = @(Get-ChildItem -LiteralPath $Publish -Recurse -File | Where-Object { $_.Name -ne 'ArQ-UI.exe' })
+if ($Beside.Count) { throw "publish made more than ArQ-UI.exe: $($Beside.Name -join ', ')" }
 $ExeVer = (Get-Item -LiteralPath $Exe).VersionInfo.ProductVersion
 if (-not $ExeVer.StartsWith($Plain)) { throw "ArQ-UI.exe is version $ExeVer, not $Version (see Version in ui\ArQ.UI\ArQ.UI.csproj and ui\ArQ.UI.Core\AppVersion.cs)" }
 
@@ -126,6 +129,8 @@ $('=' * 44)
 - The API and MCP (for agent apps) work only while ArQ UI is open. See README.md of ArQ for details.
 - "Check for updates" looks for a newer release on GitHub, and "Update" replaces the files of this folder with it.
   ArQ UI contacts GitHub only when you click them.
+- Settings, logs and caches are in the folder "data" next to ArQ-UI.exe. To uninstall, close ArQ UI and delete this folder;
+  only the images you made are elsewhere (the output folder). data\settings.json has your API key: do not share it.
 
 [日本語]
 1. このフォルダをどこかに広げて、ArQ-UI.exe をダブルクリックする。Python も .NET も要らない。
@@ -139,6 +144,8 @@ $('=' * 44)
 - 動く環境: Windows 11 x64・Intel Arc の GPU とドライバー（Level Zero）。メインメモリは 64GB あると楽。
 - API と MCP（エージェントのアプリから）は、ArQ UI を開いている間だけ使える。くわしくは ArQ の README.md。
 - 「更新を確認」で GitHub の新しい版を確かめ、「更新する」でこのフォルダの中身を入れ替える。押したときだけ通信する。
+- 設定・記録・キャッシュは、ArQ-UI.exe のとなりの「data」フォルダに入る。やめるときは、ArQ UI を閉じてこのフォルダを捨てるだけ。
+  作った絵だけは別の場所（出力先）に残る。data\settings.json には API のキーが入っているので、人に渡さない。
 
 [Build]
 - Name:        $Name
@@ -155,6 +162,7 @@ $('=' * 44)
   licenses\         license texts: ArQ, stable-diffusion.cpp, ggml, bundled libraries, Intel oneAPI, .NET
   THIRD_PARTY_NOTICES.txt  where each file comes from and its license
   SHA256SUMS.txt    sha256 of the files
+  data\             (made by ArQ UI, not in the zip) settings, logs and caches
 "@
 [IO.File]::WriteAllText((Join-Path $Stage 'README.txt'), ($Readme -replace "(?<!`r)`n", "`r`n"), $Utf8Bom)
 

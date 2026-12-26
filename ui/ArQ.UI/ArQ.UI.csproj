@@ -7,19 +7,25 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AssemblyName>ArQ-UI</AssemblyName>
     <RootNamespace>ArQ.UI</RootNamespace>
-    <Version>1.12.2</Version>
+    <Version>1.13.0</Version>
     <Product>ArQ UI</Product>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>arq.ico</ApplicationIcon>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
     <SatelliteResourceLanguages>en;ja</SatelliteResourceLanguages>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
   </PropertyGroup>
+  <!-- The only DLL that would not run from inside the exe: it is for IIS, which ArQ UI has not. Packed in the exe it was
+       unzipped to %TEMP%\.net at every first start. -->
+  <Target Name="LeaveOutIis" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)' == 'aspnetcorev2_inprocess'" />
+    </ItemGroup>
+  </Target>
   <ItemGroup>
     <InternalsVisibleTo Include="ArQ.UI.WindowTests" />
   </ItemGroup>

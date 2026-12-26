@@ -327,7 +327,8 @@ public sealed class UpdateFolder(string appDir)
     }
 
     /// <summary>Unzips the download into New, without the top folder of the zip. The zip must hold that one folder with
-    /// ArQ-UI.exe and an engine, and no path that leads out of it. The folder of ArQ UI itself may have any name.</summary>
+    /// ArQ-UI.exe and an engine, and no path that leads out of it or into the data folder. The folder of ArQ UI itself may
+    /// have any name.</summary>
     public void Unpack(CancellationToken ct)
     {
         try
@@ -345,7 +346,8 @@ public sealed class UpdateFolder(string appDir)
                     continue;
                 var parts = name.Split('/');
                 if (parts.Any(p => p.Length == 0 || p.Trim('.', ' ').Length == 0 || p.AsSpan().IndexOfAny('\\', ':') >= 0)
-                    || parts[0].Equals(Name, StringComparison.OrdinalIgnoreCase) || !files.Add(name))
+                    || parts[0].Equals(Name, StringComparison.OrdinalIgnoreCase)
+                    || parts[0].Equals(DataFolder.Name, StringComparison.OrdinalIgnoreCase) || !files.Add(name))
                     throw new UpdateException(UpdateProblem.BadZip, entry.FullName);
                 var path = Path.Combine([New, .. parts]);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);

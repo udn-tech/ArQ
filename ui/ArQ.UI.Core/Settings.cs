@@ -66,7 +66,7 @@ public sealed class TabSettings
     }
 }
 
-/// <summary>What ArQ UI remembers between runs (settings.json in %LOCALAPPDATA%\ArQ-UI).</summary>
+/// <summary>What ArQ UI remembers between runs (settings.json in the data folder).</summary>
 public sealed class AppSettings
 {
     public string Language { get; set; } = "";
@@ -108,13 +108,19 @@ public sealed class AppSettings
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    public static string DefaultPath()
+    public static AppSettings Load(string path) => Read(path) ?? new AppSettings().Normalized();
+
+    /// <summary>The settings kept in the data folder, or else the ones of the version before (null: do not look there).
+    /// Inherited: they are the old ones, not yet written to the data folder.</summary>
+    public static (AppSettings Settings, bool Inherited) Load(DataFolder data, OldDataFolder? old)
     {
-        var dir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(dir, "ArQ-UI", "settings.json");
+        if (old != null && !File.Exists(data.Settings) && Read(old.Settings) is { } before)
+            return (before, true);
+        return (Load(data.Settings), false);
     }
 
-    public static AppSettings Load(string path)
+    /// <summary>Null when there is no file, or none that can be read.</summary>
+    static AppSettings? Read(string path)
     {
         try
         {
@@ -128,7 +134,7 @@ public sealed class AppSettings
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
         {
         }
-        return new AppSettings().Normalized();
+        return null;
     }
 
     public void Save(string path)

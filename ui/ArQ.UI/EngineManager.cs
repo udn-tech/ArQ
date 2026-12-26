@@ -27,6 +27,8 @@ public sealed class EngineManager : IDisposable
     readonly LinkedList<string> tail = new();
 
     readonly Dictionary<QwenRuntime, string?> exePaths;
+    readonly DataFolder data;
+    readonly RollingLog log;
 
     /// <summary>The sd-server of a runtime, or null when it is not next to ArQ-UI.exe.</summary>
     public string? ExePathFor(QwenRuntime runtime) => exePaths[runtime];
@@ -37,8 +39,6 @@ public sealed class EngineManager : IDisposable
     /// <summary>The runtime of the sd-server started last.</summary>
     public QwenRuntime Runtime { get; private set; }
 
-    public string WorkDir { get; }
-    public string LogPath { get; }
     public EngineState State { get; private set; } = EngineState.NotStarted;
     public int Port { get; private set; }
     public string ModelRoot { get; private set; } = "";
@@ -50,12 +50,12 @@ public sealed class EngineManager : IDisposable
     public event Action<string>? LogLine;
     public event Action? Exited;
 
-    public EngineManager(string appDir)
+    public EngineManager(string appDir, DataFolder data)
     {
         exePaths = Enum.GetValues<QwenRuntime>().ToDictionary(r => r, r =>
             EngineLaunch.ExeFolders.Select(f => Path.GetFullPath(Path.Combine(appDir, f, EngineLaunch.ExeNameFor(r)))).FirstOrDefault(File.Exists));
-        WorkDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArQ-UI", "work");
-        LogPath = Path.Combine(WorkDir, "sd-server.log");
+        this.data = data;
+        log = new RollingLog(data.EngineLog);
     }
 
     public string Tail(int lines = 12)
@@ -71,19 +71,16 @@ public sealed class EngineManager : IDisposable
             tail.AddLast(line);
             while (tail.Count > 400)
                 tail.RemoveFirst();
-            try
-            {
-                File.AppendAllText(LogPath, line + Environment.NewLine, Encoding.UTF8);
-            }
-            catch (IOException)
-            {
-            }
+            if (data.CanWrite)
+                log.Add(line);
         }
         LogLine?.Invoke(line);
     }
 
     ProcessStartInfo StartInfo(string exe, IEnumerable<string> args)
     {
+        var dir = Path.GetDirectoryName(exe)!;
+        var keeps = data.CanWrite && data.TryMake(EngineLaunch.DriverCache); // the driver does not make its folder
         var psi = new ProcessStartInfo(exe)
         {
             UseShellExecute = false,
@@ -92,13 +89,12 @@ public sealed class EngineManager : IDisposable
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
-            WorkingDirectory = WorkDir,
+            WorkingDirectory = keeps ? data.Root : dir,
         };
         foreach (var a in args)
             psi.ArgumentList.Add(a);
-        foreach (var (k, v) in EngineLaunch.Environment)
+        foreach (var (k, v) in EngineLaunch.Environment.Concat(EngineLaunch.CacheEnvironment(keeps)))
             psi.Environment[k] = v;
-        var dir = Path.GetDirectoryName(exe)!;
         psi.Environment["PATH"] = dir + ";" + (Environment.GetEnvironmentVariable("PATH") ?? "");
         return psi;
     }
@@ -108,7 +104,6 @@ public sealed class EngineManager : IDisposable
     {
         if (ExePath == null)
             return (null, "sd-server.exe not found");
-        Directory.CreateDirectory(WorkDir);
         using var p = new Process { StartInfo = StartInfo(ExePath, EngineLaunch.ListDevicesArguments()) };
         var output = new StringBuilder();
         p.OutputDataReceived += (_, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
@@ -139,7 +134,7 @@ public sealed class EngineManager : IDisposable
 
     /// <summary>Uses a sd-server that already answers on the port (and then never stops it), or starts ours for the runtime.
     /// Only one of ours runs at a time: the caller stops the other one first.</summary>
-    public async Task StartAsync(QwenRuntime runtime, int port, string modelRoot, string outputDir, int maxRam, int maxVram, string? preload, IProgress<string> status, CancellationToken ct)
+    public async Task StartAsync(QwenRuntime runtime, int port, string modelRoot, int maxRam, int maxVram, string? preload, IProgress<string> status, CancellationToken ct)
     {
         Port = port;
         Runtime = runtime;
@@ -158,10 +153,8 @@ public sealed class EngineManager : IDisposable
         }
         if (Owns)
             throw new InvalidOperationException("the sd-server started before is still running");
-        Directory.CreateDirectory(WorkDir);
-        Directory.CreateDirectory(outputDir);
         State = EngineState.Starting;
-        var args = EngineLaunch.Arguments(port, modelRoot, outputDir, maxRam, maxVram, preload);
+        var args = EngineLaunch.Arguments(port, modelRoot, data.Output, maxRam, maxVram, preload);
         if (string.IsNullOrEmpty(modelRoot))
         {
             var i = args.IndexOf("--model-dir");

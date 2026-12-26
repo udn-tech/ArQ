@@ -4,6 +4,7 @@
  "browse": "選ぶ…",
  "open": "開く",
  "language": "言葉",
+ "dataNotKept": "ArQ UI が {0} に書けないので、設定と記録は残りません（{1}）。絵はこのまま作れます。残したいときは、ArQ-UI のフォルダを「ドキュメント」など書ける場所に移してね。",
  "systemGroup": "この PC",
  "scanning": "モデルを探しています…",
  "folderNone": "はじめにモデルの置き場を選んでね（StabilityMatrix は Data\\Models、ComfyUI は models）。",

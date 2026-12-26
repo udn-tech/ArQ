@@ -102,7 +102,7 @@ public class UpdateBarTests
             var file = Path.Combine(dir.FullName, "settings.json");
             File.WriteAllText(file, """{"language": "en"}""");
             using var hub = new FakeGitHub();
-            using var main = new MainForm(file, hub.Client());
+            using var main = new MainForm(new DataFolder(dir.FullName), hub.Client());
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
             test(main, hub);
         }

@@ -44,7 +44,7 @@ public class NegativePromptTests
     /// <summary>The main window with its models listed. It is not shown, so it starts no engine and opens no port.</summary>
     static MainForm Open(string file)
     {
-        var main = new MainForm(file);
+        var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
         var scan = (Task)Call(main, "RescanAsync", false)!;
         for (var i = 0; i < 1000 && !scan.IsCompleted; i++)
         {

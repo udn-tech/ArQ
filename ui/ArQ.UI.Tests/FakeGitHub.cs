@@ -116,6 +116,8 @@ static class Install
         ["notes.txt"] = "mine",
         ["images/a_2.png"] = "my image",
         ["engine/notes.txt"] = "mine too",
+        ["data/settings.json"] = "my settings",
+        ["data/sd-server.log"] = "my log",
     };
 
     public static UpdateFolder Make(string dir, string version)

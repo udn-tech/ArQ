@@ -14,10 +14,6 @@ public sealed class ErrorLog(string path, long maxBytes = ErrorLog.MaxBytes)
 
     public string Path { get; } = path;
 
-    /// <summary>%LOCALAPPDATA%\ArQ-UI\work\arq-ui-error.log, next to the engine log.</summary>
-    public static string DefaultPath() => System.IO.Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArQ-UI", "work", "arq-ui-error.log");
-
     public static string Format(DateTime time, string where, object? error) =>
         string.Create(CultureInfo.InvariantCulture, $"{time:yyyy-MM-dd HH:mm:ss.fff} ArQ UI {AppVersion.Version} [{where}] {error ?? "unknown error"}")
         + Environment.NewLine;

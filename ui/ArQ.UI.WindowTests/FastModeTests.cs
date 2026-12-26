@@ -12,7 +12,7 @@ public class FastModeTests
         foreach (var (before, after) in new[] { (false, true), (true, false), (false, false) })
         {
             // the window is not shown, so it starts no engine and opens no port
-            using var main = new MainForm(file);
+            using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
             var box = Find<CheckBox>(main, "fast");
             Assert.Equal(before, box.Checked);
             Assert.NotEqual("", box.Text);
@@ -29,7 +29,7 @@ public class FastModeTests
     {
         foreach (var (before, after) in new[] { ("16bit", "4bit"), ("4bit", "auto"), ("auto", "8bit"), ("8bit", "5bit"), ("5bit", "16bit"), ("16bit", "16bit") })
         {
-            using var main = new MainForm(file);
+            using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
             var list = Find<ComboBox>(main, "precision");
             var words = list.Items.Cast<object>().Select(list.GetItemText).ToArray();
             Assert.Equal(Precisions.All.Length, words.Length);
@@ -49,7 +49,7 @@ public class FastModeTests
     public void TheCheckBoxOfTheOlderVersionPicksTheItem(string was, string expected) => WithSettings(file =>
     {
         File.WriteAllText(file, $$"""{"auto8Bit": {{was}}}""");
-        using var main = new MainForm(file);
+        using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
         Assert.Equal(expected, Precisions.All[Find<ComboBox>(main, "precision").SelectedIndex]);
     });
 
@@ -59,7 +59,7 @@ public class FastModeTests
     public void BothAreOnOneLine(string language) => WithSettings(file =>
     {
         File.WriteAllText(file, $$"""{"language": "{{language}}"}""");
-        using var main = new MainForm(file) { WorkingArea = () => new Rectangle(0, 0, 4000, 3000) };
+        using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!)) { WorkingArea = () => new Rectangle(0, 0, 4000, 3000) };
         main.OpenAtContent();
         main.Width = main.MinimumSize.Width;
         var (box, list) = (Find<CheckBox>(main, "fast"), Find<ComboBox>(main, "precision"));

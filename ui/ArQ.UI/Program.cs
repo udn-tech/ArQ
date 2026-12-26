@@ -22,15 +22,16 @@ static class Program
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         ApplicationConfiguration.Initialize();
-        var log = new ErrorLog(ErrorLog.DefaultPath());
         if (args is [UpdateArgument, var appDir])
         {
-            Update(new UpdateFolder(appDir), log);
+            Update(new UpdateFolder(appDir));
             return;
         }
+        var data = DataFolder.In(AppContext.BaseDirectory);
+        var log = new ErrorLog(data.ErrorLog);
         if (!args.Contains(UpdatedArgument) && UpdaterRuns())
         {
-            MessageBox.Show(Words().T("updateRunning"), "ArQ UI", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(Words(data).T("updateRunning"), "ArQ UI", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         // one window per user: a second start just shows a message (two apps would fight over sd-server and the ports)
@@ -49,15 +50,18 @@ static class Program
     }
 
     /// <summary>The updater: no window. Says something only when no ArQ UI could be opened again.</summary>
-    static void Update(UpdateFolder folder, ErrorLog log)
+    static void Update(UpdateFolder folder)
     {
+        // the folder of ArQ UI: this exe is a copy in .arq-update
+        var data = DataFolder.In(folder.AppDir);
+        var log = new ErrorLog(data.ErrorLog);
         using var only = new Mutex(true, UpdaterMutex, out var first);
         if (!first)
             return;
         var runner = new UpdateRunner(folder, exe => Process.Start(new ProcessStartInfo(exe, UpdatedArgument) { UseShellExecute = false, WorkingDirectory = folder.AppDir }),
             (where, error) => log.Write(where, error));
         if (!runner.Run())
-            MessageBox.Show(Words().T("updateNoStart", folder.AppDir), "ArQ UI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(Words(data).T("updateNoStart", folder.AppDir), "ArQ UI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     internal static bool UpdaterRuns()
@@ -77,9 +81,9 @@ static class Program
         using var updater = Process.Start(start) ?? throw new InvalidOperationException(folder.UpdaterExe);
     }
 
-    static Localizer Words()
+    static Localizer Words(DataFolder data)
     {
-        var language = AppSettings.Load(AppSettings.DefaultPath()).Language;
+        var language = AppSettings.Load(data, OldDataFolder.Default()).Settings.Language;
         return new Localizer(language.Length > 0 ? language : Localizer.DefaultLanguage(CultureInfo.CurrentUICulture));
     }
 

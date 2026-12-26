@@ -4,6 +4,7 @@
  "browse": "Browse…",
  "open": "Open",
  "language": "Language",
+ "dataNotKept": "The settings and logs are not kept, because ArQ UI cannot write to {0} ({1}). You can make images as usual. To keep them, move the ArQ-UI folder to a place you can write to, such as Documents.",
  "systemGroup": "This PC",
  "scanning": "Looking for models…",
  "folderNone": "Choose the model folder first (StabilityMatrix: Data\\Models, ComfyUI: models).",

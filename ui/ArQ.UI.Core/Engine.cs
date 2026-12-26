@@ -47,6 +47,17 @@ public static partial class EngineLaunch
         ["GGML_SYCL_ENABLE_VMM"] = "0",
     };
 
+    public const string ModCache = "mod-cache";
+    public const string DriverCache = "gpu-cache";
+
+    /// <summary>Keeps the caches of sd-server (its own values, and the kernels the Intel driver has compiled) in the data
+    /// folder, which has to be its working directory: the names are relative because sd-server and the driver do not read
+    /// every letter of a path from the environment. Off when nothing can be written there, as they would go to
+    /// %LOCALAPPDATA% then.</summary>
+    public static IReadOnlyDictionary<string, string> CacheEnvironment(bool canWrite) => canWrite
+        ? new Dictionary<string, string> { ["ARQ_MOD_CACHE_DIR"] = ModCache, ["NEO_CACHE_DIR"] = DriverCache }
+        : new Dictionary<string, string> { ["ARQ_MOD_DISK"] = "0", ["NEO_CACHE_PERSISTENT"] = "0" };
+
     public static List<string> ListDevicesArguments() => ["--list-devices"];
 
     /// <summary>Reads `sd-server --list-devices`: the "SYCL0 name" line and the SYCL table's global memory (MiB).</summary>

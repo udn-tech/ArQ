@@ -114,7 +114,20 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
 5. Optional: on the **API and MCP** tab, open an HTTP API and an MCP server so that other apps and AI agents
    can make pictures while ArQ UI is open. Requests from other PCs need the key shown in the window.
 
-The window speaks English and Japanese. Settings are kept in `%LOCALAPPDATA%\ArQ-UI\settings.json`.
+The window speaks English and Japanese.
+
+### Where ArQ UI keeps its files
+
+Everything ArQ UI writes, apart from the pictures you make, is in the folder `data` next to `ArQ-UI.exe` (since v1.13.0):
+the settings (`settings.json`), the logs (the engine's log takes at most 10 MB) and the caches of the engine and of the Intel driver.
+
+- **To uninstall**, close ArQ UI and delete its folder. Your pictures stay in the output folder.
+- `data\settings.json` contains the key of the API. Do not share it.
+- Up to v1.12.2 the settings were in `%LOCALAPPDATA%\ArQ-UI`. The first start takes them over and deletes the files ArQ UI made there.
+- The caches are made again once, so the first pictures after that take a little longer. `%LOCALAPPDATA%\ArQ\mod-cache` is no longer
+  used by ArQ UI. It is not deleted, because the engine on its own uses it; you can delete it.
+- If ArQ UI cannot write to its folder (in the Program Files folder of Windows, for example), the window says so. You can still make pictures, but settings,
+  logs and caches are not kept.
 
 ### Update ArQ UI
 
@@ -128,12 +141,13 @@ ArQ UI can update itself. The version is shown under "This PC", next to **Check 
 
 - ArQ UI contacts GitHub only when you click one of these two buttons. There is no automatic check, and nothing about you or your PC is
   added to the request.
-- Settings, images and files that are not in the zip stay where they are. The folder of ArQ UI keeps its name, also one you gave it.
+- The folder `data` (settings, logs, caches), images and files that are not in the zip stay as they are. The folder of ArQ UI keeps its name, also one you gave it.
 - If the check or the download fails, or the sha256 does not match, nothing is changed and the window says why.
   If a file cannot be replaced or the new version does not start, the files of the version before are put back and that version opens.
 - The folder of ArQ UI must be writable. While it updates, the new and the old files are in `.arq-update` in that folder; ArQ UI
   deletes it afterwards.
 - **From v1.12.1 or earlier, update once by hand**: unzip the new zip and use its `ArQ-UI` folder. Your settings are kept.
+  (From v1.13.0 on, copy the folder `data` too when you unzip a version by hand into another folder.)
   Since v1.12.2 the folder in the zip is `ArQ-UI`, without the version. The **Update** button of v1.10.0 to v1.12.1 does not know that name:
   it says that the zip could not be read and leaves your version as it is. Versions before v1.10.0 do not have the button.
 
@@ -284,7 +298,7 @@ For Qwen-Image 2.1, use `start_server21.bat 7862 --max-ram 40 --max-vram "SYCL0=
   those weights into RAM, up to `--max-ram`, before the first job.
 - `sd-server` keeps small precomputed values (at most 512 MB) in `%LOCALAPPDATA%\ArQ\mod-cache`, so the first job
   after a restart is faster. Deleting the folder is safe. `ARQ_MOD_DISK=0` turns this off; `ARQ_MOD_CACHE_DIR` moves it.
-  (This cache is used by the 25xx engine only.)
+  (This cache is used by the 25xx engine only. ArQ UI keeps it in its own `data` folder.)
 - `POST /arq/v1/workflow` (both engines) takes a ComfyUI workflow in API format (`workflow`), input images as base64
   (`images`) and values to replace (`values`: `prompt`, `negative`, `seed`, `steps`, `cfg`, `denoise`).
   `sd-server` takes KSampler with `euler` or `euler_ancestral` and the `simple` or `beta` scheduler; anything it cannot run

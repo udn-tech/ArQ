@@ -190,7 +190,7 @@ public class WindowLayoutTests
         {
             var file = Path.Combine(dir.FullName, "settings.json");
             File.WriteAllText(file, JsonSerializer.Serialize(new { language, modelFolder = dir.FullName, outputFolder = dir.FullName }));
-            using var main = new MainForm(file);
+            using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
             _ = main.Handle; // without it nothing is fitted later on
             _ = Find<TabControl>(main, "tabs").Handle;
             var work = new Rectangle(0, 0, main.LogicalToDeviceUnits(width), main.LogicalToDeviceUnits(height));

@@ -9,7 +9,13 @@ namespace ArQ.UI;
 public sealed class MainForm : Form, IArqBackend, IUpdateHost
 {
     // ---- state ----
-    readonly string settingsPath;
+    readonly DataFolder data;
+    // where the version before kept its files; null in the tests
+    readonly OldDataFolder? oldData;
+    // the settings came from there
+    readonly bool inherited;
+    // why the settings could not be kept the last time
+    string saveProblem = "";
     readonly AppSettings s;
     readonly Localizer L;
     readonly EngineManager engine;
@@ -63,6 +69,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly Label gpuInfo = new() { AutoSize = true };
     readonly Label ramInfo = new() { AutoSize = true };
     readonly Label engineInfo = new() { AutoSize = true, MaximumSize = new Size(940, 0) };
+    // only there when the settings and logs cannot be kept
+    readonly Label dataNote = new() { AutoSize = true, MaximumSize = new Size(940, 0), Visible = false, ForeColor = Color.Firebrick };
     readonly ComboBox textEncoder = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 330 };
     readonly ComboBox vae = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     readonly TabControl tabs = new() { Dock = DockStyle.Fill };
@@ -152,21 +160,21 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly Label apiHelp = new() { AutoSize = true, MaximumSize = new Size(940, 0), ForeColor = SystemColors.GrayText };
     readonly Label apiState = new() { AutoSize = true, MaximumSize = new Size(940, 0) };
 
-    public MainForm() : this(AppSettings.DefaultPath())
+    public MainForm() : this(DataFolder.In(AppContext.BaseDirectory), oldData: OldDataFolder.Default())
     {
     }
 
-    /// <summary>With another settings file and another GitHub (the tests must not touch the user's, nor ask the real one).</summary>
-    internal MainForm(string settingsFile, UpdateClient? releases = null)
+    /// <summary>With another data folder and another GitHub (the tests must not touch the user's, nor ask the real one).</summary>
+    internal MainForm(DataFolder data, UpdateClient? releases = null, OldDataFolder? oldData = null)
     {
-        settingsPath = settingsFile;
-        s = AppSettings.Load(settingsPath);
+        (this.data, this.oldData) = (data, oldData);
+        (s, inherited) = AppSettings.Load(data, oldData);
         if (string.IsNullOrEmpty(s.Language))
             s.Language = Localizer.DefaultLanguage(CultureInfo.CurrentUICulture);
         if (string.IsNullOrEmpty(s.OutputFolder))
             s.OutputFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "ArQ-UI");
         L = new Localizer(s.Language);
-        engine = new EngineManager(AppContext.BaseDirectory);
+        engine = new EngineManager(AppContext.BaseDirectory, data);
         updates = new UpdateSession(releases ?? new UpdateClient(), updateFolder, runs, this);
         updateBar = new UpdateBar(L, updates);
         generator = new Generator(async (r, ct) =>
@@ -359,7 +367,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     {
         thumbsColumn.Width = WindowPlan.Column(ClientSize.Width, LogicalToDeviceUnits(WindowPlan.LeastColumn), LogicalToDeviceUnits(WindowPlan.MostColumn));
         var width = Math.Max(300, ClientSize.Width - thumbsColumn.Width - LogicalToDeviceUnits(60));
-        foreach (var l in new[] { folderInfo, weightsNote, engineInfo, gpuInfo, ramInfo })
+        foreach (var l in new[] { folderInfo, weightsNote, dataNote, engineInfo, gpuInfo, ramInfo })
             l.MaximumSize = new Size(width, 0);
         updateBar.FitWidth(width);
         // without it the lines side by side are not given the height of a second line
@@ -585,6 +593,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             language.Items.Add(Localizer.NativeNames[l]);
         Add(head);
         Add(folderInfo);
+        Add(dataNote);
 
         // system
         var sys = Bind(new GroupBox { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(8, 4, 8, 4) }, "systemGroup");
@@ -703,6 +712,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         modelBrowse.Name = "modelBrowse";
         language.Name = "language";
         folderInfo.Name = "folderInfo";
+        dataNote.Name = "dataNote";
         gpuInfo.Name = "gpuInfo";
         ramInfo.Name = "ramInfo";
         engineInfo.Name = "engineInfo";
@@ -767,6 +777,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         Shown += async (_, _) =>
         {
             FinishUpdate();
+            _ = MoveDataAsync();
             await StartupAsync();
         };
         FormClosing += OnClosing;
@@ -944,13 +955,46 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         s.Precision = ChosenPrecision;
         s.ApiEnabled = apiOn.Checked;
         s.ApiPort = (int)apiPort.Value;
+        WriteSettings();
+    }
+
+    void WriteSettings()
+    {
         try
         {
-            s.Save(settingsPath);
+            s.Save(data.Settings);
+            saveProblem = "";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            saveProblem = e.Message;
         }
+        UpdateDataNote();
+    }
+
+    /// <summary>Says that the settings and logs are not kept, and why. Making images goes on without them.</summary>
+    void UpdateDataNote()
+    {
+        var problem = data.CanWrite ? saveProblem : data.Problem;
+        var text = problem.Length > 0 ? T("dataNotKept", data.Root, problem) : "";
+        if (dataNote.Text == text)
+            return;
+        dataNote.Text = text;
+        dataNote.Visible = text.Length > 0;
+        QueueFit();
+    }
+
+    /// <summary>Once the window is open: writes the settings of the version before to the data folder and deletes its files
+    /// where they were. Not before an update is over: when it goes back to that version, that one needs them.</summary>
+    async Task MoveDataAsync()
+    {
+        if (oldData == null || !data.CanWrite)
+            return;
+        if (inherited && !File.Exists(data.Settings))
+            WriteSettings();
+        await updates.Before;
+        if (!updateFolder.Exists)
+            await Task.Run(() => oldData.CleanUp(data));
     }
 
     /// <summary>A combo item whose label is made again when the language changes.</summary>
@@ -1047,6 +1091,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         RelabelCombo(t2iSize);
         UpdateEditSize();
         UpdateFolderInfo();
+        UpdateDataNote();
         UpdateHardwareInfo();
         UpdateEngineInfo();
         updateBar.ShowState();
@@ -1418,18 +1463,17 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             checkpoint ? "" : te!.Name, checkpoint ? "" : v!.Name, model.Runtime, fast.Checked, ChosenPrecision);
     }
 
-    /// <summary>Writes the preload body next to the engine log; null when there is nothing to preload.</summary>
+    /// <summary>Writes the preload body to the data folder; null when there is nothing to preload.</summary>
     string? WritePreload(GenerationRequest? r)
     {
         try
         {
-            var path = Path.Combine(engine.WorkDir, "preload.json");
+            var path = data.Preload;
             if (r == null)
             {
                 File.Delete(path);
                 return null;
             }
-            Directory.CreateDirectory(engine.WorkDir);
             File.WriteAllText(path, WorkflowBuilder.PreloadBody(r).ToJsonString(WorkflowBuilder.Pretty));
             return path;
         }
@@ -1471,8 +1515,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         });
         try
         {
-            var outDir = Path.Combine(engine.WorkDir, "output");
-            var task = engine.StartAsync(runtime, s.EnginePort, scan.Root, outDir, ramLimit, vramLimit, preloadFile, statusProgress, CancellationToken.None);
+            var task = engine.StartAsync(runtime, s.EnginePort, scan.Root, ramLimit, vramLimit, preloadFile, statusProgress, CancellationToken.None);
             UpdateEngineInfo();
             await task;
             engineDetail = "";

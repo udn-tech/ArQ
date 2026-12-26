@@ -329,6 +329,8 @@ public class UpdateSessionTests : IDisposable
     [InlineData("arq-ui/notes.txt")]
     [InlineData("/ArQ-UI/notes.txt")]
     [InlineData("../ArQ-UI/notes.txt")]
+    [InlineData("ArQ-UI/data/settings.json")]
+    [InlineData("ArQ-UI/DATA/settings.json")]
     public void AZipWithOtherPathsIsRefused(string path)
     {
         var name = "ArQ-UI/";
