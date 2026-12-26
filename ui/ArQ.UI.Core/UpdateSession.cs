@@ -161,7 +161,7 @@ public sealed class UpdateSession(UpdateClient client, UpdateFolder folder, RunG
             });
             await Task.Run(() => client.DownloadAsync(release, folder.Zip, new Sparse(progress, release.Bytes), ct), ct);
             Go(UpdateStep.Unpacking);
-            await Task.Run(() => Unpack(release, ct), ct);
+            await Task.Run(() => Unpack(ct), ct);
             while (!(closed = runs.TryClose()))
             {
                 if (Step != UpdateStep.Waiting)
@@ -182,9 +182,9 @@ public sealed class UpdateSession(UpdateClient client, UpdateFolder folder, RunG
         host.Close();
     });
 
-    void Unpack(UpdateRelease release, CancellationToken ct)
+    void Unpack(CancellationToken ct)
     {
-        folder.Unpack(release, ct);
+        folder.Unpack(ct);
         try
         {
             File.Delete(folder.Zip);

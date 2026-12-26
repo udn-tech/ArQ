@@ -4,6 +4,8 @@
     python3 tools/release_github.py --dry-run   # only list and check what would be sent (no network)
     python3 tools/release_github.py --prepare --from HOST:DIR   # get everything ready (sends nothing)
     python3 tools/release_github.py             # send (source snapshot to main, zips and sha256 to release v<version>)
+    python3 tools/release_github.py --only README.md --only docs/x.svg --dry-run   # show what these files would change
+    python3 tools/release_github.py --only README.md --only docs/x.svg             # send only these files to main
 
 - --prepare copies the missing zips and .sha256 from DIR/v<version>/ on the build machine (HOST, with scp) to
   dist/windows/v<version>/, checks the sha256, the access of gh, the release on GitHub, and does the scan of --dry-run.
@@ -27,6 +29,14 @@
 - The texts are also checked by tools/release_checks.py: Japanese or Chinese text, model names, files that are not in
   the source, URLs and addresses, and folder paths. What may appear is listed in tools/release_allow.toml; anything
   else stops it and is shown with its file and line.
+- Each zip must match its .sha256 and have one folder at its top: ArQ-UI for ArQ UI (its update takes no other),
+  the name of the zip for the engine.
+- --only sends single public files between two releases (a corrected README, a picture). They are put on top of what
+  main of GitHub has now, in one commit; every other file there stays as it is. Releases, tags and zips are not looked
+  at or touched. The whole snapshot is scanned first, as for a release, and the relative links of the chosen .md files
+  must lead to files that GitHub then has. With --dry-run it reads GitHub, shows the difference and sends nothing.
+  Paths are those on GitHub (README.md is release_repo/README.md here). The content is that of --rev, so look at the
+  difference: a README may tell of a version that is not released yet.
 - If the release already exists it ends when the assets are the same and stops when they differ (never overwrites).
 - Needs gh, logged in with gh auth login (git pushes with the credentials of gh too).
 - The commit name and mail are ARQ_GITHUB_NAME and ARQ_GITHUB_EMAIL (default udn-tech and the noreply mail of GitHub),
@@ -40,6 +50,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import shutil
 import socket
@@ -61,6 +72,8 @@ GITHUB_REPO = "udn-tech/ArQ"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}.git"
 GITHUB_BRANCH = "main"
 RELEASE_DIR = "release_repo"
+# The top folder of the ArQ UI zip (the same in scripts/package_ui.ps1 and ui/ArQ.UI.Core/Updates.cs)
+UI_FOLDER = "ArQ-UI"
 # For snapshot(): read the files git has from the work folder (for tests, never for sending)
 WORKTREE = ":worktree"
 PRIVATE_WORDS = "release_private_words.txt"
@@ -244,6 +257,11 @@ def asset_names(tag: str) -> list[str]:
     return [f"ArQ-UI-{tag}-windows-x64.zip", f"ArQ-{tag}-windows-x64-sycl.zip"]
 
 
+def top_folder(name: str) -> str:
+    """The one folder a zip must have at its top. That of ArQ UI has no version: its update takes only this one."""
+    return UI_FOLDER if name.startswith("ArQ-UI-") else name.removesuffix(".zip")
+
+
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -253,7 +271,7 @@ def file_sha256(path: Path) -> str:
 
 
 def check_asset(dist: Path, name: str) -> Asset:
-    """Check one zip in dist against its .sha256."""
+    """Check one zip in dist: it matches its .sha256 and has only its own folder at the top."""
     z = dist / name
     s = dist / f"{name}.sha256"
     if not z.is_file():
@@ -266,6 +284,15 @@ def check_asset(dist: Path, name: str) -> Asset:
     actual = file_sha256(z)
     if fields[0].lower() != actual:
         raise ReleaseError(f"sha256 of {name} does not match: {actual} (.sha256 says {fields[0]})")
+    top = top_folder(name) + "/"
+    try:
+        with zipfile.ZipFile(z) as zf:
+            names = zf.namelist()
+        other = [n for n in names if not n.startswith(top)] if names else ["(empty)"]
+        if other:
+            raise ReleaseError(f"{name} must have only the folder {top} at its top: {', '.join(other[:3])}")
+    except zipfile.BadZipFile as e:
+        raise ReleaseError(f"{name} is not a zip: {e}") from e
     return Asset(z, actual)
 
 
@@ -655,11 +682,7 @@ def prepare(root: Path, tag: str, dist: Path, rev: str, source: str | None) -> i
     return 0
 
 
-def write_snapshot(repo: Path, files: list[PublicFile]) -> None:
-    """Empty repo (except .git) and put the files of the snapshot there."""
-    for p in repo.iterdir():
-        if p.name != ".git":
-            shutil.rmtree(p) if p.is_dir() else p.unlink()
+def write_files(repo: Path, files: list[PublicFile]) -> None:
     for f in files:
         dst = repo / f.path
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -667,30 +690,117 @@ def write_snapshot(repo: Path, files: list[PublicFile]) -> None:
         dst.chmod(0o755 if f.mode == "100755" else 0o644)
 
 
-def push_source(snap: Snapshot, tag: str) -> None:
+def write_snapshot(repo: Path, files: list[PublicFile]) -> None:
+    """Empty repo (except .git) and put the files of the snapshot there."""
+    for p in repo.iterdir():
+        if p.name != ".git":
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    write_files(repo, files)
+
+
+# git reads and pushes with the credentials of gh (the local git settings stay as they are)
+GH_CREDENTIALS = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+
+
+def clone_github(repo: Path) -> bool:
+    """Clone GitHub to repo with its main checked out. False when GitHub has no main yet (repo is then empty)."""
+    run(["git", *GH_CREDENTIALS, "clone", "--quiet", GITHUB_URL, str(repo)])
+    verify = ["git", "rev-parse", "--verify", "--quiet", f"origin/{GITHUB_BRANCH}"]
+    if run(verify, cwd=repo, check=False).returncode == 0:
+        run(["git", "checkout", "--quiet", "-B", GITHUB_BRANCH, f"origin/{GITHUB_BRANCH}"], cwd=repo)
+        return True
+    run(["git", "checkout", "--quiet", "--orphan", GITHUB_BRANCH], cwd=repo)
+    return False
+
+
+def commit_and_push(repo: Path, message: str) -> None:
+    """Commit what is staged in the clone and push it to main (only main, never forced)."""
     name = os.environ.get("ARQ_GITHUB_NAME", DEFAULT_NAME)
     email = os.environ.get("ARQ_GITHUB_EMAIL", DEFAULT_EMAIL)
-    # git pushes with the credentials of gh (the local git settings stay as they are)
-    cred = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+    env = {**os.environ, "TZ": "UTC", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+           "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
+    run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "-c", "commit.gpgsign=false",
+         "commit", "--quiet", "-m", message], cwd=repo, env=env)
+    run(["git", *GH_CREDENTIALS, "push", "--quiet", "origin", f"HEAD:{GITHUB_BRANCH}"], cwd=repo)
+
+
+def push_source(snap: Snapshot, tag: str) -> None:
     with tempfile.TemporaryDirectory(prefix="arq-github-") as tmp:
         repo = Path(tmp) / "repo"
-        run(["git", *cred, "clone", "--quiet", GITHUB_URL, str(repo)])
-        verify = ["git", "rev-parse", "--verify", "--quiet", f"origin/{GITHUB_BRANCH}"]
-        if run(verify, cwd=repo, check=False).returncode == 0:
-            run(["git", "checkout", "--quiet", "-B", GITHUB_BRANCH, f"origin/{GITHUB_BRANCH}"], cwd=repo)
-        else:
-            run(["git", "checkout", "--quiet", "--orphan", GITHUB_BRANCH], cwd=repo)
+        clone_github(repo)
         write_snapshot(repo, snap.files)
         run(["git", "add", "--all"], cwd=repo)
         if not run(["git", "status", "--porcelain"], cwd=repo).stdout.strip():
             print(f"{GITHUB_BRANCH} already has the same content (no commit)")
             return
-        env = {**os.environ, "TZ": "UTC", "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
-               "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
-        run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "-c", "commit.gpgsign=false",
-             "commit", "--quiet", "-m", f"ArQ {tag}"], cwd=repo, env=env)
-        run(["git", *cred, "push", "--quiet", "origin", f"HEAD:{GITHUB_BRANCH}"], cwd=repo)
+        commit_and_push(repo, f"ArQ {tag}")
         print(f"sent to {GITHUB_BRANCH}: {len(snap.files)} files")
+
+
+def choose_files(snap: Snapshot, paths: list[str]) -> list[PublicFile]:
+    """The public files with these paths on GitHub. Stops at a path that is not sent in a release either."""
+    public = {f.path: f for f in snap.files}
+    unknown = sorted(set(paths) - set(public))
+    if unknown:
+        raise ReleaseError(f"not a public file of {snap.rev} (--only takes paths on GitHub): {', '.join(unknown)}")
+    return [public[p] for p in sorted(set(paths))]
+
+
+def broken_links(files: list[PublicFile], there: set[str]) -> list[str]:
+    """Relative links of the .md files that lead to nothing. there are the paths that GitHub has afterwards."""
+    known = there | {str(d) for p in there for d in PurePosixPath(p).parents}
+    found = []
+    for f in files:
+        if not f.path.endswith(".md"):
+            continue
+        for link in re.findall(r"\]\(([^)#\s]+)[^)]*\)", _decode(f.data)):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(f.path), link))
+            if not re.match(r"[a-z][a-z0-9+.-]*:", link, re.IGNORECASE) and target not in known:
+                found.append(f"{f.path}: link to a file that GitHub would not have: {link}")
+    return found
+
+
+def send_only(root: Path, rev: str, paths: list[str], *, dry_run: bool) -> int:
+    """Put the chosen public files on top of main of GitHub, or only show the difference (dry_run).
+
+    Does not look at releases, tags or zips.
+    """
+    snap = snapshot(root, rev)
+    files = choose_files(snap, paths)
+    print(f"To: {GITHUB_URL} ({GITHUB_BRANCH}), only these files of {snap.rev} ({snap.commit[:12]}):")
+    for f in files:
+        print(f"  {f.path}" + (f"  <- {f.source}" if f.source != f.path else ""))
+    dirty = set(dirty_public(root, snap)) & {f.source for f in files} if rev == "HEAD" else set()
+    if dirty:
+        print(f"note: uncommitted changes, not sent ({rev} is sent): {', '.join(sorted(dirty))}")
+    found = scan_public_files(root, snap.files)
+    if found:
+        raise ReleaseError("found things that cannot be sent:\n  " + "\n  ".join(found))
+    print(f"Scan: nothing found in the {len(snap.files)} source files")
+    with tempfile.TemporaryDirectory(prefix="arq-github-") as tmp:
+        repo = Path(tmp) / "repo"
+        if not clone_github(repo):
+            raise ReleaseError(f"GitHub has no {GITHUB_BRANCH} yet (send a release first)")
+        base = run(["git", "log", "-1", "--format=%h %s"], cwd=repo).stdout.strip()
+        write_files(repo, files)
+        run(["git", "add", "--force", "--", *[f.path for f in files]], cwd=repo)
+        there = {p for p in run(["git", "ls-files", "-z"], cwd=repo).stdout.split("\0") if p}
+        broken = broken_links(files, there)
+        if broken:
+            raise ReleaseError("links that would be broken (add the files with --only):\n  " + "\n  ".join(broken))
+        diff = ["git", "diff", "--cached", "--no-ext-diff", "--no-color", "--no-renames"]
+        changed = [p for p in run([*diff, "--name-only", "-z"], cwd=repo).stdout.split("\0") if p]
+        if not changed:
+            print(f"{GITHUB_BRANCH} already has the same content (nothing to do)")
+            return 0
+        print(f"Changes on top of {base} ({len(changed)} files):")
+        print(run([*diff, "--stat", "--patch"], cwd=repo).stdout)
+        if dry_run:
+            print("(--dry-run: nothing was sent)")
+            return 0
+        commit_and_push(repo, f"Update {', '.join(changed)}")
+        print(f"sent to {GITHUB_BRANCH}: {', '.join(changed)} (releases, tags and zips were not touched)")
+    return 0
 
 
 def create_release(tag: str, assets: list[Asset]) -> None:
@@ -721,10 +831,17 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
     ap.add_argument("--version", help="version of the release (default: pyproject.toml), e.g. 0.15.0")
     ap.add_argument("--dist", type=Path, help="folder of the zips (default dist/windows/v<version>/)")
     ap.add_argument("--rev", default="HEAD", help="commit of the source to send (default HEAD)")
+    ap.add_argument("--only", action="append", metavar="PATH",
+                    help="send only this public file (its path on GitHub, can be repeated) on top of what GitHub has; "
+                         "no release, tag or zip is touched. With --dry-run: show the difference")
     args = ap.parse_args(argv)
     if args.source and not args.prepare:
         ap.error("--from is only for --prepare")
+    if args.only and (args.prepare or args.version or args.dist):
+        ap.error("--only is about single files, not a release (no --prepare, --version or --dist)")
     try:
+        if args.only:
+            return send_only(root, args.rev, args.only, dry_run=args.dry_run)
         version = (args.version or read_version(root)).removeprefix("v")
         tag = f"v{version}"
         dist = args.dist or root / "dist" / "windows" / tag

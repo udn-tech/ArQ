@@ -68,10 +68,10 @@ sealed class FakeGitHub : IDisposable
     public void Page(string path, byte[] body, int status = 200, int? send = null) => pages[path] = (status, body, send ?? body.Length);
 
     /// <summary>A release whose zip has these files in its top folder.</summary>
-    public void Release(string version, Dictionary<string, string>? files = null, string? sha = null, int? send = null, bool withSha = true, string? digest = null)
+    public void Release(string version, Dictionary<string, string>? files = null, string? sha = null, int? send = null, bool withSha = true, string? digest = null, string top = "ArQ-UI")
     {
         var name = $"ArQ-UI-v{version}-windows-x64";
-        Zip = MakeZip((files ?? Install.Files(version)).ToDictionary(f => name + "/" + f.Key, f => f.Value));
+        Zip = MakeZip((files ?? Install.Files(version)).ToDictionary(f => top + "/" + f.Key, f => f.Value));
         var real = Convert.ToHexString(SHA256.HashData(Zip)).ToLowerInvariant();
         var assets = new List<object> { new { name = name + ".zip", size = Zip.Length, state = "uploaded", digest = "sha256:" + (digest ?? sha ?? real) } };
         if (withSha)

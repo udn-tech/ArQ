@@ -2,6 +2,7 @@
 # sd-server and DLLs of the ArQ zip of the same version. Does not build sd-server (uses bin\ of the zip from package.bat).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_ui.ps1 -Version v0.13.0
 # Makes: <Root>\dist\windows\<version>\ArQ-UI-<version>-windows-x64.zip (stops if it exists; never overwrites)
+#        In it is one folder, ArQ-UI, without the version: an update replaces the files in it and keeps its name
 # Needs: <Root>\dist\windows\<version>\ArQ-<version>-windows-x64-sycl.zip (package.bat <version> first), <Root>\ui\ (C# source), .NET SDK 10
 param(
   [Parameter(Mandatory = $true)][string]$Version,
@@ -19,11 +20,13 @@ if ($Version -notmatch '^v(\d+\.\d+\.\d+)$') { throw "write the version like v0.
 $Plain = $Matches[1]
 
 $Name = "ArQ-UI-$Version-windows-x64"
+# The top folder of the zip. The update of ArQ UI (ui\ArQ.UI.Core\Updates.cs) takes only a zip with this one
+$Folder = 'ArQ-UI'
 $DistDir = Join-Path $Root "dist\windows\$Version"
 if (-not $OutDir) { $OutDir = $DistDir }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-$Stage = Join-Path $OutDir $Name
-$Zip = "$Stage.zip"
+$Stage = Join-Path $OutDir $Folder
+$Zip = Join-Path $OutDir "$Name.zip"
 $EngineName = "ArQ-$Version-windows-x64-sycl"
 $EngineZip = Join-Path $DistDir "$EngineName.zip"
 $Project = Join-Path $Root 'ui\ArQ.UI\ArQ.UI.csproj'
@@ -170,7 +173,7 @@ $ZipStream = [IO.File]::Open($Zip, [IO.FileMode]::CreateNew)
 $Archive = New-Object IO.Compression.ZipArchive($ZipStream, [IO.Compression.ZipArchiveMode]::Create)
 try {
   foreach ($f in (Get-ChildItem -LiteralPath $StageFull -Recurse -File | Sort-Object FullName)) {
-    $entry = $Name + '/' + $f.FullName.Substring($StageFull.Length + 1).Replace('\', '/')
+    $entry = $Folder + '/' + $f.FullName.Substring($StageFull.Length + 1).Replace('\', '/')
     [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $f.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal)
   }
 } finally { $Archive.Dispose(); $ZipStream.Dispose() }

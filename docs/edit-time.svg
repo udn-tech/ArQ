@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 424" width="820" height="424" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#222">
+<rect width="820" height="424" fill="#fff"/>
+<text x="24" y="36" font-size="20" font-weight="bold">Time to edit one image, by graphics card (1st and 2nd run)</text>
+<text x="24" y="60" font-size="13" fill="#555">1024×1024. Seconds per step in parentheses</text>
+<rect x="24" y="74" width="34" height="18" fill="#555"/><text x="66" y="88" font-size="13">To the end of the dark bar = 2nd run</text>
+<rect x="314" y="74" width="34" height="18" fill="#cfcfcf"/><text x="356" y="88" font-size="13">To the end of the light bar = 1st run</text>
+<text x="24" y="122" font-size="16" font-weight="bold">RTX 5080</text>
+<text x="24" y="154">2.1, ComfyUI</text><rect x="170" y="134" width="177.2" height="30" fill="#a8d5a8"/>
+<rect x="170" y="134" width="92.4" height="30" fill="#2f7d2f"/>
+<text x="357.2" y="146" font-size="13" fill="#666">1st: 44.3 s (0.69)</text><text x="357.2" y="162" font-size="13" font-weight="bold">2nd: 23.1 s (0.68)</text>
+<text x="24" y="196">25xx, ComfyUI</text><rect x="170" y="176" width="164.8" height="30" fill="#a8d5a8"/>
+<rect x="170" y="176" width="75.6" height="30" fill="#2f7d2f"/>
+<text x="344.8" y="188" font-size="13" fill="#666">1st: 41.2 s (1.82)</text><text x="344.8" y="204" font-size="13" font-weight="bold">2nd: 18.9 s (1.82)</text>
+<line x1="170" y1="132" x2="170" y2="208" stroke="#888"/>
+<text x="24" y="242" font-size="16" font-weight="bold">Arc Pro B50</text>
+<text x="24" y="274">2.1, ArQ</text><rect x="170" y="254" width="336.8" height="30" fill="#a3c3ee"/>
+<rect x="170" y="254" width="244.0" height="30" fill="#1f57a8"/>
+<text x="516.8" y="266" font-size="13" fill="#666">1st: 84.2 s (2.09)</text><text x="516.8" y="282" font-size="13" font-weight="bold">2nd: 61.0 s (2.13)</text>
+<text x="24" y="316">25xx, ArQ</text><rect x="170" y="296" width="262.0" height="30" fill="#a3c3ee"/>
+<rect x="170" y="296" width="157.2" height="30" fill="#1f57a8"/>
+<text x="442.0" y="308" font-size="13" fill="#666">1st: 65.5 s (4.51)</text><text x="442.0" y="324" font-size="13" font-weight="bold">2nd: 39.3 s (4.53)</text>
+<text x="24" y="358">25xx, ComfyUI</text><rect x="170" y="338" width="412.4" height="30" fill="#b7dde8"/>
+<text x="592.4" y="350" font-size="13" fill="#666">1st: 103.1 s (6.11)</text><text x="592.4" y="366" font-size="13" font-weight="bold">2nd: not measured (crashed)</text>
+<line x1="170" y1="252" x2="170" y2="370" stroke="#888"/>
+<text x="24" y="404" font-size="12" fill="#555">2.1: 25 steps. 25xx: 8 steps</text>
+</svg>

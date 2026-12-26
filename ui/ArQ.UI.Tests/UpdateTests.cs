@@ -317,25 +317,43 @@ public class UpdateSessionTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64/../notes.txt")]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64/engine/..\\..\\notes.txt")]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64/C:/path/to/notes.txt")]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64//notes.txt")]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64/.arq-update/plan.json")]
-    [InlineData("ArQ-UI-v1.10.0-windows-x64/arq-ui.EXE")]
+    [InlineData("ArQ-UI/../notes.txt")]
+    [InlineData("ArQ-UI/engine/..\\..\\notes.txt")]
+    [InlineData("ArQ-UI/C:/path/to/notes.txt")]
+    [InlineData("ArQ-UI//notes.txt")]
+    [InlineData("ArQ-UI/.arq-update/plan.json")]
+    [InlineData("ArQ-UI/arq-ui.EXE")]
     [InlineData("notes.txt")]
+    [InlineData("ArQ-UI")]
+    [InlineData("ArQ-UI-2/notes.txt")]
+    [InlineData("arq-ui/notes.txt")]
+    [InlineData("/ArQ-UI/notes.txt")]
+    [InlineData("../ArQ-UI/notes.txt")]
     public void AZipWithOtherPathsIsRefused(string path)
     {
-        var name = "ArQ-UI-v1.10.0-windows-x64/";
+        var name = "ArQ-UI/";
         AssertBadZip(FakeGitHub.MakeZip(new() { [name + "ArQ-UI.exe"] = "x", [name + "engine/sd-server.exe"] = "x", [path] = "evil" }));
         Assert.DoesNotContain(Directory.GetFiles(temp.Path, "*", SearchOption.AllDirectories), f => File.ReadAllText(f) == "evil");
+    }
+
+    /// <summary>Only the name without a version is taken, also not the one of the zips up to v1.12.1.</summary>
+    [Theory]
+    [InlineData("ArQ-UI-v1.10.0-windows-x64")]
+    [InlineData("ArQ")]
+    public async Task AZipWithAnotherTopFolderIsRefused(string top)
+    {
+        hub.Release("1.10.0", top: top);
+        var s = Session();
+        await s.CheckAsync();
+        await s.ApplyAsync();
+        AssertUntouched(s, UpdateProblem.BadZip);
     }
 
     [Theory]
     [InlineData("ArQ-UI.exe")]
     [InlineData("engine/sd-server.exe")]
     public void AZipWithoutArQUIOrAnEngineIsRefused(string only) =>
-        AssertBadZip(FakeGitHub.MakeZip(new() { ["ArQ-UI-v1.10.0-windows-x64/" + only] = "x" }));
+        AssertBadZip(FakeGitHub.MakeZip(new() { ["ArQ-UI/" + only] = "x" }));
 
     [Fact]
     public void SomethingElseThanAZipIsRefused() => AssertBadZip("not a zip"u8.ToArray());
@@ -344,7 +362,7 @@ public class UpdateSessionTests : IDisposable
     {
         folder.Prepare();
         File.WriteAllBytes(folder.Zip, zip);
-        var e = Assert.Throws<UpdateException>(() => folder.Unpack(new UpdateRelease(ReleaseVersion.Parse("1.10.0")!, 1, ""), default));
+        var e = Assert.Throws<UpdateException>(() => folder.Unpack(default));
         Assert.Equal(UpdateProblem.BadZip, e.Problem);
         Install.AssertIs(temp.Path, "1.9.0");
     }

@@ -53,6 +53,18 @@ The hash must match the one in the `.sha256` file.
   (`qwen_image_edit_2511_bf16.safetensors`, 47 GB with its text encoder and VAE) runs its steps at full speed with about 28 GB free.
 - You do not need Python, oneAPI, Visual Studio or .NET. The zips contain the runtimes they need.
 
+## Speed
+
+![Time to edit one image at 1024x1024, first and second run. RTX 5080 with ComfyUI: 2.1 44.3 s and 23.1 s, 25xx 41.2 s and 18.9 s. Arc Pro B50 with ArQ: 2.1 84.2 s and 61.0 s, 25xx 65.5 s and 39.3 s. Arc Pro B50 with ComfyUI: 25xx 103.1 s, second run not measured (crashed).](docs/edit-time.svg)
+
+- **1st run**: the first edit right after the server starts, with the weights read from the disk.
+- **2nd run**: the next edit with another prompt, while the server keeps running.
+- **Steps**: Qwen-Image 2.1 (BF16) runs 25 steps, 25xx (an AIO checkpoint) 8 steps. Both at CFG 1, no LoRA, fast mode off.
+- The time is for the whole edit, until the picture is saved. In parentheses: one step, on average from the second step on.
+- 25xx in ComfyUI on the Arc Pro B50 crashed in the 2nd run, so there is no time for it.
+
+Measured once each with the engine of ArQ v1.8.0 and ComfyUI 0.50.0. The RTX 5080 is here for comparison only; ArQ does not run on it.
+
 ## Models
 
 **The model weights are not included. Download them yourself** and follow each model's license.
@@ -77,7 +89,8 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
 
 ## Install and use ArQ UI
 
-1. Unzip `ArQ-UI-v<version>-windows-x64.zip` anywhere and double-click `ArQ-UI.exe`.
+1. Unzip `ArQ-UI-v<version>-windows-x64.zip` anywhere and double-click `ArQ-UI.exe` in the folder `ArQ-UI`.
+   You can move or rename that folder.
    The app starts the bundled engine on `127.0.0.1` only.
 2. Click "Browse…" next to "Model folder" and choose your StabilityMatrix `Data\Models` folder
    or your ComfyUI `models` folder. Missing files are listed with their names and folders.
@@ -105,7 +118,7 @@ The window speaks English and Japanese. Settings are kept in `%LOCALAPPDATA%\ArQ
 
 ### Update ArQ UI
 
-ArQ UI v1.10.0 and later can update itself. The version is shown under "This PC", next to **Check for updates**.
+ArQ UI can update itself. The version is shown under "This PC", next to **Check for updates**.
 
 1. Click **Check for updates**. ArQ UI asks GitHub for the newest release and says whether there is a newer version.
    Nothing is downloaded yet.
@@ -115,12 +128,14 @@ ArQ UI v1.10.0 and later can update itself. The version is shown under "This PC"
 
 - ArQ UI contacts GitHub only when you click one of these two buttons. There is no automatic check, and nothing about you or your PC is
   added to the request.
-- Settings, images and files that are not in the zip stay where they are.
+- Settings, images and files that are not in the zip stay where they are. The folder of ArQ UI keeps its name, also one you gave it.
 - If the check or the download fails, or the sha256 does not match, nothing is changed and the window says why.
   If a file cannot be replaced or the new version does not start, the files of the version before are put back and that version opens.
 - The folder of ArQ UI must be writable. While it updates, the new and the old files are in `.arq-update` in that folder; ArQ UI
   deletes it afterwards.
-- Versions before v1.10.0 do not have these buttons: download the zip once by hand.
+- **From v1.12.1 or earlier, update once by hand**: unzip the new zip and use its `ArQ-UI` folder. Your settings are kept.
+  Since v1.12.2 the folder in the zip is `ArQ-UI`, without the version. The **Update** button of v1.10.0 to v1.12.1 does not know that name:
+  it says that the zip could not be read and leaves your version as it is. Versions before v1.10.0 do not have the button.
 
 ## Negative prompt
 
@@ -349,7 +364,7 @@ scripts\package_ui.bat v<version>
 `package.bat` needs both builds. It puts the two engines, the runtime DLLs it needs (found with `dumpbin`), the licenses and the
 patches into `dist\windows\v<version>\ArQ-v<version>-windows-x64-sycl.zip`. `package_ui.bat` publishes ArQ UI
 as one self-contained `ArQ-UI.exe` with the .NET 10 SDK and puts it, with the engine from the first zip, into
-`ArQ-UI-v<version>-windows-x64.zip`. Both stop if a file in the zip is not listed in
+`ArQ-UI-v<version>-windows-x64.zip`, in a folder named `ArQ-UI`. Both stop if a file in the zip is not listed in
 `scripts\pack\THIRD_PARTY_NOTICES.txt`, or if a file contains the path of your user folder.
 
 ### Tests

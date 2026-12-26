@@ -128,6 +128,7 @@ prefixes = [
     "https://api.github.com/repos/udn-tech/ArQ/releases/latest",
     "https://github.com/leejet/stable-diffusion.cpp", "https://www.intel.com/", "https://pypi.org/simple",
     "https://files.pythonhosted.org/packages/", "http://h:1",
+    "http://www.w3.org/2000/svg",  # the XML namespace that every SVG file declares
 ]
 # Networks that tools/release_github.py knows as not being a LAN
 addresses = ["192.0.0.0", "198.18.0.0"]

@@ -79,14 +79,15 @@ def _repo(tmp_path: Path, files: dict[str, str | bytes]) -> Path:
     return root
 
 
-def _make_dist(tmp_path: Path, tag: str, entries: dict[str, bytes]) -> Path:
+def _make_dist(tmp_path: Path, tag: str, entries: dict[str, bytes], tops: dict[str, str] | None = None) -> Path:
+    """The two zips and their .sha256. tops gives a zip another top folder than its own."""
     dist = tmp_path / "dist"
     dist.mkdir()
     for name in rg.asset_names(tag):
         z = dist / name
         with zipfile.ZipFile(z, "w") as zf:
             for k, v in entries.items():
-                zf.writestr(f"{name[:-4]}/{k}", v)
+                zf.writestr(f"{(tops or {}).get(name, rg.top_folder(name))}/{k}", v)
         h = hashlib.sha256(z.read_bytes()).hexdigest()
         (dist / f"{name}.sha256").write_text(f"{h}  {name}\n")
     return dist
@@ -174,6 +175,15 @@ def test_release_readme_is_english_and_tells_how_to_build():
         assert word in text, word
 
 
+def test_release_readme_links_to_files_that_are_sent():
+    """Every relative link and picture of the README on GitHub is a file that is sent."""
+    files = {f.path: f.data for f in rg.snapshot(ROOT, rg.WORKTREE).files}
+    links = re.findall(r"\]\(([^)#\s]+)[^)]*\)", files["README.md"].decode())
+    local = {link for link in links if "://" not in link}
+    assert "docs/edit-time.svg" in local
+    assert local - set(files) == set()
+
+
 @pytest.mark.parametrize("data", [
     WIN_HOME.encode(), MAC_HOME.encode(), LINUX_HOME.encode(),
     *[f"http://{ip}:3000/x".encode() for ip in LAN_IPS], f"mail {EMAIL}".encode(), f"{SSH} -N".encode(),
@@ -256,7 +266,7 @@ def test_dry_run_stops_with_file_and_line(tmp_path, capsys, kind):
     assert rg.main(["--dry-run", "--dist", str(dist)], root=root) == 1
     err = capsys.readouterr().err
     assert f"tools/a.py:3: {what}" in err
-    assert f"ArQ-UI-v9.9.9-windows-x64.zip:ArQ-UI-v9.9.9-windows-x64/README.txt:2: {what}" in err
+    assert f"ArQ-UI-v9.9.9-windows-x64.zip:ArQ-UI/README.txt:2: {what}" in err
 
 
 @pytest.mark.parametrize("kind", ["japanese", "model", "missing file", "url", "drive path"])
@@ -367,11 +377,145 @@ def test_github_commit_has_no_internal_history(tmp_path, monkeypatch):
     assert len(log) == 2 and log[0].split()[1] == head
 
 
+ONLY = ["--only", "README.md", "--only", "docs/x.svg"]
+
+
+@pytest.fixture
+def github(tmp_path, monkeypatch):
+    """GitHub (a local one) after release v9.9.9, and a repo with newer work. Releases, zips and gh must not be used."""
+    root = _repo(tmp_path, {"tools/b.py": "x = 1\n"})
+    remote = tmp_path / "github.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    monkeypatch.setattr(rg, "GITHUB_URL", str(remote))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    rg.push_source(rg.snapshot(root, "HEAD"), "v9.9.9")
+    _git(remote, "tag", "v9.9.9", "main")
+    for name in ("gh", "create_release", "collect_assets", "scan_zips", "already_released"):
+        monkeypatch.setattr(rg, name, lambda *a, _n=name, **k: pytest.fail(f"{_n} was used"))
+    (root / "docs").mkdir()
+    (root / "docs" / "x.svg").write_text("<svg/>\n")
+    (root / "release_repo" / "README.md").write_text("# ArQ\n\n![a picture](docs/x.svg)\n")
+    (root / "tools" / "b.py").write_text("x = 2\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "next work")
+    return root, remote
+
+
+def _refs(remote: Path) -> str:
+    return _git(remote, "for-each-ref", "--format=%(refname) %(objectname)")
+
+
+def test_only_sends_the_chosen_files_on_top(github, capsys):
+    root, remote = github
+    before = _refs(remote).splitlines()
+    assert rg.main(ONLY, root=root) == 0
+    assert "Scan: nothing found" in capsys.readouterr().out
+    assert _git(remote, "diff", "--name-status", "main~1", "main").split() == ["M", "README.md", "A", "docs/x.svg"]
+    assert _git(remote, "show", "main:tools/b.py") == "x = 1\n", "other files wait for the next release"
+    who = f"udn-tech|{rg.DEFAULT_EMAIL}|"
+    log = _git(remote, "log", "--format=%an|%ae|%s", "main").splitlines()
+    assert log == [f"{who}Update README.md, docs/x.svg", f"{who}ArQ v9.9.9"]
+    after = _refs(remote).splitlines()
+    assert [r for r in after if "/heads/main " not in r] == [r for r in before if "/heads/main " not in r]
+    assert len(after) == len(before) == 2
+    # Again: nothing to do
+    assert rg.main(ONLY, root=root) == 0
+    assert "nothing to do" in capsys.readouterr().out and _refs(remote).splitlines() == after
+
+
+def test_a_release_after_only_sends_everything(github):
+    root, remote = github
+    assert rg.main(ONLY, root=root) == 0
+    snap = rg.snapshot(root, "HEAD")
+    rg.push_source(snap, "v9.9.10")
+    assert _git(remote, "log", "--format=%s", "main").splitlines() == [
+        "ArQ v9.9.10", "Update README.md, docs/x.svg", "ArQ v9.9.9"]
+    assert sorted(_git(remote, "ls-tree", "-r", "--name-only", "main").split()) == [f.path for f in snap.files]
+    assert _git(remote, "show", "main:tools/b.py") == "x = 2\n"
+
+
+def test_only_with_dry_run_shows_the_difference(github, capsys):
+    root, remote = github
+    before = _refs(remote)
+    assert rg.main(["--dry-run", *ONLY], root=root) == 0
+    out = capsys.readouterr().out
+    assert "+![a picture](docs/x.svg)" in out and "+<svg/>" in out and "(2 files)" in out
+    assert "b.py" not in out and "nothing was sent" in out
+    assert _refs(remote) == before
+
+
+@pytest.mark.parametrize("where", ["docs/x.svg", "tools/b.py"])
+def test_only_stops_on_private_info(github, capsys, where):
+    """The scan is that of a release: all public files, also those that are not chosen."""
+    root, remote = github
+    (root / where).write_text(f"# {LAN_IPS[0]} {WORD}\n")
+    _git(root, "commit", "-q", "-am", "leak")
+    before = _refs(remote)
+    assert rg.main(ONLY, root=root) == 1
+    err = capsys.readouterr().err
+    assert "cannot be sent" in err and where in err
+    assert _refs(remote) == before
+
+
+@pytest.mark.parametrize("path", ["CLAUDE.md", "release_repo/README.md", "release_private_words.txt", "docs/missing"])
+def test_only_takes_public_files(github, capsys, path):
+    root, remote = github
+    before = _refs(remote)
+    assert rg.main(["--only", path], root=root) == 1
+    assert f"--only takes paths on GitHub): {path}" in capsys.readouterr().err
+    assert _refs(remote) == before
+
+
+def test_only_stops_at_a_link_to_a_file_that_is_not_there(github, capsys):
+    root, remote = github
+    before = _refs(remote)
+    assert rg.main(["--only", "README.md"], root=root) == 1
+    assert "README.md: link to a file that GitHub would not have: docs/x.svg" in capsys.readouterr().err
+    assert _refs(remote) == before
+
+
+@pytest.mark.parametrize("extra", [["--prepare"], ["--version", "9.9.9"], ["--dist", "x"]])
+def test_only_is_not_a_release(github, extra):
+    with pytest.raises(SystemExit):
+        rg.main([*ONLY, *extra], root=github[0])
+
+
 def test_sha256_mismatch_stops(tmp_path):
     dist = _make_dist(tmp_path, "v9.9.9", {"README.txt": b"x"})
     s = dist / f"{rg.asset_names('v9.9.9')[0]}.sha256"
     s.write_text("0" * 64 + f"  {rg.asset_names('v9.9.9')[0]}\n")
     with pytest.raises(rg.ReleaseError, match="sha256"):
+        rg.collect_assets(dist, "v9.9.9")
+
+
+def test_top_folder_of_the_zips():
+    """ArQ UI is unzipped into a folder without a version. Packing, update and check agree on its name."""
+    ui, engine = rg.asset_names("v9.9.9")
+    assert (rg.top_folder(ui), rg.top_folder(engine)) == ("ArQ-UI", "ArQ-v9.9.9-windows-x64-sycl")
+    pack = (ROOT / "scripts" / "package_ui.ps1").read_text(encoding="utf-8-sig")
+    assert re.findall(r"^\$Folder = '(.+)'$", pack, re.M) == [rg.UI_FOLDER]
+    assert "$entry = $Folder + '/'" in pack and '$Name = "ArQ-UI-$Version-windows-x64"' in pack
+    update = (ROOT / "ui" / "ArQ.UI.Core" / "Updates.cs").read_text(encoding="utf-8")
+    assert re.findall(r'ZipFolder = "(.+)";', update) == [rg.UI_FOLDER]
+
+
+@pytest.mark.parametrize("top", ["ArQ-UI-v9.9.9-windows-x64", "ArQ-UI-2", "arq-ui", "../ArQ-UI", "/ArQ-UI", ""])
+def test_another_top_folder_stops(tmp_path, capsys, top):
+    """The update of ArQ UI refuses such a zip, so it must not go out."""
+    ui, engine = rg.asset_names("v9.9.9")
+    dist = _make_dist(tmp_path, "v9.9.9", {"README.txt": b"x"}, {ui: top})
+    assert rg.main(["--dry-run", "--dist", str(dist)], root=_repo(tmp_path, {})) == 1
+    err = capsys.readouterr().err
+    assert f"{ui} must have only the folder ArQ-UI/ at its top" in err and engine not in err
+
+
+def test_a_file_next_to_the_top_folder_stops(tmp_path):
+    ui = rg.asset_names("v9.9.9")[0]
+    dist = _make_dist(tmp_path, "v9.9.9", {"README.txt": b"x"})
+    with zipfile.ZipFile(dist / ui, "a") as zf:
+        zf.writestr("notes.txt", b"x")
+    (dist / f"{ui}.sha256").write_text(f"{rg.file_sha256(dist / ui)}  {ui}\n")
+    with pytest.raises(rg.ReleaseError, match="at its top: notes.txt"):
         rg.collect_assets(dist, "v9.9.9")
 
 

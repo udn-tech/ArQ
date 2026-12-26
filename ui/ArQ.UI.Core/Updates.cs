@@ -71,8 +71,7 @@ public sealed partial record ReleaseVersion(int Major, int Minor, int Patch) : I
 /// <param name="Digest">The sha256 GitHub itself worked out; empty when it did not say.</param>
 public sealed record UpdateRelease(ReleaseVersion Version, long Bytes, string Digest)
 {
-    public string Folder => $"ArQ-UI-v{Version}-windows-x64";
-    public string ZipName => Folder + ".zip";
+    public string ZipName => $"ArQ-UI-v{Version}-windows-x64.zip";
     public bool HasFiles => Bytes > 0;
 
     /// <summary>Reads the answer of /releases/latest.</summary>
@@ -271,6 +270,10 @@ public sealed class UpdateFolder(string appDir)
     public const string Name = ".arq-update";
     public const string ExeName = "ArQ-UI.exe";
 
+    /// <summary>The one top folder of the zip. It has no version, because an update replaces what is in the folder of ArQ UI
+    /// and never its name.</summary>
+    public const string ZipFolder = "ArQ-UI";
+
     public string AppDir { get; } = Path.GetFullPath(appDir);
     public string Root => Path.Combine(AppDir, Name);
     public string Zip => Path.Combine(Root, "download.zip");
@@ -324,13 +327,13 @@ public sealed class UpdateFolder(string appDir)
     }
 
     /// <summary>Unzips the download into New, without the top folder of the zip. The zip must hold that one folder with
-    /// ArQ-UI.exe and an engine, and no path that leads out of it.</summary>
-    public void Unpack(UpdateRelease release, CancellationToken ct)
+    /// ArQ-UI.exe and an engine, and no path that leads out of it. The folder of ArQ UI itself may have any name.</summary>
+    public void Unpack(CancellationToken ct)
     {
         try
         {
             using var zip = ZipFile.OpenRead(Zip);
-            var top = release.Folder + "/";
+            const string top = ZipFolder + "/";
             var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in zip.Entries)
             {
