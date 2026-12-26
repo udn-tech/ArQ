@@ -985,12 +985,13 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     }
 
     /// <summary>Once the window is open: writes the settings of the version before to the data folder and deletes its files
-    /// where they were. Not before an update is over: when it goes back to that version, that one needs them.</summary>
+    /// where they were, and the cache sd-server had there. Not before an update is over: when it goes back to that version,
+    /// that one needs them.</summary>
     async Task MoveDataAsync()
     {
-        if (oldData == null || !data.CanWrite)
+        if (oldData == null)
             return;
-        if (inherited && !File.Exists(data.Settings))
+        if (inherited && data.CanWrite && !File.Exists(data.Settings))
             WriteSettings();
         await updates.Before;
         if (!updateFolder.Exists)

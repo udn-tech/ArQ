@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace ArQ.UI.Core;
 
 /// <summary>Where ArQ UI keeps what it writes, apart from the made images: the folder "data" in the folder of ArQ UI, so that
@@ -57,9 +59,13 @@ public sealed class DataFolder(string root)
     }
 }
 
-/// <summary>Where ArQ UI kept the same files up to v1.12: %LOCALAPPDATA%\ArQ-UI. Only read, and cleaned up by name.</summary>
-public sealed class OldDataFolder(string root)
+/// <summary>Where ArQ UI kept the same files up to v1.12, %LOCALAPPDATA%\ArQ-UI, and where sd-server kept its cache up to
+/// v1.13.0, %LOCALAPPDATA%\ArQ\mod-cache. Only read, and cleaned up by name.</summary>
+public sealed partial class OldDataFolder(string local)
 {
+    readonly string root = Path.Combine(local, "ArQ-UI");
+    readonly string engine = Path.Combine(local, "ArQ");
+
     static readonly string[] Files =
     [
         "settings.json", "settings.json.tmp",
@@ -69,21 +75,38 @@ public sealed class OldDataFolder(string root)
     static readonly string[] Folders = ["work/output", "work", "."];
 
     public static OldDataFolder Default() =>
-        new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ArQ-UI"));
+        new(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
 
     public string Settings => Path.Combine(root, "settings.json");
 
     /// <summary>Deletes the files ArQ UI made there, and the folders that are empty then. Anything else stays, and so does
-    /// what cannot be deleted now: the next start tries again. Nothing is deleted before the data folder has settings.</summary>
+    /// what cannot be deleted now: the next start tries again. The files of ArQ UI stay until the data folder has settings,
+    /// and as long as it cannot be written; the cache is of no more use in either case.</summary>
     public void CleanUp(DataFolder data)
     {
-        if (File.Exists(Settings) && !File.Exists(data.Settings))
+        CleanUpEngineCache();
+        if (!data.CanWrite || (File.Exists(Settings) && !File.Exists(data.Settings)))
             return;
         foreach (var file in Files)
             Try(() => File.Delete(Path.Combine(root, file)));
         foreach (var folder in Folders)
             Try(() => Directory.Delete(Path.GetFullPath(Path.Combine(root, folder)))); // refused unless it is empty
     }
+
+    void CleanUpEngineCache()
+    {
+        var cache = Path.Combine(engine, EngineLaunch.ModCache);
+        string[] files = [];
+        Try(() => files = Directory.GetFiles(cache));
+        foreach (var file in files.Where(f => EngineCacheFile().IsMatch(Path.GetFileName(f))))
+            Try(() => File.Delete(file));
+        Try(() => Directory.Delete(cache));
+        Try(() => Directory.Delete(engine));
+    }
+
+    /// <summary>The names sd-server gives (file_of and save in arq_mod_file.hpp of patches/0001).</summary>
+    [GeneratedRegex(@"\A[0-9a-f]{16}\.arqmod(\.part)?\z")]
+    private static partial Regex EngineCacheFile();
 
     static void Try(Action delete)
     {

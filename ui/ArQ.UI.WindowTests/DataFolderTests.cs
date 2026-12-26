@@ -14,13 +14,17 @@ public class DataFolderTests
         new AppSettings { Language = "en", ApiKey = "arq_before" }.Save(old.Settings);
         Install.Write(oldRoot, "work/sd-server.log", "x");
         Install.Write(oldRoot, "notes.txt", "mine");
+        var cache = Path.Combine(oldRoot, "..", "ArQ");
+        Install.Write(cache, "mod-cache/0123456789abcdef.arqmod", "x");
         using var main = new MainForm(data, oldData: old);
         // the window has not opened yet: the version before could still come back
         Assert.False(File.Exists(data.Settings));
         Assert.True(File.Exists(old.Settings));
+        Assert.True(Directory.Exists(cache));
         Call(main, "MoveDataAsync");
         Assert.Equal(("en", "arq_before"), (AppSettings.Load(data.Settings).Language, AppSettings.Load(data.Settings).ApiKey));
         Assert.Equal(["notes.txt"], Install.Read(oldRoot).Keys);
+        Assert.False(Directory.Exists(cache));
         Assert.Equal("", Find(main).Text);
     });
 
@@ -31,6 +35,8 @@ public class DataFolderTests
     {
         new AppSettings { Language = language, ApiKey = "arq_before" }.Save(old.Settings);
         File.WriteAllText(data.Root, "a file where the folder should be");
+        var cache = Path.Combine(oldRoot, "..", "ArQ");
+        Install.Write(cache, "mod-cache/0123456789abcdef.arqmod", "x");
         using var main = new MainForm(data, oldData: old);
         var words = new Localizer(language).T("dataNotKept", data.Root, data.Problem);
         Assert.NotEqual("", data.Problem);
@@ -50,6 +56,7 @@ public class DataFolderTests
         Assert.Equal("a line", engine.Tail());
         Assert.Equal(["settings.json"], Install.Read(oldRoot).Keys);
         Assert.Equal("arq_before", AppSettings.Load(old.Settings).ApiKey);
+        Assert.False(Directory.Exists(cache));
         // sd-server keeps no cache then, instead of keeping it elsewhere
         var start = StartInfo(engine);
         Assert.Equal(("0", "0"), (start.Environment["ARQ_MOD_DISK"], start.Environment["NEO_CACHE_PERSISTENT"]));
@@ -103,9 +110,9 @@ public class DataFolderTests
         var dir = Directory.CreateTempSubdirectory("arqui-data-");
         try
         {
-            var old = Path.Combine(dir.FullName, "local", "ArQ-UI");
+            var local = Path.Combine(dir.FullName, "local");
             Directory.CreateDirectory(Path.Combine(dir.FullName, "app"));
-            test(DataFolder.In(Path.Combine(dir.FullName, "app")), new OldDataFolder(old), old);
+            test(DataFolder.In(Path.Combine(dir.FullName, "app")), new OldDataFolder(local), Path.Combine(local, "ArQ-UI"));
         }
         finally
         {

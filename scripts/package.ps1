@@ -305,6 +305,7 @@ The DLLs they need are in bin\, so oneAPI does not have to be installed.
 - ARQ_MODEL_DIR is the folder of the weights (default: models in this folder)
 - ONEAPI_DEVICE_SELECTOR chooses the GPU (default level_zero:0)
 - Images go to work\output\
+- sd-server.exe and sd-cli.exe keep small precomputed values in bin\mod-cache\ (at most 512 MB; made on the first job, safe to delete)
 - qwen_edit.py of ArQ makes the requests (DGL) and sends them to sd-server (it is not in this zip)
 - sd-server has no key, so do not open it to the LAN. From another machine, forward the port with ssh -L
 

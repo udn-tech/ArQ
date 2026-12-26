@@ -124,8 +124,8 @@ the settings (`settings.json`), the logs (the engine's log takes at most 10 MB) 
 - **To uninstall**, close ArQ UI and delete its folder. Your pictures stay in the output folder.
 - `data\settings.json` contains the key of the API. Do not share it.
 - Up to v1.12.2 the settings were in `%LOCALAPPDATA%\ArQ-UI`. The first start takes them over and deletes the files ArQ UI made there.
-- The caches are made again once, so the first pictures after that take a little longer. `%LOCALAPPDATA%\ArQ\mod-cache` is no longer
-  used by ArQ UI. It is not deleted, because the engine on its own uses it; you can delete it.
+- The caches are made again once, so the first pictures after that take a little longer. Up to v1.13.0 the engine kept one of them in
+  `%LOCALAPPDATA%\ArQ\mod-cache`. ArQ UI deletes the files the engine made there, and the folders when they are empty (since v1.13.1).
 - If ArQ UI cannot write to its folder (in the Program Files folder of Windows, for example), the window says so. You can still make pictures, but settings,
   logs and caches are not kept.
 
@@ -296,8 +296,10 @@ For Qwen-Image 2.1, use `start_server21.bat 7862 --max-ram 40 --max-vram "SYCL0=
   Set `--max-vram` and `--max-ram` (GB) for your GPU and PC. Keep `--max-ram` at most the free memory less 2 GB.
   Add `--arq-preload <file>` (a JSON file with the body of `/arq/v1/workflow`; only its models are used) to read
   those weights into RAM, up to `--max-ram`, before the first job.
-- `sd-server` keeps small precomputed values (at most 512 MB) in `%LOCALAPPDATA%\ArQ\mod-cache`, so the first job
-  after a restart is faster. Deleting the folder is safe. `ARQ_MOD_DISK=0` turns this off; `ARQ_MOD_CACHE_DIR` moves it.
+- `sd-server` keeps small precomputed values (at most 512 MB) in the folder `mod-cache` next to its exe (`bin\mod-cache`), so the
+  first job after a restart is faster. Deleting the folder is safe. `ARQ_MOD_DISK=0` turns this off; `ARQ_MOD_CACHE_DIR` moves it.
+  Up to v1.13.0 it was in `%LOCALAPPDATA%\ArQ\mod-cache`, which you can delete. Where the folder of the exe cannot be written,
+  `sd-server` works without this cache on disk.
   (This cache is used by the 25xx engine only. ArQ UI keeps it in its own `data` folder.)
 - `POST /arq/v1/workflow` (both engines) takes a ComfyUI workflow in API format (`workflow`), input images as base64
   (`images`) and values to replace (`values`: `prompt`, `negative`, `seed`, `steps`, `cfg`, `denoise`).

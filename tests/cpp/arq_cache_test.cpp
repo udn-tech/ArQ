@@ -103,12 +103,54 @@ static void files(const fs::path& dir) {
     CHECK(!file::save(dir / "notes.txt" / "x", model, t1, in, limit));
 }
 
+// The default place is next to the program, in a folder of any name, and nowhere else.
+static void place(const fs::path& dir) {
+#ifdef _WIN32
+    _putenv_s("ARQ_MOD_CACHE_DIR", "");
+#else
+    unsetenv("ARQ_MOD_CACHE_DIR");
+#endif
+    const uint64_t limit = 1 << 20;
+    const file::Values in{{1}, {2.f}};
+    file::Values out;
+    const auto engine = dir / fs::u8path("\xE3\x82\xA2\xE3\x83\x97\xE3\x83\xAA \xC3\xA9") / "bin";
+    const auto cache  = file::default_dir(engine / "sd-server.exe");
+    CHECK(cache == engine / "mod-cache");
+    CHECK(file::default_dir(fs::path()).empty() && file::default_dir("sd-server.exe").empty());  // unknown: nothing is kept
+#if defined(_WIN32) || defined(__linux__)
+    CHECK(file::program_file().is_absolute() && fs::exists(file::program_file()));
+    CHECK(file::default_dir() == file::program_file().parent_path() / "mod-cache");
+#endif
+    CHECK(!file::load(cache, "m", Key{1}, out) && !fs::exists(engine));  // looking makes no folder
+    CHECK(file::save(cache, "m", Key{1}, in, limit) && file::load(cache, "m", Key{1}, out) && out.data == in.data);
+
+    // a folder that takes no files: what is there is still read, nothing is written and nothing is thrown
+    const auto locked = fs::perms::owner_read | fs::perms::owner_exec;
+    fs::permissions(cache, locked);
+    fs::permissions(engine, locked);
+#ifndef _WIN32  // (there the permissions of a folder are not these)
+    CHECK(!file::save(cache, "m", Key{2}, in, limit) && !file::load(cache, "m", Key{2}, out));
+    CHECK(file::load(cache, "m", Key{1}, out));
+    CHECK(!file::save(engine / "other", "m", Key{1}, in, limit) && !fs::exists(engine / "other"));
+#endif
+    fs::permissions(engine, fs::perms::owner_all);
+    fs::permissions(cache, fs::perms::owner_all);
+
+#ifdef _WIN32
+    _putenv_s("ARQ_MOD_CACHE_DIR", "elsewhere");
+#else
+    setenv("ARQ_MOD_CACHE_DIR", "elsewhere", 1);
+#endif
+    CHECK(file::default_dir(engine / "sd-server.exe") == fs::path("elsewhere"));
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         return 2;
     }
     lru();
     files(fs::path(argv[1]) / "mod-cache");
+    place(fs::path(argv[1]));
     std::printf(failed ? "%d checks failed\n" : "ok\n", failed);
     return failed ? 1 : 0;
 }

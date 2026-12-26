@@ -5572,10 +5572,10 @@ index 0000000..67d6c17
 +#endif  // __SD_CORE_ARQ_CACHE_HPP__
 diff --git a/src/core/arq_mod_file.hpp b/src/core/arq_mod_file.hpp
 new file mode 100644
-index 0000000..7f1dfd1
+index 0000000..56065e9
 --- /dev/null
 +++ b/src/core/arq_mod_file.hpp
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,202 @@
 +#ifndef __SD_CORE_ARQ_MOD_FILE_HPP__
 +#define __SD_CORE_ARQ_MOD_FILE_HPP__
 +
@@ -5590,6 +5590,11 @@ index 0000000..7f1dfd1
 +#include <system_error>
 +#include <utility>
 +#include <vector>
++
++#ifdef _WIN32
++// As windows.h declares it, without its macros.
++extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(struct HINSTANCE__* module, wchar_t* name, unsigned long size);
++#endif
 +
 +// ArQ: modulation values of one timestep on disk, for the first job after a start. One file per timestep.
 +// A file holds the whole identity (weights files with size and time, LoRAs and strengths, options, device, engine;
@@ -5748,25 +5753,27 @@ index 0000000..7f1dfd1
 +        return true;
 +    }
 +
-+    // ARQ_MOD_CACHE_DIR, or the user's cache folder. Empty: no folder known, nothing is kept.
-+    inline fs::path default_dir() {
-+        const auto env = [](const char* name) {
-+            const char* value = std::getenv(name);
-+            return std::string(value != nullptr ? value : "");
-+        };
-+        if (auto dir = env("ARQ_MOD_CACHE_DIR"); !dir.empty()) {
++    // This program, or empty when that cannot be told.
++    inline fs::path program_file() {
++#ifdef _WIN32
++        std::wstring name(32768, L'\0');
++        name.resize(GetModuleFileNameW(nullptr, name.data(), static_cast<unsigned long>(name.size())));
++        return fs::path(name);
++#else
++        std::error_code error;
++        return fs::read_symlink("/proc/self/exe", error);
++#endif
++    }
++
++    // ARQ_MOD_CACHE_DIR, or mod-cache in the folder of this program, so that it goes away with the engine. There is no
++    // other place: where that folder cannot be written, save() fails and the values are only kept in memory.
++    // Empty: no folder known, nothing is kept.
++    inline fs::path default_dir(const fs::path& program = program_file()) {
++        const char* dir = std::getenv("ARQ_MOD_CACHE_DIR");
++        if (dir != nullptr && dir[0] != 0) {
 +            return fs::u8path(dir);
 +        }
-+#ifdef _WIN32
-+        const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
-+        return local != nullptr && local[0] != 0 ? fs::path(local) / "ArQ" / "mod-cache" : fs::path();
-+#else
-+        if (auto cache = env("XDG_CACHE_HOME"); !cache.empty()) {
-+            return fs::path(cache) / "arq" / "mod-cache";
-+        }
-+        const auto home = env("HOME");
-+        return home.empty() ? fs::path() : fs::path(home) / ".cache" / "arq" / "mod-cache";
-+#endif
++        return program.has_parent_path() ? program.parent_path() / "mod-cache" : fs::path();
 +    }
 +}  // namespace sd::arq_mod_file
 +

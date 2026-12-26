@@ -9,13 +9,14 @@ public sealed class DataFolderTests : IDisposable
     readonly TempDir temp = new();
     readonly DataFolder data;
     readonly OldDataFolder old;
-    readonly string oldRoot;
+    readonly string oldRoot, oldEngine;
 
     public DataFolderTests()
     {
         data = DataFolder.In(Path.Combine(temp.Path, "app"));
         oldRoot = Path.Combine(temp.Path, "local", "ArQ-UI");
-        old = new OldDataFolder(oldRoot);
+        oldEngine = Path.Combine(temp.Path, "local", "ArQ");
+        old = new OldDataFolder(Path.Combine(temp.Path, "local"));
     }
 
     public void Dispose() => temp.Dispose();
@@ -107,10 +108,8 @@ public sealed class DataFolderTests : IDisposable
     {
         MakeOld();
         new AppSettings().Save(data.Settings);
-        Install.Write(temp.Path, "local/ArQ/mod-cache/a.arqmod", "other programs use it");
         old.CleanUp(data);
         Assert.False(Directory.Exists(oldRoot));
-        Assert.True(File.Exists(Path.Combine(temp.Path, "local", "ArQ", "mod-cache", "a.arqmod")));
         old.CleanUp(data); // nothing there
 
         MakeOld();
@@ -118,6 +117,84 @@ public sealed class DataFolderTests : IDisposable
         Install.Write(oldRoot, "work/output/a_2.png", "mine");
         old.CleanUp(data);
         Assert.Equal(["notes.txt", "work/output/a_2.png"], Install.Read(oldRoot).Keys);
+    }
+
+    const string Kept = "mod-cache/0123456789abcdef.arqmod", HalfWritten = "mod-cache/fedcba9876543210.arqmod.part";
+
+    void MakeOldCache()
+    {
+        Install.Write(oldEngine, Kept, "values");
+        Install.Write(oldEngine, HalfWritten, "val");
+    }
+
+    /// <summary>v1.13.0 had cleaned up its own files and left the cache.</summary>
+    [Fact]
+    public void TheOldCacheOfTheEngineGoesToo()
+    {
+        MakeOldCache();
+        new AppSettings().Save(data.Settings);
+        Install.Write(temp.Path, "local/NEO/0123456789abcdef.arqmod", "of the driver, for every program");
+        old.CleanUp(data);
+        Assert.Equal(["NEO/0123456789abcdef.arqmod"], Install.Read(Path.Combine(temp.Path, "local")).Keys);
+        Assert.False(Directory.Exists(oldEngine));
+        old.CleanUp(data); // nothing there
+
+        // an empty folder that could not be deleted the last time
+        Directory.CreateDirectory(oldEngine);
+        old.CleanUp(data);
+        Assert.False(Directory.Exists(oldEngine));
+    }
+
+    [Fact]
+    public void WhatTheEngineDidNotMakeStaysInTheOldCache()
+    {
+        string[] others =
+        [
+            "mod-cache/0123456789abcde.arqmod", "mod-cache/0123456789abcdef.arqmod.bak", "mod-cache/a0123456789abcdef.arqmod",
+            "mod-cache/my-values.arqmod", "mod-cache/notes.txt", "mod-cache/sub/0123456789abcdef.arqmod",
+        ];
+        new AppSettings().Save(data.Settings);
+        MakeOldCache();
+        foreach (var name in others)
+            Install.Write(oldEngine, name, "mine");
+        old.CleanUp(data);
+        Assert.Equal(others.Order(StringComparer.Ordinal), Install.Read(oldEngine).Keys);
+
+        // only beside the cache: that folder goes, the one around it stays
+        Directory.Delete(oldEngine, recursive: true);
+        MakeOldCache();
+        Install.Write(oldEngine, "notes.txt", "mine");
+        old.CleanUp(data);
+        Assert.Equal(["notes.txt"], Install.Read(oldEngine).Keys);
+        Assert.False(Directory.Exists(Path.Combine(oldEngine, "mod-cache")));
+    }
+
+    /// <summary>A file in use cannot be deleted on Windows: the others go, and the next start deletes the rest.</summary>
+    [Fact]
+    public void AnOldCacheFileInUseIsLeftForTheNextStart()
+    {
+        MakeOldCache();
+        new AppSettings().Save(data.Settings);
+        using (File.Open(Path.Combine(oldEngine, Kept), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            old.CleanUp(data);
+            if (OperatingSystem.IsWindows())
+                Assert.Equal([Kept], Install.Read(oldEngine).Keys);
+        }
+        old.CleanUp(data);
+        Assert.False(Directory.Exists(oldEngine));
+    }
+
+    [Fact]
+    public void TheOldCacheGoesEvenWhereNoSettingsCanBeKept()
+    {
+        Install.Write(temp.Path, "app/data", "a file where the folder should be");
+        MakeOld();
+        MakeOldCache();
+        var before = Install.Read(oldRoot);
+        old.CleanUp(data);
+        Assert.False(Directory.Exists(oldEngine));
+        Assert.Equal(before, Install.Read(oldRoot));
     }
 }
 
