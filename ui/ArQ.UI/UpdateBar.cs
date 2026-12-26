@@ -18,6 +18,8 @@ sealed class UpdateBar : FlowLayoutPanel
     readonly ProgressBar bar = new() { Name = "updateProgress", Width = 180, Height = 20, Anchor = AnchorStyles.Left, Visible = false };
     readonly Label note = new() { Name = "updateNote", AutoSize = true, Visible = false };
 
+    readonly FlowLayoutPanel row = new() { AutoSize = true, Margin = new Padding(0) };
+
     public UpdateBar(Localizer localizer, UpdateSession updates)
     {
         L = localizer;
@@ -26,7 +28,6 @@ sealed class UpdateBar : FlowLayoutPanel
         FlowDirection = FlowDirection.TopDown;
         WrapContents = false;
         Margin = new Padding(0);
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
         row.Controls.AddRange([version, check, apply, cancel, bar]);
         Controls.Add(row);
         Controls.Add(note);
@@ -47,7 +48,8 @@ sealed class UpdateBar : FlowLayoutPanel
         ShowState();
     }
 
-    public void FitNote(int width) => note.MaximumSize = new Size(width, 0);
+    /// <summary>Wraps the buttons and the note at this width.</summary>
+    public void FitWidth(int width) => row.MaximumSize = note.MaximumSize = new Size(width, 0);
 
     string T(string key, params object?[] args) => args.Length == 0 ? L.T(key) : L.T(key, args);
 

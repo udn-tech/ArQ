@@ -148,7 +148,6 @@ public class WorkflowBuilderTests
         Assert.True(cfg > 1);
         Assert.Equal(plain == 1, WorkflowBuilder.NegativeRaisesCfg(R("")));
         Assert.Equal(withNegative, WorkflowBuilder.NegativeCfg(R("")));
-        Assert.Equal(plain == 1 && withNegative < WorkflowBuilder.NegativeCfg21, WorkflowBuilder.NegativeIsWeak(R("")));
         // an edit: the source image is on both sides
         if (mode == Mode.Edit && runtime == QwenRuntime.Qwen25xx)
         {

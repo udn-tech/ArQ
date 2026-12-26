@@ -7,7 +7,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AssemblyName>ArQ-UI</AssemblyName>
     <RootNamespace>ArQ.UI</RootNamespace>
-    <Version>1.11.0</Version>
+    <Version>1.12.0</Version>
     <Product>ArQ UI</Product>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationIcon>arq.ico</ApplicationIcon>

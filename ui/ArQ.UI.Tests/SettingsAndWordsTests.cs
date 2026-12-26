@@ -167,14 +167,25 @@ public class WordsTests
     }
 
     [Fact]
-    public void RecommendedTagAndSlowNoteInBothLanguages()
+    public void RecommendedTagAndMissingHint()
     {
         Assert.Equal("(Recommended max)", En["recommendedMax"]);
         Assert.Equal("（おすすめの上限）", Ja["recommendedMax"]);
         Assert.Contains("StabilityMatrix", Ja["missingHint"]);
         Assert.Contains("ダウンロードしてきてね", Ja["missingHint"]);
-        Assert.Contains("メモリの空きが足りないので", Ja["ramShort"]);
-        Assert.Contains("ディスクから読み直します（遅くなる", Ja["ramShort"]);
+    }
+
+    /// <summary>The line of this PC: the long side only, and that the memory limit is not for the user to set.</summary>
+    [Fact]
+    public void TheLimitsOfThisPc()
+    {
+        var en = new Localizer("en");
+        Assert.Equal("GPU: Arc · VRAM 16GB · limit 14GB · recommended max: long side 1024", en.T("gpuInfo", "Arc", 16, 14, 1024));
+        Assert.Equal("Main memory: 64GB · limit 51GB (set automatically, cannot be changed)", en.T("ramInfo", 64, 51));
+        // the same numbers, and no more, in Japanese
+        static string[] Numbers(string words) => Regex.Matches(words, @"\{\d\}").Select(m => m.Value).ToArray();
+        Assert.Equal(["{0}", "{1}", "{2}", "{3}"], Numbers(Ja["gpuInfo"]));
+        Assert.Equal(["{0}", "{1}"], Numbers(Ja["ramInfo"]));
     }
 
     [Theory]

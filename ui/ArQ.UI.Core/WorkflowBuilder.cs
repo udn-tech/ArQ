@@ -123,9 +123,6 @@ public static class WorkflowBuilder
         : r.Steps >= NegativeSteps21 ? NegativeCfg21
         : r.Steps >= NegativeStepsFew21 ? NegativeCfgFewSteps : NegativeCfgLeast21;
 
-    /// <summary>True when the negative prompt works only weakly (few steps).</summary>
-    public static bool NegativeIsWeak(GenerationRequest r) => NegativeRaisesCfg(r) && NegativeCfg(r) <= NegativeCfgFewSteps;
-
     /// <summary>ModelSamplingAuraFlow shift of the template.</summary>
     public static double Shift(GenerationRequest r) =>
         r.Mode == Mode.T2I || ScannerIs2511(r) ? 3.1 : 3.0;

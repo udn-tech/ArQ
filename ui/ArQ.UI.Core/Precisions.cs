@@ -13,22 +13,6 @@ public static class Precisions
 
     public static bool IsKnown(string? p) => p != null && All.Contains(p);
 
-    /// <summary>16, 8, 5 or 4; for auto what it falls back to.</summary>
-    public static int Bits(string p) => p == Auto ? 8 : int.Parse(p[..^3], System.Globalization.CultureInfo.InvariantCulture);
-
-    /// <summary>The bytes of <paramref name="values"/> weights as sd-server packs them: Q8_0 34 bytes for 32 values,
-    /// Q5_K 176 and Q4_K 144 for 256.</summary>
-    public static long PackedBytes(long values, int bits) => bits switch
-    {
-        8 => values * 34 / 32,
-        5 => values * 176 / 256,
-        4 => values * 144 / 256,
-        _ => values * 2,
-    };
-
-    /// <summary>Whether the smaller weights save enough to be made (the same rule as sd-server).</summary>
-    public static bool Worth(long small, long large) => small <= large / 10 * 9;
-
     /// <summary>The word of a precision in the window ("precision_auto"...).</summary>
     public static string WordKey(string p) => "precision_" + p;
 }

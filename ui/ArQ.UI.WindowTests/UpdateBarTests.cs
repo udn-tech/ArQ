@@ -56,8 +56,11 @@ public class UpdateBarTests
         Click(main, "updateCheck");
         Pump(() => Shown(main, "updateApply"));
         Click(main, "updateApply");
-        Pump(() => Find<Button>(main, "updateCheck").Enabled);
-        Assert.Contains(new Localizer("en").T("updateProblemNotPacked"), Find<Label>(main, "updateNote").Text);
+        var why = new Localizer("en").T("updateProblemNotPacked");
+        // the button comes back a moment before the note is written
+        Pump(() => Find<Button>(main, "updateCheck").Enabled && Find<Label>(main, "updateNote").Text.Contains(why));
+        Assert.Contains(why, Find<Label>(main, "updateNote").Text);
+        Assert.True(Find<Button>(main, "updateCheck").Enabled);
         Assert.True(Shown(main, "updateApply"));
         Assert.Single(hub.Asked);
         Assert.False(main.IsDisposed);

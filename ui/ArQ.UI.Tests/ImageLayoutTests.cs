@@ -292,96 +292,92 @@ public class ViewerStepsTests
     }
 }
 
-public class ThumbGridTests
+public class ThumbColumnTests
 {
     [Theory]
-    [InlineData(1000, 3)]
-    [InlineData(977, 3)]
-    [InlineData(1500, 4)]
-    [InlineData(2000, 6)]
-    [InlineData(141, 3)]
+    [InlineData(234, 3)]
+    [InlineData(480, 6)]
     [InlineData(100, 3)]
-    public void ColumnsFillTheWidthExactly(int width, int margin)
+    public void OneThumbnailTakesTheWidth(int width, int margin)
     {
-        var target = ThumbGrid.Target;
-        var g = ThumbGrid.Fit(width, 2000, 5, target, margin, 17);
-        Assert.False(g.Scroll);
-        // as many columns of about 136 as fit, and the rows end at the right edge (the rest is split as padding)
-        Assert.Equal(Math.Max(1, width / (target + 2 * margin)), g.Columns);
-        Assert.Equal(width, g.Width);
-        Assert.InRange(g.PadLeft + g.PadRight, 0, g.Columns - 1);
-        Assert.InRange(Math.Abs(g.PadLeft - g.PadRight), 0, 1);
-        if (width >= target + 2 * margin)
-            Assert.InRange(g.Size, target, 2 * target + 2 * margin);
+        var c = ThumbColumn.Fit(width, 2000, 2, margin, 17);
+        Assert.False(c.Scroll);
+        Assert.Equal(width - 2 * margin, c.Size);
+        Assert.Equal(width, c.Width);
+        Assert.Equal((0, 0), (c.PadLeft, c.PadRight));
+        Assert.Equal(2 * width, c.ContentHeight);
     }
 
     [Fact]
-    public void WrapsAndScrollsDownNeverSideways()
+    public void ScrollsDownNeverSideways()
     {
-        // 30 images in a box 1000 wide: 7 columns, 5 rows, more than 400 high, so the scroll bar is taken off the width
-        var g = ThumbGrid.Fit(1000, 400, 30, 136, 3, 17);
-        Assert.True(g.Scroll);
-        Assert.Equal(1000 - 17, g.Width);
-        Assert.Equal((983 / 142), g.Columns);
-        Assert.Equal((30 + g.Columns - 1) / g.Columns, g.Rows);
-        Assert.True(g.ContentHeight > 400);
+        // four images of 234 in a column 800 high: the scroll bar is taken off the width
+        var c = ThumbColumn.Fit(234, 800, 4, 3, 17);
+        Assert.True(c.Scroll);
+        Assert.Equal(234 - 17, c.Width);
+        Assert.True(c.ContentHeight > 800);
         // what fits needs no scroll bar and takes the whole width
-        var few = ThumbGrid.Fit(1000, 400, 7, 136, 3, 17);
+        var few = ThumbColumn.Fit(234, 800, 3, 3, 17);
         Assert.False(few.Scroll);
-        Assert.Equal(1, few.Rows);
-        Assert.Equal(1000, few.Width);
+        Assert.Equal(234, few.Width);
     }
 
     [Fact]
     public void ScrollBarDecidedFromTheFullWidth()
     {
-        // rows that do not fit at the full width keep the scroll bar even if the narrower rows would just fit
+        // images that do not fit at the full width keep the scroll bar even if the narrower ones would just fit
         // (otherwise the bar would come and go)
-        for (var height = 100; height < 1200; height += 7)
-            for (var count = 1; count <= 60; count += 3)
+        for (var height = 100; height < 3000; height += 7)
+            for (var count = 0; count <= ThumbColumn.MaxImages; count += 3)
             {
-                var g = ThumbGrid.Fit(990, height, count, 136, 3, 17);
-                var full = ThumbGrid.Fit(990, int.MaxValue, count, 136, 3, 17);
-                Assert.Equal(full.ContentHeight > height, g.Scroll);
-                Assert.Equal(g.Scroll ? 990 - 17 : 990, g.Width);
+                var c = ThumbColumn.Fit(234, height, count, 3, 17);
+                Assert.Equal(count * 234 > height, c.Scroll);
+                Assert.Equal(c.Scroll ? 234 - 17 : 234, c.Width);
             }
     }
 
-    [Fact]
-    public void ImageRowTakesTheRest()
+    /// <summary>Windows cannot place a control lower than 32767, so on a large screen the thumbnails stop getting larger
+    /// and stand in the middle of the column.</summary>
+    [Theory]
+    [InlineData(480, 34)]
+    [InlineData(720, 34)]
+    [InlineData(1080, 51)]
+    public void AllImagesStayWithinWhatWindowsCanPlace(int width, int scrollBar)
     {
-        // window 940 inside, padding 16, the other rows 600: the images get the other 324
-        Assert.Equal(324, ThumbGrid.RowHeight(940, 16, 600, 170));
-        // never under one row of thumbnails (the window scrolls instead)
-        Assert.Equal(170, ThumbGrid.RowHeight(700, 16, 600, 170));
+        var c = ThumbColumn.Fit(width, 1500, ThumbColumn.MaxImages, 6, scrollBar);
+        Assert.True(c.Scroll);
+        Assert.InRange(c.ContentHeight, 1500, ThumbColumn.MostHeight);
+        Assert.Equal(width - scrollBar, c.Width);
+        Assert.InRange(c.PadRight - c.PadLeft, 0, 1);
     }
+
+    [Fact]
+    public void AColumnWithoutRoomStillHasASize() => Assert.Equal(1, ThumbColumn.Fit(0, 0, 1, 3, 17).Size);
 
     [Theory]
     [InlineData(100)]
-    [InlineData(136)]
     [InlineData(272)]
     [InlineData(273)]
     [InlineData(500)]
     [InlineData(1900)]
     public void SmallCopyIsNeverSmallerThanTheThumbnail(int size)
     {
-        var px = ThumbGrid.ImagePixels(size);
+        var px = ThumbColumn.ImagePixels(size);
         Assert.True(px >= size);
-        Assert.True(px >= ThumbGrid.MinImagePixels);
-        Assert.Equal(0, px % 128 == 0 || px == ThumbGrid.MinImagePixels ? 0 : 1);
+        Assert.True(px >= ThumbColumn.MinImagePixels);
+        Assert.True(px % 128 == 0 || px == ThumbColumn.MinImagePixels);
     }
 
-    /// <summary>The window lays the images out with ThumbGrid: rows that wrap, the last row of the window filled.</summary>
+    /// <summary>The window lays the images out with ThumbColumn: one below the other.</summary>
     [Fact]
-    public void WindowWrapsTheImagesAndFillsTheRest()
+    public void WindowPutsTheImagesInOneColumn()
     {
         var source = File.ReadAllText(Path.Combine(Repo.Root, "ui", "ArQ.UI", "MainForm.cs"));
-        Assert.Matches(@"FlowLayoutPanel thumbs = new\(\) \{[^}]*WrapContents = true", source);
-        Assert.Contains("ThumbGrid.Fit(", source);
-        Assert.Contains("ThumbGrid.RowHeight(", source);
-        Assert.Contains("ThumbGrid.ImagePixels(", source);
-        // no fixed 272 copies and no scrolling to the right end any more
+        Assert.Matches(@"FlowLayoutPanel thumbs = new\(\) \{[^}]*WrapContents = false, FlowDirection = FlowDirection\.TopDown", source);
+        Assert.Contains("ThumbColumn.Fit(", source);
+        Assert.Contains("ThumbColumn.ImagePixels(", source);
+        Assert.Contains("ThumbColumn.MaxImages", source);
+        // no fixed 272 copies
         Assert.DoesNotMatch(new Regex(@"Thumbnail\(img\.Png, 272\)"), source);
-        Assert.DoesNotContain("DisplayRectangle.Width, 0", source);
     }
 }

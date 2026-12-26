@@ -4,7 +4,8 @@ using ArQ.UI.Core;
 
 namespace ArQ.UI;
 
-/// <summary>The ArQ UI window: model folder, text-to-image (T2I), edit (I2I) and API / MCP tabs (in this order), output.</summary>
+/// <summary>The ArQ UI window: model folder, text-to-image (T2I), edit (I2I) and API / MCP tabs (in this order) and
+/// output at the left, the made images in a column at the right.</summary>
 public sealed class MainForm : Form, IArqBackend, IUpdateHost
 {
     // ---- state ----
@@ -62,7 +63,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly Label gpuInfo = new() { AutoSize = true };
     readonly Label ramInfo = new() { AutoSize = true };
     readonly Label engineInfo = new() { AutoSize = true, MaximumSize = new Size(940, 0) };
-    readonly Label memNote = new() { AutoSize = true, MaximumSize = new Size(940, 0) };
     readonly ComboBox textEncoder = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 330 };
     readonly ComboBox vae = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     readonly TabControl tabs = new() { Dock = DockStyle.Fill };
@@ -71,38 +71,49 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly TabPage apiTab = new();
     TableLayoutPanel? root;
     int tabsRow = -1;
-    // the last of the T2I / edit tabs (the API tab keeps it, so Generate and the memory note follow the work tab)
+    // how much of the height of the tabs is there because a prompt box was dragged higher
+    int tabsDragged;
+    // the lines about this PC: one below the other, or side by side when the rows stand close
+    readonly FlowLayoutPanel system = new() { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+    // the rows stand closer together (a low window), and the usual spaces of what is in them, in logical pixels
+    bool tight;
+    readonly Dictionary<Control, (Padding Margin, Padding Padding)> usualSpaces = [];
+    bool arranging;
+    bool layingOut;
+    // the height the rows need with their usual spaces
+    int need;
+    // the inside of the window as it opened (empty before); another size is the user's own
+    Size opened;
+    // the last of the T2I / edit tabs (the API tab keeps it, so Generate follows the work tab)
     bool editMode;
 
     // edit tab
-    readonly ComboBox editModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420 };
+    readonly ComboBox editModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right };
     readonly TextBox sourcePath = new() { ReadOnly = true, Width = 420 };
     readonly Button sourceBrowse = new() { AutoSize = true };
-    readonly PictureBox sourcePic = new() { Width = 96, Height = 96, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle };
+    readonly PictureBox sourcePic = new() { Width = 84, Height = 84, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle };
     readonly ComboBox longSide = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     readonly Label editSize = new() { AutoSize = true, Anchor = AnchorStyles.Left };
-    readonly TextBox editPrompt = new() { Multiline = true, Height = 70, Width = 700, ScrollBars = ScrollBars.Vertical };
-    readonly TextBox editNegative = new() { Multiline = true, Height = 44, Width = 700, ScrollBars = ScrollBars.Vertical };
-    readonly Label editNegativeNote = new() { AutoSize = true };
-    readonly LoraEditor editLoras = new() { Width = 700 };
+    readonly PromptBox editPromptBox = new("editPrompt");
+    readonly TextBox editNegative = new() { Multiline = true, Anchor = AnchorStyles.Left | AnchorStyles.Right, ScrollBars = ScrollBars.Vertical };
+    readonly LoraEditor editLoras = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right };
     readonly NumericUpDown editSteps = new() { Minimum = 1, Maximum = 200, Width = 70 };
     readonly NumericUpDown editCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
     readonly TextBox editSeed = new() { Width = 180 };
 
     // t2i tab
-    readonly ComboBox t2iModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420 };
+    readonly ComboBox t2iModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right };
     readonly ComboBox aspect = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
     readonly ComboBox t2iSize = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
-    readonly TextBox t2iPrompt = new() { Multiline = true, Height = 70, Width = 700, ScrollBars = ScrollBars.Vertical };
-    readonly TextBox t2iNegative = new() { Multiline = true, Height = 44, Width = 700, ScrollBars = ScrollBars.Vertical };
-    readonly Label t2iNegativeNote = new() { AutoSize = true };
-    readonly LoraEditor t2iLoras = new() { Width = 700 };
+    readonly PromptBox t2iPromptBox = new("t2iPrompt");
+    readonly TextBox t2iNegative = new() { Multiline = true, Anchor = AnchorStyles.Left | AnchorStyles.Right, ScrollBars = ScrollBars.Vertical };
+    readonly LoraEditor t2iLoras = new() { Anchor = AnchorStyles.Left | AnchorStyles.Right };
     readonly NumericUpDown t2iSteps = new() { Minimum = 1, Maximum = 200, Width = 70 };
     readonly NumericUpDown t2iCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
     readonly TextBox t2iSeed = new() { Width = 180 };
 
     // for both tabs: fast mode (the image changes a little)
-    readonly CheckBox fast = new() { AutoSize = true };
+    readonly CheckBox fast = new() { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 3, 24, 3) };
 
     // for both tabs: the precision of the weights, and what the last image was made with
     readonly ComboBox precision = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
@@ -119,13 +130,12 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly Label status = new() { AutoSize = true, Anchor = AnchorStyles.Left, MaximumSize = new Size(470, 0) };
     // the run line: progress, status, then Stop and Generate at the right end
     readonly TableLayoutPanel runRow = new() { Dock = DockStyle.Fill, ColumnCount = 4, AutoSize = true, Margin = new Padding(0) };
-    // the made images: rows that wrap at the width of the box (the newest at the end), in a framed box seen from the start
-    // that takes the rest of the window and scrolls up and down
+    // the made images: one below the other (the newest at the end), in a framed column at the right that goes from the top
+    // of the window to its bottom and scrolls up and down on its own
+    readonly Panel thumbsColumn = new() { Dock = DockStyle.Right, Width = WindowPlan.ColumnWidth, Padding = new Padding(0, 8, 8, 8) };
     readonly Panel thumbsBox = new() { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, BackColor = SystemColors.Window };
-    readonly FlowLayoutPanel thumbs = new() { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
+    readonly FlowLayoutPanel thumbs = new() { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = false, FlowDirection = FlowDirection.TopDown };
     readonly Label thumbsEmpty = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = SystemColors.GrayText };
-    int thumbsRow = -1;
-    const int MaxThumbs = 60;
     readonly ToolTip tips = new();
 
     // api tab
@@ -176,51 +186,220 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         {
         }
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(1000, 940);
-        MinimumSize = new Size(900, 600);
+        // the sizes in the code are for 96 DPI; PerformAutoScale makes them right for the DPI of the screen
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(WindowPlan.Width, 800);
         BuildLayout();
         NameControls();
+        ResumeLayout(false);
+        PerformAutoScale();
         WireEvents();
         LoadValues();
         ApplyTexts();
-        L.Changed += () => ApplyTexts();
+        L.Changed += () =>
+        {
+            ApplyTexts();
+            GrowToContent();
+        };
         engine.Exited += () => SafeInvoke(() =>
         {
             engineDetail = "";
             UpdateEngineInfo();
         });
-        Resize += (_, _) => FitLabels();
-        DpiChanged += (_, _) => FitLabels();
-        Load += (_, _) => FitLabels();
-        FitLabels();
+        Resize += (_, _) =>
+        {
+            if (WindowState != FormWindowState.Minimized)
+                Arrange(measure: false);
+        };
+        DpiChanged += (_, _) => SafeInvoke(() => BeginInvoke(() => Arrange(measure: true))); // after the window has scaled its parts
+        Load += (_, _) => OpenAtContent();
+        FitAll();
         loading = false;
     }
 
-    // wrap long labels at the window width (MaximumSize is not scaled with the DPI), then fit the tabs to them
-    void FitLabels()
+    // ================================================================ the size of the window
+
+    /// <summary>The part of the screen a window may take (the tests put another one here).</summary>
+    internal Func<Rectangle>? WorkingArea;
+
+    Rectangle Work() => WorkingArea?.Invoke() ?? Screen.FromControl(this).WorkingArea;
+
+    /// <summary>The window opens as high as its rows need, in the middle of the screen and never larger than it.</summary>
+    internal void OpenAtContent()
     {
-        var width = Math.Max(300, ClientSize.Width - LogicalToDeviceUnits(60));
-        foreach (var l in new[] { folderInfo, engineInfo, memNote, gpuInfo, ramInfo })
+        var work = Work();
+        MinimumSize = new Size(Math.Min(LogicalToDeviceUnits(WindowPlan.LeastWidth), work.Width), Math.Min(LogicalToDeviceUnits(WindowPlan.LeastHeight), work.Height));
+        // the lines wrap at the width of the window, so it takes its width before the rows are measured
+        Width = Math.Min(LogicalToDeviceUnits(WindowPlan.Width) + Frame.Width, work.Width);
+        Arrange(measure: true);
+        TakeSize(work);
+        Bounds = WindowPlan.Centre(Size, work);
+        opened = ClientSize;
+    }
+
+    /// <summary>What the window has around its inside.</summary>
+    Size Frame => Size - ClientSize;
+
+    Size Room(Rectangle work) => work.Size - Frame;
+
+    void TakeSize(Rectangle work)
+    {
+        Size = WindowPlan.Open(Room(work), LogicalToDeviceUnits(WindowPlan.Width), need, 2 * Font.Height) + Frame;
+        Arrange(measure: false);
+    }
+
+    /// <summary>More may have come into the rows (missing models, longer words): the window grows with them, unless the user
+    /// has given it a size. measure: see Arrange.</summary>
+    void GrowToContent(bool measure = true)
+    {
+        var asOpened = WindowState == FormWindowState.Normal && ClientSize == opened;
+        Arrange(measure);
+        if (!asOpened || need <= ClientSize.Height)
+            return;
+        var work = Work();
+        if (ClientSize.Height >= Room(work).Height)
+            return;
+        TakeSize(work);
+        Bounds = WindowPlan.Inside(Bounds, work);
+        opened = ClientSize;
+    }
+
+    /// <summary>Fits everything to the size of the window. When the rows do not fit its height with their usual spaces they
+    /// stand closer together, and only when that is not enough they scroll. measure: the rows may have changed while they
+    /// stood close, so they are measured with their usual spaces again.</summary>
+    void Arrange(bool measure)
+    {
+        if (arranging || root == null)
+            return;
+        arranging = true;
+        try
+        {
+            if (measure)
+                SetTight(false);
+            FitAll();
+            if (!tight)
+                need = RowsHeight();
+            if (WindowPlan.IsTight(ClientSize.Height, need) == tight)
+                return;
+            SetTight(!tight);
+            FitAll();
+            if (tight)
+                return;
+            // the usual spaces at another width than they were measured at
+            need = RowsHeight();
+            if (!WindowPlan.IsTight(ClientSize.Height, need))
+                return;
+            SetTight(true);
+            FitAll();
+        }
+        finally
+        {
+            arranging = false;
+        }
+    }
+
+    /// <summary>What a prompt box dragged higher adds is left out: for that the rows scroll.</summary>
+    int RowsHeight() => root!.GetRowHeights()[..^1].Sum() + root.Padding.Vertical - tabsDragged;
+
+    /// <summary>Takes most of the space above and below everything in the rows away, or gives it back, and puts the lines
+    /// about this PC two and two.</summary>
+    void SetTight(bool on)
+    {
+        if (tight == on)
+            return;
+        tight = on;
+        Padding Scaled(Padding p) => new(LogicalToDeviceUnits(p.Left), LogicalToDeviceUnits(p.Top), LogicalToDeviceUnits(p.Right), LogicalToDeviceUnits(p.Bottom));
+        Padding Logical(Padding p)
+        {
+            int L(int v) => (int)Math.Round(v * 96.0 / DeviceDpi);
+            return new(L(p.Left), L(p.Top), L(p.Right), L(p.Bottom));
+        }
+        SuspendLayout();
+        root!.SuspendLayout();
+        system.FlowDirection = on ? FlowDirection.LeftToRight : FlowDirection.TopDown;
+        system.WrapContents = on;
+        if (on)
+        {
+            void Add(Control parent)
+            {
+                foreach (Control c in parent.Controls)
+                {
+                    usualSpaces[c] = (Logical(c.Margin), Logical(c.Padding));
+                    if (c is TableLayoutPanel or FlowLayoutPanel or GroupBox or TabControl or TabPage)
+                        Add(c);
+                }
+            }
+            Add(root);
+            foreach (var (c, (m, p)) in usualSpaces)
+            {
+                // a caption keeps a little more above it, to stay in line with the box beside it
+                c.Margin = Scaled(new Padding(m.Left, m.Top > 5 ? 3 : Math.Min(m.Top, 1), m.Right, Math.Min(m.Bottom, 1)));
+                if (c is TableLayoutPanel or FlowLayoutPanel or GroupBox)
+                    c.Padding = Scaled(new Padding(p.Left, Math.Min(p.Top, 1), p.Right, Math.Min(p.Bottom, 1)));
+            }
+        }
+        else
+        {
+            foreach (var (c, (m, p)) in usualSpaces)
+            {
+                c.Margin = Scaled(m);
+                c.Padding = Scaled(p);
+            }
+            usualSpaces.Clear();
+        }
+        root.ResumeLayout(false);
+        ResumeLayout(true);
+        root.PerformLayout();
+    }
+
+    /// <summary>Wraps the long labels at the width they have (MaximumSize is not scaled with the DPI), then fits the heights.</summary>
+    void FitAll()
+    {
+        thumbsColumn.Width = WindowPlan.Column(ClientSize.Width, LogicalToDeviceUnits(WindowPlan.LeastColumn), LogicalToDeviceUnits(WindowPlan.MostColumn));
+        var width = Math.Max(300, ClientSize.Width - thumbsColumn.Width - LogicalToDeviceUnits(60));
+        foreach (var l in new[] { folderInfo, weightsNote, engineInfo, gpuInfo, ramInfo })
             l.MaximumSize = new Size(width, 0);
-        updateBar.FitNote(width);
+        updateBar.FitWidth(width);
+        // without it the lines side by side are not given the height of a second line
+        system.MaximumSize = tight ? new Size(width, 0) : Size.Empty;
         var inTab = Math.Max(300, width - LogicalToDeviceUnits(40));
         foreach (var l in new[] { apiIntro, apiHelp, apiState })
             l.MaximumSize = new Size(inTab, 0);
-        // as wide as the box above them
-        foreach (var (note, box) in new[] { (editNegativeNote, editNegative), (t2iNegativeNote, t2iNegative) })
-            note.MaximumSize = new Size(box.Width, 0);
         progress.Width = LogicalToDeviceUnits(240);
         FitStatus();
-        FitThumbs();
+        FitBoxes();
         FitTabs();
+        FitThumbs();
+        // after the rows got lower the empty last row keeps the old height, and the scroll bar with it: start it anew
+        if (root!.VerticalScroll.Visible && RowsHeight() + tabsDragged <= root.Height)
+        {
+            layingOut = true;
+            root.AutoScroll = false;
+            root.AutoScroll = true;
+            layingOut = false;
+        }
+    }
+
+    /// <summary>The boxes of both tabs: as high as their lines and rows are.</summary>
+    void FitBoxes()
+    {
+        editPromptBox.Fit();
+        t2iPromptBox.Fit();
+        foreach (var n in new[] { editNegative, t2iNegative })
+            n.Height = PromptBox.HeightOf(n, WindowPlan.NegativeLines);
+        // a tab that has not been opened has no list to measure: the two look the same
+        var rows = t2iLoras.Measure() ?? editLoras.Measure() ?? t2iLoras.Guess();
+        editLoras.Fit(rows);
+        t2iLoras.Fit(rows);
     }
 
     /// <summary>The status sits between the progress bar and the buttons: it wraps before it reaches Stop, so a long
     /// text never runs under the buttons (called when the window, the DPI or the button words change).</summary>
     void FitStatus()
     {
-        var row = runRow.Width > 0 ? runRow.Width : ClientSize.Width - LogicalToDeviceUnits(16);
+        var row = runRow.Width > 0 ? runRow.Width : ClientSize.Width - thumbsColumn.Width - LogicalToDeviceUnits(16);
         var others = progress.Width + progress.Margin.Horizontal + stop.Width + stop.Margin.Horizontal
             + generate.Width + generate.Margin.Horizontal + status.Margin.Horizontal + LogicalToDeviceUnits(4);
         var width = Math.Max(LogicalToDeviceUnits(80), row - others);
@@ -231,53 +410,30 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     // the thumbnail size of the last FitThumbs (it changes with the window width and the DPI)
     int thumbSize;
 
-    int ThumbSize => thumbSize > 0 ? thumbSize : LogicalToDeviceUnits(ThumbGrid.Target);
+    bool fitQueued;
 
-    bool thumbFitQueued;
-
-    /// <summary>FitThumbs after the window has laid out the other rows (their heights decide the image row's).</summary>
-    void QueueFitThumbs()
+    /// <summary>GrowToContent after the window has laid out its rows.</summary>
+    void QueueFit()
     {
-        if (thumbFitQueued || closed || IsDisposed || !IsHandleCreated)
+        if (fitQueued || closed || IsDisposed || !IsHandleCreated)
             return;
-        thumbFitQueued = true;
+        fitQueued = true;
         BeginInvoke(() =>
         {
-            thumbFitQueued = false;
-            if (!closed && !IsDisposed)
-                FitThumbs();
+            fitQueued = false;
+            if (!closed && !IsDisposed && WindowState != FormWindowState.Minimized)
+                GrowToContent(measure: false);
         });
     }
 
-    /// <summary>The image row takes the rest of the window below the other rows (at least one row of thumbnails; below
-    /// that the window scrolls). In it, the thumbnails wrap: as many columns of about 136 (scaled with the DPI) as fit,
-    /// and the width is shared out among them so the rows end at the right edge. When the rows do not fit, the box
-    /// scrolls up and down, never sideways. Called when the window, the DPI, the other rows or the images change.</summary>
+    /// <summary>The thumbnails are as wide as the column and stand one below the other. When they do not fit, the column
+    /// scrolls up and down, never sideways. Called when the window, the DPI or the images change.</summary>
     void FitThumbs()
     {
-        if (root == null || thumbsRow < 0)
-            return;
-        var target = LogicalToDeviceUnits(ThumbGrid.Target);
         var margin = LogicalToDeviceUnits(3);
-        var border = thumbsBox.Height - thumbsBox.ClientSize.Height;
-
-        // the row: what the other rows leave of the window
-        var heights = root.GetRowHeights();
-        if (thumbsRow < heights.Length)
-        {
-            var others = heights.Sum() - heights[thumbsRow];
-            // one row of thumbnails at the least (there is no sideways scroll bar any more)
-            var min = target + 2 * margin + border + thumbsBox.Margin.Vertical;
-            var height = ThumbGrid.RowHeight(root.ClientSize.Height, root.Padding.Vertical, others, min);
-            var style = root.RowStyles[thumbsRow];
-            if (Math.Abs(style.Height - height) >= 1)
-                style.Height = height;
-        }
-
-        // the thumbnails: the box's inside (it does not change with the scroll bar, so the layout does not flicker)
+        // the box's inside (it does not change with the scroll bar, so the layout does not flicker)
         var box = thumbsBox.ClientSize;
-        var grid = ThumbGrid.Fit(box.Width, box.Height, thumbs.Controls.Count, target, margin,
-            SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi));
+        var grid = ThumbColumn.Fit(box.Width, box.Height, thumbs.Controls.Count, margin, SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi));
         thumbSize = grid.Size;
         var cell = new Size(grid.Size, grid.Size);
         var cellMargin = new Padding(margin);
@@ -285,11 +441,11 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         var padding = new Padding(grid.PadLeft, 0, grid.PadRight, 0);
         if (thumbs.Padding != padding)
             thumbs.Padding = padding;
-        // the scroll bar is shown exactly when Fit decided so (also when the narrower rows would just fit)
+        // the scroll bar is shown exactly when Fit decided so (also when the narrower thumbnails would just fit)
         var minScroll = grid.Scroll ? new Size(0, Math.Max(grid.ContentHeight, box.Height + 1)) : Size.Empty;
         if (thumbs.AutoScrollMinSize != minScroll)
             thumbs.AutoScrollMinSize = minScroll;
-        var pixels = ThumbGrid.ImagePixels(grid.Size);
+        var pixels = ThumbColumn.ImagePixels(grid.Size);
         foreach (Control c in thumbs.Controls)
         {
             if (c.Size != cell)
@@ -322,17 +478,20 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     }
 
     /// <summary>Make the tabs as tall as the tallest page needs, so no page scrolls or is cut (the pages do not
-    /// scroll; the window does). Called when the texts, the window size or the DPI change.</summary>
+    /// scroll; the rows of the window do). Called when the texts, the window size or the DPI change.</summary>
     void FitTabs()
     {
         if (root == null || tabsRow < 0)
             return;
         var inner = tabs.DisplayRectangle;
-        var need = 0;
+        var pages = new List<WindowPlan.Page>();
         foreach (TabPage p in tabs.TabPages)
             foreach (Control c in p.Controls)
-                need = Math.Max(need, c.GetPreferredSize(new Size(Math.Max(1, inner.Width - p.Padding.Horizontal), 0)).Height
-                    + c.Margin.Vertical + p.Padding.Vertical);
+                pages.Add(new WindowPlan.Page(
+                    c.GetPreferredSize(new Size(Math.Max(1, inner.Width - p.Padding.Horizontal), 0)).Height + c.Margin.Vertical + p.Padding.Vertical,
+                    p == editTab ? editPromptBox.Dragged : p == t2iTab ? t2iPromptBox.Dragged : 0));
+        var (need, dragged) = WindowPlan.Tabs(pages);
+        tabsDragged = dragged;
         var height = need + Math.Max(0, tabs.Height - inner.Height) + LogicalToDeviceUnits(2);
         var style = root.RowStyles[tabsRow];
         if (Math.Abs(style.Height - height) >= 1)
@@ -377,13 +536,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         return f;
     }
 
-    static FlowLayoutPanel Stack(params Control[] cs)
-    {
-        var f = Row(cs);
-        f.FlowDirection = FlowDirection.TopDown;
-        return f;
-    }
-
     static TableLayoutPanel Grid()
     {
         // the page does not scroll: the grid takes its whole height and FitTabs makes the tabs tall enough
@@ -403,9 +555,9 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
 
     void BuildLayout()
     {
-        // the window scrolls when it is too small; the tab pages do not
+        // the rows at the left scroll when the window is too low; the tab pages do not
         var r = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(8), AutoScroll = true };
-        // the column is the window's width (not the widest row's), so Generate stays at the right edge of what is seen
+        // the rows are as wide as their part of the window (not as the widest of them), so Generate stays at its right edge
         r.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root = r;
         Controls.Add(r);
@@ -436,9 +588,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
 
         // system
         var sys = Bind(new GroupBox { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(8, 4, 8, 4) }, "systemGroup");
-        var sysFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-        sysFlow.Controls.AddRange([gpuInfo, ramInfo, engineInfo, updateBar]);
-        sys.Controls.Add(sysFlow);
+        system.Controls.AddRange([gpuInfo, ramInfo, engineInfo, updateBar]);
+        sys.Controls.Add(system);
         Add(sys);
 
         // shared text encoder / VAE
@@ -447,18 +598,25 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         // tabs
         var e = Grid();
         AddRow(e, "model", editModel);
-        AddRow(e, "sourceImage", Row(sourcePath, Bind(sourceBrowse, "browse"), sourcePic));
+        AddRow(e, "sourceImage", Row(sourcePath, Bind(sourceBrowse, "browse")));
         AddRow(e, "longSide", Row(longSide, editSize));
-        AddRow(e, "prompt", editPrompt);
-        AddRow(e, "negativePrompt", Stack(editNegative, editNegativeNote));
+        AddRow(e, "prompt", editPromptBox);
+        AddRow(e, "negativePrompt", editNegative);
         AddRow(e, "lora", editLoras);
         AddRow(e, "steps", Row(editSteps, Bind(Caption(), "count"), editCount, Bind(Caption(), "seed"), editSeed));
+        // the source image stands beside the first three rows, so it does not make one of them higher
+        e.ColumnCount = 3;
+        e.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (var row = 3; row < e.RowCount; row++)
+            e.SetColumnSpan(e.GetControlFromPosition(1, row)!, 2);
+        e.Controls.Add(sourcePic, 2, 0);
+        e.SetRowSpan(sourcePic, 3);
         editTab.Controls.Add(e);
         var t = Grid();
         AddRow(t, "model", t2iModel);
         AddRow(t, "size", Row(Bind(Caption(), "aspect"), aspect, t2iSize));
-        AddRow(t, "prompt", t2iPrompt);
-        AddRow(t, "negativePrompt", Stack(t2iNegative, t2iNegativeNote));
+        AddRow(t, "prompt", t2iPromptBox);
+        AddRow(t, "negativePrompt", t2iNegative);
         AddRow(t, "lora", t2iLoras);
         AddRow(t, "steps", Row(t2iSteps, Bind(Caption(), "count"), t2iCount, Bind(Caption(), "seed"), t2iSeed));
         t2iTab.Controls.Add(t);
@@ -486,10 +644,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         Add(tabs, SizeType.Absolute, 380);
         tabsRow = r.RowCount - 1;
         tabs.SizeChanged += (_, _) => FitTabs();
-        Add(Bind(fast, "fast"));
-        Add(Row(Bind(Caption(), "precision"), precision));
+        Add(Row(Bind(fast, "fast"), Bind(Caption(), "precision"), precision));
         Add(weightsNote);
-        Add(memNote);
 
         // output + generate
         var outRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, AutoSize = true };
@@ -520,17 +676,24 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             c.SizeChanged += (_, _) => FitStatus();
         Add(runRow);
 
-        // the made images: the last row takes the rest of the window (FitThumbs sets its height from the other rows,
-        // which keep the height of what is in them); the hint shows until the first image comes (only one of the two
-        // is shown, so the hint never hides behind the rows)
+        // a last row without anything in it takes what is left when the window is higher than its rows
+        r.RowCount++;
+        r.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        // a row grew or shrank (a wrapped line, a new one, the tabs, the status)
+        r.Layout += (_, _) =>
+        {
+            if (!layingOut)
+                QueueFit();
+        };
+
+        // the made images, in their own column; the hint shows until the first image comes (only one of the two is shown,
+        // so the hint never hides behind them)
         thumbs.Visible = false;
         thumbsBox.Controls.Add(thumbs);
         thumbsBox.Controls.Add(Bind(thumbsEmpty, "thumbsEmpty"));
-        Add(thumbsBox, SizeType.Absolute, 170);
-        thumbsRow = r.RowCount - 1;
-        // another row grew or shrank (a wrapped line, the tabs, the status): give the image row what is left
-        r.Layout += (_, _) => QueueFitThumbs();
-        thumbsBox.SizeChanged += (_, _) => QueueFitThumbs();
+        thumbsBox.SizeChanged += (_, _) => QueueFit();
+        thumbsColumn.Controls.Add(thumbsBox);
+        Controls.Add(thumbsColumn);
     }
 
     /// <summary>Control.Name is the UI Automation id (used to drive the window in tests on Windows).</summary>
@@ -543,7 +706,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         gpuInfo.Name = "gpuInfo";
         ramInfo.Name = "ramInfo";
         engineInfo.Name = "engineInfo";
-        memNote.Name = "memNote";
         textEncoder.Name = "textEncoder";
         vae.Name = "vae";
         tabs.Name = "tabs";
@@ -555,9 +717,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         sourceBrowse.Name = "sourceBrowse";
         longSide.Name = "longSide";
         editSize.Name = "editSize";
-        editPrompt.Name = "editPrompt";
         editNegative.Name = "editNegative";
-        editNegativeNote.Name = "editNegativeNote";
         editLoras.Name = "editLoras";
         editSteps.Name = "editSteps";
         editCount.Name = "editCount";
@@ -565,9 +725,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         t2iModel.Name = "t2iModel";
         aspect.Name = "aspect";
         t2iSize.Name = "t2iSize";
-        t2iPrompt.Name = "t2iPrompt";
         t2iNegative.Name = "t2iNegative";
-        t2iNegativeNote.Name = "t2iNegativeNote";
         t2iLoras.Name = "t2iLoras";
         t2iSteps.Name = "t2iSteps";
         t2iCount.Name = "t2iCount";
@@ -585,6 +743,9 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         thumbs.Name = "thumbs";
         thumbsBox.Name = "thumbsBox";
         thumbsEmpty.Name = "thumbsEmpty";
+        sourcePic.Name = "sourcePic";
+        system.Name = "system";
+        thumbsColumn.Name = "thumbsColumn";
         apiIntro.Name = "apiIntro";
         apiOn.Name = "apiOn";
         apiPort.Name = "apiPort";
@@ -641,16 +802,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             stop.Enabled = false;
             SetStatus("statusStopping");
         };
-        fast.CheckedChanged += (_, _) =>
-        {
-            SaveSettings();
-            UpdateMemNote();
-        };
-        precision.SelectedIndexChanged += (_, _) =>
-        {
-            SaveSettings();
-            UpdateMemNote();
-        };
+        fast.CheckedChanged += (_, _) => SaveSettings();
+        precision.SelectedIndexChanged += (_, _) => SaveSettings();
         tabs.SelectedIndexChanged += (_, _) =>
         {
             if (tabs.SelectedTab == apiTab)
@@ -659,29 +812,19 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             s.Tab = editMode ? "edit" : "t2i";
             FillShared();
             UpdateModelEnablement();
-            UpdateMemNote();
         };
         editModel.SelectedIndexChanged += (_, _) => ModelChanged(edit: true);
         t2iModel.SelectedIndexChanged += (_, _) => ModelChanged(edit: false);
         foreach (var c in new[] { textEncoder, vae })
             c.SelectedIndexChanged += (_, _) =>
             {
-                if (fillingShared)
-                    return;
-                KeepShared();
-                UpdateMemNote();
+                if (!fillingShared)
+                    KeepShared();
             };
-        foreach (var edit in new[] { false, true })
-        {
-            var tab = edit;
-            LorasOf(tab).Changed += () =>
-            {
-                UpdateMemNote();
-                UpdateNegativeNote(tab); // a Lightning LoRA changes the CFG
-            };
-            NegativeOf(tab).TextChanged += (_, _) => UpdateNegativeNote(tab);
-            StepsOf(tab).ValueChanged += (_, _) => UpdateNegativeNote(tab); // so do few steps with 2.1
-        }
+        foreach (var p in new[] { editPromptBox, t2iPromptBox })
+            p.HeightDragged += FitTabs;
+        foreach (var l in new[] { editLoras, t2iLoras })
+            l.ListReady += QueueFit;
         longSide.SelectedIndexChanged += (_, _) => UpdateEditSize();
         aspect.SelectedIndexChanged += (_, _) =>
         {
@@ -743,8 +886,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         language.SelectedIndex = Math.Max(0, Array.IndexOf(Localizer.Languages, L.Language));
         modelFolder.Text = s.ModelFolder;
         outputFolder.Text = s.OutputFolder;
-        editPrompt.Text = s.Edit.Prompt;
-        t2iPrompt.Text = s.T2I.Prompt;
+        editPromptBox.Box.Text = s.Edit.Prompt;
+        t2iPromptBox.Box.Text = s.T2I.Prompt;
         editNegative.Text = s.Edit.NegativePrompt;
         t2iNegative.Text = s.T2I.NegativePrompt;
         foreach (var edit in new[] { false, true })
@@ -781,8 +924,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         s.Edit.Model = (editModel.SelectedItem as ModelFile)?.Name ?? s.Edit.Model;
         s.T2I.Model = (t2iModel.SelectedItem as ModelFile)?.Name ?? s.T2I.Model;
         KeepShared();
-        s.Edit.Prompt = editPrompt.Text;
-        s.T2I.Prompt = t2iPrompt.Text;
+        s.Edit.Prompt = editPromptBox.Box.Text;
+        s.T2I.Prompt = t2iPromptBox.Box.Text;
         s.Edit.NegativePrompt = editNegative.Text;
         s.T2I.NegativePrompt = t2iNegative.Text;
         KeepTab(edit: true);
@@ -907,9 +1050,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         UpdateHardwareInfo();
         UpdateEngineInfo();
         updateBar.ShowState();
-        UpdateMemNote();
-        UpdateNegativeNote(edit: true);
-        UpdateNegativeNote(edit: false);
         UpdateApiTexts();
         RenderStatus();
         RetipThumbs();
@@ -967,10 +1107,9 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         }
         gpuInfo.Text = gpu == null
             ? T("gpuNone")
-            : T("gpuInfo", gpu.Name, MemoryPlan.NominalGB(vramGiB), vramLimit, Sizes.RecommendedLongSide(maxPixels),
-                Sizes.RecommendedT2I("1:1", maxPixels));
+            : T("gpuInfo", gpu.Name, MemoryPlan.NominalGB(vramGiB), vramLimit, Sizes.RecommendedLongSide(maxPixels));
         gpuInfo.ForeColor = gpu == null ? Color.Firebrick : SystemColors.ControlText;
-        ramInfo.Text = T("ramInfo", ramInstalled, ramLimit, F1(ramPlan?.AvailableGiB ?? 0), F1(MemoryPlan.OutsideLimitGiB));
+        ramInfo.Text = T("ramInfo", ramInstalled, ramLimit);
     }
 
     void UpdateEngineInfo()
@@ -1030,7 +1169,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         scan = result;
         FillModelCombos();
         UpdateFolderInfo();
-        UpdateMemNote();
+        GrowToContent();
         if (restartEngine && engine.Owns && !string.Equals(engine.ModelRoot, scan.Root, StringComparison.OrdinalIgnoreCase))
         {
             if (runCts != null || generator.Busy)
@@ -1117,33 +1256,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         ShowTab(edit);
         FillShared();
         UpdateModelEnablement();
-        UpdateMemNote();
-        UpdateNegativeNote(edit);
-    }
-
-    /// <summary>The line under the negative prompt: what an empty box does, and what a written one costs with the model and
-    /// the LoRAs of the tab. It is always there, so the window does not move at the first letter.</summary>
-    void UpdateNegativeNote(bool edit)
-    {
-        var note = edit ? editNegativeNote : t2iNegativeNote;
-        if (ModelOf(edit) is not { } model)
-        {
-            note.Text = T("negativeEmpty");
-            note.ForeColor = SystemColors.GrayText;
-            return;
-        }
-        var r = new GenerationRequest
-        {
-            Mode = edit ? Mode.Edit : Mode.T2I, Model = model.Name, ModelIsCheckpoint = model.IsCheckpoint, Runtime = model.Runtime,
-            Loras = LorasOf(edit).Value, Steps = (int)StepsOf(edit).Value, NegativePrompt = NegativeOf(edit).Text,
-        };
-        var written = WorkflowBuilder.HasNegative(r);
-        var slower = WorkflowBuilder.NegativeRaisesCfg(r);
-        note.Text = slower
-            ? T(written ? "negativeSlower" : "negativeEmptySlower", WorkflowBuilder.NegativeCfg(r).ToString("0.#", CultureInfo.InvariantCulture))
-              + (WorkflowBuilder.NegativeIsWeak(r) ? T("negativeWeak") : "")
-            : T(written ? "negativeSame" : "negativeEmpty");
-        note.ForeColor = written && slower ? Color.DarkOrange : SystemColors.GrayText;
     }
 
     void KeepShared()
@@ -1195,79 +1307,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         var aio = ModelOf(editMode) is { IsCheckpoint: true };
         textEncoder.Enabled = !aio;
         vae.Enabled = !aio;
-    }
-
-    (long Model, long Lora, long Step) SelectedBytes() => SelectedBytes(editMode);
-
-    (long Model, long Lora, long Step) SelectedBytes(bool edit)
-    {
-        var model = (edit ? editModel : t2iModel).SelectedItem as ModelFile;
-        long modelBytes = 0;
-        if (model != null)
-        {
-            modelBytes = ModelScanner.LoadedBytes(model, fast.Checked);
-            if (!model.IsCheckpoint)
-                modelBytes += ((textEncoder.SelectedItem as ModelFile)?.Bytes ?? 0) + ((vae.SelectedItem as ModelFile)?.Bytes ?? 0);
-        }
-        var loraBytes = (edit ? editLoras : t2iLoras).Value.Sum(l => scan.Find(ModelKind.Lora, l.Name)?.Bytes ?? 0);
-        return (modelBytes, loraBytes, model == null ? 0 : ModelScanner.StepBytes(model, fast.Checked));
-    }
-
-    void UpdateMemNote()
-    {
-        if (!hardwareKnown)
-        {
-            memNote.Text = "";
-            return;
-        }
-        var (modelBytes, loraBytes, stepBytes) = SelectedBytes();
-        if (modelBytes == 0)
-        {
-            memNote.Text = "";
-            return;
-        }
-        var chosen = ChosenPrecision;
-        var held = "";
-        RamCheck c;
-        if (ModelOf(editMode) is not { } model)
-            c = MemoryPlan.CheckRam(modelBytes, loraBytes, ramLimit, stepBytes);
-        else if (chosen == Precisions.Auto)
-        {
-            c = MemoryPlan.CheckRam(modelBytes, loraBytes, ramLimit, stepBytes);
-            var small = ModelScanner.HeldStep(model, fast.Checked, "8bit").Bytes;
-            if (MemoryPlan.Holds8Bit(stepBytes, small, ramLimit, model.Runtime))
-            {
-                memNote.Text = T("ramAuto8Bit", F1(c.StepGiB), c.LimitGiB, F1((small + loraBytes) / MemoryPlan.GiB));
-                memNote.ForeColor = Color.DarkOrange;
-                return;
-            }
-        }
-        else
-        {
-            // the estimate counts the weights in the precision they will be held in
-            var (bytes, bits) = ModelScanner.HeldStep(model, fast.Checked, chosen);
-            c = MemoryPlan.CheckRam(modelBytes - stepBytes + bytes, loraBytes, ramLimit, bytes);
-            if (bits < Precisions.Bits(chosen) || (bits < 16 && bytes == stepBytes))
-                held = T("ramFileBits", bits) + " ";
-            else if (bits < 16)
-                held = T("ramPacked", bits, F1(bytes / MemoryPlan.GiB), F1(stepBytes / MemoryPlan.GiB)) + " ";
-        }
-        if (c.IsShort)
-        {
-            memNote.Text = held + T("ramShort", F1(c.ShortGiB), F1(c.StepGiB), c.LimitGiB, Math.Ceiling(c.ExtraSecondsPerStep).ToString(CultureInfo.InvariantCulture),
-                MemoryPlan.DiskReadGBps.ToString(CultureInfo.InvariantCulture), c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
-            memNote.ForeColor = Color.DarkOrange;
-        }
-        else if (c.TakesTurns)
-        {
-            memNote.Text = held + T("ramTurns", F1(c.WeightsGiB), F1(c.StepGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
-            memNote.ForeColor = SystemColors.GrayText;
-        }
-        else
-        {
-            memNote.Text = held + T("ramOk", F1(c.WeightsGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
-            memNote.ForeColor = SystemColors.GrayText;
-        }
     }
 
     /// <summary>The precision sd-server held the weights of the last image in, and why.</summary>
@@ -1346,7 +1385,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         FillT2ISizes(keep: true);
         loading = false;
         UpdateHardwareInfo();
-        UpdateMemNote();
+        GrowToContent();
 
         if (s.ApiEnabled)
             await ApplyApiAsync();
@@ -1421,7 +1460,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         MeasureRam();
         vramLimit = MemoryPlan.VramLimitGiB(vramGiB, runtime);
         UpdateHardwareInfo();
-        UpdateMemNote();
         engine.AddLog(string.Create(CultureInfo.InvariantCulture,
             $"[ArQ UI] free RAM {ramPlan!.AvailableGiB:0.0} GiB -> --max-ram {ramLimit}"));
         var preloadFile = WritePreload(preload);
@@ -1499,7 +1537,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         var checkpoint = model.IsCheckpoint;
         if (!checkpoint && (te == null || v == null))
             throw new UserError(T("errNoModel", KindName(te == null ? ModelKind.TextEncoder : ModelKind.Vae, model.Runtime)));
-        var prompt = (edit ? editPrompt : t2iPrompt).Text.Trim();
+        var prompt = (edit ? editPromptBox : t2iPromptBox).Box.Text.Trim();
         if (prompt.Length == 0)
             throw new UserError(T("errNoPrompt"));
         ImageSize size;
@@ -1649,18 +1687,18 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             lastPick = img.Weights;
             UpdateWeightsNote();
         }
-        var pic = new PictureBox { Width = ThumbSize, Height = ThumbSize, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, Cursor = Cursors.Hand, Margin = new Padding(LogicalToDeviceUnits(3)) };
-        SetThumbImage(pic, img, ThumbGrid.ImagePixels(ThumbSize));
+        var pic = new PictureBox { Width = thumbSize, Height = thumbSize, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, Cursor = Cursors.Hand, Margin = new Padding(LogicalToDeviceUnits(3)) };
+        SetThumbImage(pic, img, ThumbColumn.ImagePixels(thumbSize));
         pic.Tag = img;
         tips.SetToolTip(pic, ThumbTip(img));
         pic.Click += (_, _) => ShowImage(img);
         // the first image takes the place of the hint
         thumbsEmpty.Visible = false;
         thumbs.Visible = true;
-        // the newest at the end (the bottom row); past MaxThumbs the oldest (the first) goes
+        // the newest at the end (the bottom); past ThumbColumn.MaxImages the oldest (the first) goes
         thumbs.SuspendLayout();
         thumbs.Controls.Add(pic);
-        while (thumbs.Controls.Count > MaxThumbs)
+        while (thumbs.Controls.Count > ThumbColumn.MaxImages)
         {
             var oldest = thumbs.Controls[0];
             thumbs.Controls.Remove(oldest);
@@ -1670,7 +1708,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             oldest.Dispose();
         }
         thumbs.ResumeLayout(true);
-        // one more image may add a row and the scroll bar: lay the rows out again, then scroll down to the new one
+        // one more image may bring the scroll bar: lay them out again, then scroll down to the new one
         FitThumbs();
         thumbs.PerformLayout();
         thumbs.ScrollControlIntoView(pic);

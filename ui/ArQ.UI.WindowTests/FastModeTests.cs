@@ -53,6 +53,22 @@ public class FastModeTests
         Assert.Equal(expected, Precisions.All[Find<ComboBox>(main, "precision").SelectedIndex]);
     });
 
+    [Theory]
+    [InlineData("ja")]
+    [InlineData("en")]
+    public void BothAreOnOneLine(string language) => WithSettings(file =>
+    {
+        File.WriteAllText(file, $$"""{"language": "{{language}}"}""");
+        using var main = new MainForm(file) { WorkingArea = () => new Rectangle(0, 0, 4000, 3000) };
+        main.OpenAtContent();
+        main.Width = main.MinimumSize.Width;
+        var (box, list) = (Find<CheckBox>(main, "fast"), Find<ComboBox>(main, "precision"));
+        Assert.Same(box.Parent, list.Parent);
+        Assert.True(box.Right < list.Left);
+        Assert.InRange(box.Top + box.Height / 2, list.Top, list.Bottom);
+        Assert.True(list.Right <= list.Parent!.ClientSize.Width, $"{list.Bounds} in {list.Parent.ClientSize}");
+    });
+
     static T Find<T>(MainForm main, string name) where T : Control => (T)main.Controls.Find(name, true).Single();
 
     static void WithSettings(Action<string> test) => ImageViewerTests.OnWindowThread(() =>

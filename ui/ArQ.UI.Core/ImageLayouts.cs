@@ -143,56 +143,46 @@ public static class ViewerSteps
     }
 }
 
-/// <summary>The made images in the main window: rows of square thumbnails that wrap at the width of the box and
-/// fill it with no gap at the right, scrolling up and down (never sideways) when they do not fit.</summary>
-public static class ThumbGrid
+/// <summary>The made images in the main window: square thumbnails one below the other in the column at the right, as wide
+/// as the column. The column scrolls up and down when they do not fit, never sideways.</summary>
+public static class ThumbColumn
 {
-    /// <summary>The thumbnail size aimed at, in logical pixels (scaled with the DPI by the window).</summary>
-    public const int Target = 136;
+    /// <summary>The most images in the column. One more, and the oldest goes.</summary>
+    public const int MaxImages = 60;
+
+    /// <summary>The highest the images may be together, in device pixels: Windows does not place controls past 32767.</summary>
+    public const int MostHeight = 32000;
 
     /// <summary>The smallest size of the small copy made for a thumbnail.</summary>
     public const int MinImagePixels = 272;
 
-    /// <summary>One layout: Columns thumbnails of Size × Size per row, each with Margin on every side, PadLeft and
-    /// PadRight around the rows (the few pixels that do not divide by the columns), and whether the vertical scroll bar
-    /// is shown (then the rows are ScrollBar narrower).</summary>
-    public readonly record struct Layout(int Columns, int Size, int Margin, int PadLeft, int PadRight, bool Scroll, int Rows)
+    /// <summary>One layout: Count thumbnails of Size × Size, each with Margin on every side, PadLeft and PadRight beside them
+    /// (0 unless the column is wider than MostHeight lets them be), and whether the vertical scroll bar is shown.</summary>
+    public readonly record struct Layout(int Size, int Margin, int PadLeft, int PadRight, bool Scroll, int Count)
     {
-        /// <summary>The width the rows take, padding included.</summary>
-        public int Width => Columns * (Size + 2 * Margin) + PadLeft + PadRight;
+        /// <summary>The width the thumbnails take, padding included.</summary>
+        public int Width => Size + 2 * Margin + PadLeft + PadRight;
 
-        /// <summary>The height of all rows.</summary>
-        public int ContentHeight => Rows * (Size + 2 * Margin);
+        /// <summary>The height of all thumbnails.</summary>
+        public int ContentHeight => Count * (Size + 2 * Margin);
     }
 
-    /// <summary>The layout for count thumbnails in a box of width × height (inside the border). target is the aimed-at
-    /// size, margin the space on each side of a thumbnail and scrollBar the width of the vertical scroll bar (all in
-    /// device pixels). As many columns of target as fit; the width is then shared out so the rows end at the right
-    /// edge. The scroll bar is decided once from the full width, so showing it never makes it go away again (no
-    /// flicker): when it is needed, the rows are laid out in the width that is left.</summary>
-    public static Layout Fit(int width, int height, int count, int target, int margin, int scrollBar)
+    /// <summary>The layout for count thumbnails in a column of width × height (inside the border). margin is the space on each
+    /// side of a thumbnail and scrollBar the width of the vertical scroll bar (all in device pixels). The scroll bar is
+    /// decided once from the full width, so showing it never makes it go away again (no flicker): when it is needed, the
+    /// thumbnails take the width that is left.</summary>
+    public static Layout Fit(int width, int height, int count, int margin, int scrollBar)
     {
-        var full = Columns(width, count, target, margin, scroll: false);
-        if (count == 0 || full.ContentHeight <= height)
-            return full;
-        return Columns(Math.Max(1, width - scrollBar), count, target, margin, scroll: true);
+        var full = Column(width, count, margin, scroll: false);
+        return full.ContentHeight <= height ? full : Column(width - scrollBar, count, margin, scroll: true);
     }
 
-    static Layout Columns(int width, int count, int target, int margin, bool scroll)
+    static Layout Column(int width, int count, int margin, bool scroll)
     {
-        width = Math.Max(1, width);
-        var cell = Math.Max(1, target + 2 * margin);
-        var columns = Math.Max(1, width / cell);
-        var size = Math.Max(1, width / columns - 2 * margin);
-        var left = Math.Max(0, width - columns * (size + 2 * margin));
-        var rows = count == 0 ? 0 : (count + columns - 1) / columns;
-        return new Layout(columns, size, margin, left / 2, left - left / 2, scroll, rows);
+        var size = Math.Clamp(width - 2 * margin, 1, MostHeight / MaxImages - 2 * margin);
+        var left = Math.Max(0, width - size - 2 * margin);
+        return new Layout(size, margin, left / 2, left - left / 2, scroll, count);
     }
-
-    /// <summary>The height of the image row: the rest of the window below the other rows, but at least min (one row of
-    /// thumbnails; below that the window scrolls).</summary>
-    public static int RowHeight(int clientHeight, int padding, int otherRows, int min) =>
-        Math.Max(min, clientHeight - padding - otherRows);
 
     /// <summary>The long side of the small copy for a thumbnail of size: never smaller than the thumbnail (so a wide
     /// window does not blow up a small picture), rounded up to steps of 128 so it is not made again for every pixel

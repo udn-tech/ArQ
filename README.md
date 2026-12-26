@@ -90,12 +90,13 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
    Below the prompt there is a box for a **negative prompt**: what should not be in the picture. See [Negative prompt](#negative-prompt).
 4. Add LoRAs, set the steps, the number of images and the seed (empty for random), then click "Generate".
    Pictures are saved as PNG in the output folder.
+   They also stand in the column at the right side of the window, the newest at the bottom.
    Click a picture to see it larger; for an edit you can show the result only, the source and the result side by side,
    or both under a divider you drag. The left and right keys, or the round arrow that comes up when the mouse is near
    a side, go to the picture made before or after it. Photos taken upright on a phone or camera (EXIF orientation) are turned upright
    before they are sent to the engine.
    **Fast mode (the image changes a little)** is a check box under the tabs, off at first. See [Fast mode](#fast-mode).
-   **Weight precision** below it is 16-bit at first; 8-bit, 5-bit and 4-bit need less memory. See
+   **Weight precision** next to it is 16-bit at first; 8-bit, 5-bit and 4-bit need less memory. See
    [Weight precision](#weight-precision).
 5. Optional: on the **API and MCP** tab, open an HTTP API and an MCP server so that other apps and AI agents
    can make pictures while ArQ UI is open. Requests from other PCs need the key shown in the window.
@@ -127,7 +128,7 @@ Write what should not be in the picture as a list of words, such as `plants, lam
 the time are the same as without this feature.
 
 Some models run at CFG 1, where a negative prompt has no effect. For these, ArQ UI raises the CFG when you write one, and each step
-then computes both prompts, so it takes about twice as long. The line under the box says when this is so.
+then computes both prompts, so it takes about twice as long.
 
 | Model | CFG with the box empty | CFG with a negative prompt | One step |
 |---|---|---|---|
