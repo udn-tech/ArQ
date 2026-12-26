@@ -61,3 +61,13 @@ def test_fast_mode_adds_only_the_step_cache():
 def test_bad_size():
     with pytest.raises(ValueError):
         qwen_t2i.render_t2i_script(T2IParams(width=1000))
+
+
+@pytest.mark.parametrize("extra,mark", [
+    ({"auto_8bit": True}, "arq_auto8"), ({"precision": "auto"}, "arq_auto8"), ({"precision": "8bit"}, "arq_8bit"),
+    ({"precision": "5bit"}, "arq_5bit"), ({"precision": "4bit"}, "arq_4bit"),
+])
+def test_precision_adds_only_the_weight_type(extra, mark):
+    on, off = (qwen_t2i.render_t2i_script(T2IParams(**e)) for e in (extra, {"precision": "16bit"}))
+    assert on.count(f', wtype = "{mark}"') == 1 and on.replace(f', wtype = "{mark}"', "") == off
+    assert off == qwen_t2i.render_t2i_script(T2IParams())

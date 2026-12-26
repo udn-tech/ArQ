@@ -87,6 +87,7 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
    - **Edit**: choose a source picture, write what to change, and pick the long side (512–1536).
    Both tabs list Qwen-Image 2.1. When you change between 25xx and 2.1, the app stops its engine and starts the other one
    (one engine at a time).
+   Below the prompt there is a box for a **negative prompt**: what should not be in the picture. See [Negative prompt](#negative-prompt).
 4. Add LoRAs, set the steps, the number of images and the seed (empty for random), then click "Generate".
    Pictures are saved as PNG in the output folder.
    Click a picture to see it larger; for an edit you can show the result only, the source and the result side by side,
@@ -94,10 +95,75 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
    a side, go to the picture made before or after it. Photos taken upright on a phone or camera (EXIF orientation) are turned upright
    before they are sent to the engine.
    **Fast mode (the image changes a little)** is a check box under the tabs, off at first. See [Fast mode](#fast-mode).
+   **Weight precision** below it is 16-bit at first; 8-bit, 5-bit and 4-bit need less memory. See
+   [Weight precision](#weight-precision).
 5. Optional: on the **API and MCP** tab, open an HTTP API and an MCP server so that other apps and AI agents
    can make pictures while ArQ UI is open. Requests from other PCs need the key shown in the window.
 
 The window speaks English and Japanese. Settings are kept in `%LOCALAPPDATA%\ArQ-UI\settings.json`.
+
+### Update ArQ UI
+
+ArQ UI v1.10.0 and later can update itself. The version is shown under "This PC", next to **Check for updates**.
+
+1. Click **Check for updates**. ArQ UI asks GitHub for the newest release and says whether there is a newer version.
+   Nothing is downloaded yet.
+2. Click **Update**. ArQ UI downloads `ArQ-UI-v<version>-windows-x64.zip`, checks it against its `.sha256`, closes,
+   replaces its files and opens again. You can make images during the download, and cancel it. If images are still being
+   made when the download is ready, the update waits for them.
+
+- ArQ UI contacts GitHub only when you click one of these two buttons. There is no automatic check, and nothing about you or your PC is
+  added to the request.
+- Settings, images and files that are not in the zip stay where they are.
+- If the check or the download fails, or the sha256 does not match, nothing is changed and the window says why.
+  If a file cannot be replaced or the new version does not start, the files of the version before are put back and that version opens.
+- The folder of ArQ UI must be writable. While it updates, the new and the old files are in `.arq-update` in that folder; ArQ UI
+  deletes it afterwards.
+- Versions before v1.10.0 do not have these buttons: download the zip once by hand.
+
+## Negative prompt
+
+Write what should not be in the picture as a list of words, such as `plants, lamp` (not "no plants"). With the box empty, the picture and
+the time are the same as without this feature.
+
+Some models run at CFG 1, where a negative prompt has no effect. For these, ArQ UI raises the CFG when you write one, and each step
+then computes both prompts, so it takes about twice as long. The line under the box says when this is so.
+
+| Model | CFG with the box empty | CFG with a negative prompt | One step |
+|---|---|---|---|
+| Qwen-Image 2.1, 20 steps or more (25 at first) | 1 | 4 | about twice as long |
+| Qwen-Image 2.1, 12 to 19 steps | 1 | 2 | about twice as long |
+| Qwen-Image 2.1, fewer than 12 steps | 1 | 1.5 | about twice as long |
+| Qwen-Image 2.1 Turbo (the model or the LoRA) | 1 | 2 | about twice as long |
+| AIO | 1 | 2 | about twice as long |
+| 25xx with a Lightning LoRA | 1 | 2 | about twice as long |
+| 25xx without one | 4 | 4 | the same |
+
+Time for a whole edit with a negative prompt, no LoRA, 1024x1024. "First" is right after the server starts, with the weights read from
+the disk; "second" is the next one with only the seed changed:
+
+| Model | Runs on | Weights | First | Second |
+|---|---|---|---|---|
+| Qwen-Image 2.1, 25 steps, CFG 4 | ArQ on an Arc Pro B50 | BF16 | 141 s | 111 s |
+| | ComfyUI on an RTX 5080 | BF16 | 65 s | 38 s |
+| | ComfyUI on an RTX 5080 | GGUF Q8_0 | 71 s | 47 s |
+| Qwen-Image-Edit-2511, 20 steps, CFG 4 | ArQ on an Arc Pro B50 | BF16 | 246 s | 212 s |
+| | ComfyUI on an RTX 5080 | BF16 | 123 s | 83 s |
+| | ComfyUI on an RTX 5080 | GGUF Q4_K_M | 117 s | 92 s |
+
+A negative prompt lowers the chance that something appears; it does not rule it out. With some seeds a part of it stays.
+
+With few steps (AIO, Lightning, Turbo, and 2.1 below 20 steps) the effect is weaker: things get fewer, but some may stay. When something must be
+gone, use Qwen-Image 2.1 without Turbo at 20 steps or more, or a 25xx model without the Lightning LoRA.
+
+It works for text to image and for edits, and together with fast mode and every weight precision.
+
+| Where | How to use it |
+|---|---|
+| ArQ UI | the box under the prompt, one for each tab; it is remembered |
+| HTTP API and MCP of ArQ UI | `"negative_prompt": "plants, lamp"` in the request (left out: none) |
+| `POST /arq/v1/workflow` | write it in the workflow, with a CFG above 1, or send `"values": {"negative": "plants, lamp", "cfg": 4}` |
+| `qwen_edit.py` | `--negative "plants, lamp" --cfg 4` |
 
 ## Fast mode
 
@@ -126,6 +192,60 @@ composition with small differences in fine detail.
 | `POST /arq/v1/workflow` | `"options": {"fast": true}` |
 | `qwen_edit.py` | `--fast`, or `EditParams(fast=True)` / `Edit21Params(fast=True)` |
 
+## Weight precision
+
+BF16 models are large: a step of Qwen-Image-Edit-2511 uses 25 GB of weights, and one of Qwen-Image 2.1 uses 13 GB. When the free main
+memory cannot hold them, a part is read from the disk again at every step and the image takes much longer. ArQ can hold the
+weights smaller:
+
+| Precision | How the weights are held |
+|---|---|
+| Automatic (`auto`) | 16-bit while the free main memory is enough, 8-bit when it is not |
+| 16-bit (`16bit`), the default | as they are in the file |
+| 8-bit (`8bit`) | always 8-bit (Q8_0), about half the size of BF16 |
+| 5-bit (`5bit`) | always 5-bit (Q5_K), about 35% of the size of BF16 |
+| 4-bit (`4bit`) | always 4-bit (Q4_K), about 30% of the size of BF16 |
+
+Smaller weights are made while the model is loaded and widened to BF16 on the GPU right before they are multiplied. The model files
+are never changed. Weights are never made larger than in the file: a model that is 8-bit already (FP8, GGUF) stays 8-bit with
+"16-bit" and "8-bit". It works with or without fast mode.
+
+Measured on an Arc Pro B50 with enough free memory: an edit at 1 MP, CFG 1, no LoRA. "Weights" is what one step needs, "difference" is
+the average difference of the image from the 16-bit one with the same seed (of 255 levels):
+
+| Qwen-Image 2.1, 25 steps | Weights | One step | Whole image | Highest VRAM | Difference (2 prompts) |
+|---|---|---|---|---|---|
+| 16-bit | 13.3 GiB | 2.1 s | 55.6 s | 13.3 GiB | - |
+| 8-bit | 7.1 GiB | 2.3 s | 60.4 s | 10.4 GiB | 0.6, 1.2 |
+| 5-bit | 4.7 GiB | 2.2 s | 58.5 s | 7.9 GiB | 2.1, 4.9 |
+| 4-bit | 3.9 GiB | 2.2 s | 58.3 s | 7.1 GiB | 4.7, 7.1 |
+
+| Qwen-Image-Edit-2511, 20 steps | Weights | One step | Difference |
+|---|---|---|---|
+| 16-bit | 25.4 GiB | 5.2 s | - |
+| 8-bit | 13.5 GiB | 5.2 s | 1.0 |
+| 5-bit | 8.8 GiB | 5.0 s | 1.5 |
+| 4-bit | 7.2 GiB | 5.0 s | 1.9 |
+
+- Smaller weights are for saving memory, not for speed: with enough memory a step takes about the same time. The first image takes
+  longer, because the weights are converted while they are read (2511: 50 s with 16-bit, 57 s with 8-bit, 75 s with 5-bit or 4-bit, 3 steps).
+- When memory is short, smaller weights are much faster. With 13 GiB of main memory and 5 GiB of VRAM for weights, the second image of
+  2.1 (4 steps) took 75.5 s with 16-bit and 14.4 s with 8-bit; with 18 GiB and 14 GiB, 2511 (3 steps) took 28.6 s and 20.3 s.
+  16-bit fits from about 16 GiB (2.1) or 26 GiB (2511) of main memory for weights. VRAM hardly matters here.
+- Text to image changes more than an edit. With 4-bit, the words on a sign broke in one of seven test images; with 5-bit none did.
+- With a LoRA, 8-bit and smaller weights take longer per step (about 3.4 s for 2.1 and 8 to 9 s for 2511), because the LoRA is
+  multiplied separately so that rounding does not weaken it.
+
+| Where | How to choose |
+|---|---|
+| ArQ UI | the list "Weight precision"; it is remembered. The line below it says what the last image was made with, and why |
+| HTTP API and MCP of ArQ UI | `"precision": "4bit"` in the request (left out: the list decides). The answer has `weights` for each image |
+| `POST /arq/v1/workflow` | `"options": {"precision": "4bit"}`. The finished job has `result.weights` |
+| `qwen_edit.py` | `--precision 4bit`, or `EditParams(precision="4bit")` / `Edit21Params(precision="4bit")` |
+
+`auto_8bit`, the option of v1.7.0, still works: `true` is the same as `"precision": "auto"`.
+The engine log has a line that starts with `ArQ weights:`. "Main memory" here is `--max-ram`, or the free memory when that is less.
+
 ## Use the engine only
 
 Unzip `ArQ-v<version>-windows-x64-sycl.zip` and run these in that folder:
@@ -151,7 +271,8 @@ For Qwen-Image 2.1, use `start_server21.bat 7862 --max-ram 40 --max-vram "SYCL0=
   (`images`) and values to replace (`values`: `prompt`, `negative`, `seed`, `steps`, `cfg`, `denoise`).
   `sd-server` takes KSampler with `euler` or `euler_ancestral` and the `simple` or `beta` scheduler; anything it cannot run
   is refused with the names of the nodes.
-  `options` takes values a workflow does not have, such as `"fast": true` ([Fast mode](#fast-mode)).
+  `options` takes values a workflow does not have, such as `"fast": true` ([Fast mode](#fast-mode)) or
+  `"precision": "4bit"` ([Weight precision](#weight-precision)).
   It answers with a job to poll. Add `"dry_run": true` to check a workflow without using the GPU.
 - `sd-server` has no authentication. Keep it on `127.0.0.1`; do not open it to the network.
 

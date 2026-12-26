@@ -44,6 +44,9 @@ public sealed class EngineManager : IDisposable
     public string ModelRoot { get; private set; } = "";
     public bool Owns => process != null && ownPid != 0;
 
+    /// <summary>The sd-server this app started, while it has it.</summary>
+    public ProcessRef? OwnProcess => Owns ? new ProcessRef(ownPid, ownStart.ToUniversalTime()) : null;
+
     public event Action<string>? LogLine;
     public event Action? Exited;
 

@@ -302,6 +302,11 @@ def test_bad_models_are_rejected_by_name(exe, models, node, field, value, reason
     {"attention": "sdpa"},
     {"fast": "true"},
     {"fast": 1},
+    {"auto_8bit": "true"},
+    {"auto_8bit": 1},
+    {"precision": "3bit"},
+    {"precision": 8},
+    {"precision": "4bit", "auto_8bit": True},
     {"unknown": 1},
 ])
 def test_bad_options_are_rejected(exe, models, options):
@@ -369,3 +374,43 @@ def test_workflow_request_body():
     assert body == {"workflow": wf, "images": {"image": "iVBORw=="}, "values": {"seed": 3},
                     "options": {"vae_tile": 0}, "dry_run": True}
     assert qwen_edit.workflow_request(copy.deepcopy(wf)) == {"workflow": wf, "images": {}}
+
+
+@pytest.mark.parametrize("precision", ["auto", "8bit", "5bit", "4bit"])
+@pytest.mark.parametrize("name", [
+    "custom_qwen_image_i2i.json", "arq_qwen_image_2512_i2i.json", "arq_qwen_image_edit_2511_inpaint.json",
+])
+@pytest.mark.parametrize("extra", [{}, {"fast": True}, {"multi_gpu": "cfg", "device2": "SYCL1"}],
+                         ids=["plain", "fast", "two_gpus"])
+def test_precision_marks_every_load_of_the_model(exe, models, name, extra, precision):
+    """The jobs and --arq-preload, and nothing else in the script."""
+    values = {"seed": 1, **({"cfg": 4.0} if "multi_gpu" in extra else {})}
+    on = build(exe, models, load(name), values=values, options={**extra, "precision": precision})
+    off = build(exe, models, load(name), values=values, options={**extra, "precision": "16bit"})
+    assert (on["values"]["precision"], off["values"]["precision"]) == (precision, "16bit")
+    assert (on["values"]["auto_8bit"], off["values"]["auto_8bit"]) == (precision == "auto", False)
+    assert off["source"] == build(exe, models, load(name), values=values, options=extra or None)["source"]
+    mark = qwen_edit.weight_type("", precision)
+    for part in ("source", "preload"):
+        assert on[part].count(mark) == on[part].count("load_dit(") > 0
+        assert on[part].replace(mark, "") == off[part] and "wtype" not in off[part]
+    assert check_dgl.check(on["source"]) == []
+
+
+def test_auto_8bit_is_the_old_name_of_auto(exe, models):
+    wf = load("custom_qwen_image_i2i.json")
+    source = lambda **options: build(exe, models, wf, values={"seed": 1}, options=options)["source"]  # noqa: E731
+    assert source(auto_8bit=True) == source(precision="auto") == source(precision="auto", auto_8bit=True)
+    assert source(auto_8bit=False) == source() == source(precision="16bit", auto_8bit=False)
+    assert "arq_4bit" in source(precision="4bit", auto_8bit=False)
+
+
+@pytest.mark.parametrize("precision", qwen_edit.PRECISIONS)
+def test_precision_matches_the_client(exe, models, precision):
+    wf = load("custom_qwen_image_i2i.json")
+    p = qwen_edit.EditParams(
+        prompt="", negative=wf["138:130"]["inputs"]["prompt"], steps=8, cfg=1.0, seed=1, megapixels=1.0,
+        shift=3.0, eta=0.5, sampler="res4lyf_euler", cfg_norm=1.0, precision=precision,
+        model=f"{models}/StableDiffusion/Qwen-Rapid-AIO-example.safetensors")
+    res = build(exe, models, wf, values={"seed": 1, "steps": 8}, options={"precision": precision})
+    assert workflow_dgl.compare(res["source"], qwen_edit.render_script(p)) == []

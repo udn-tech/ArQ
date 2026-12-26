@@ -38,6 +38,12 @@ EXPECTED = {
     "edit_aio_lora.json": ("edit", [1024, 768], [("qwen_style_lora.safetensors", 0.7)], 8, 1.0, ["image"]),
     "edit_aio_v23.json": ("edit", [1024, 768], [("qwen_style_lora.safetensors", 0.7)], 4, 1.0, ["image"]),
     "edit_2511.json": ("edit", [768, 1024], [], 40, 4.0, ["image"]),
+    # with a negative prompt: the CFG goes up from 1 where it was 1
+    "edit_aio_negative.json": ("edit", [1024, 768], [], 8, 2.0, ["image"]),
+    "edit_aio_v23_negative.json": ("edit", [1024, 768], [], 4, 2.0, ["image"]),
+    "edit_2511_lightning_negative.json": (
+        "edit", [768, 1024], [("Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors", 1.0)], 4, 2.0, ["image"]),
+    "t2i_2512_negative.json": ("t2i", [1024, 1024], [], 20, 4.0, []),
     # what sd-server --arq-preload gets (WorkflowBuilder.PreloadBody); only the model names are used
     "preload_edit_aio.json": ("edit", [1024, 1024], [], 8, 1.0, ["image"]),
     "preload_edit_aio_v23.json": ("edit", [1024, 1024], [], 8, 1.0, ["image"]),
@@ -50,6 +56,8 @@ EXPECTED_21 = {
     "edit_21_turbo_lora.json": ("edit", [1024, 1024], [("qwen21-style.safetensors", 0.8)], 8, 1.0, ["image"]),
     "edit_21_merged.json": ("edit", [768, 1024], [], 25, 1.0, ["image"]),
     "t2i_21_gguf.json": ("t2i", [1152, 864], [], 25, 1.0, []),
+    "edit_21_negative.json": ("edit", [1024, 768], [], 25, 4.0, ["image"]),
+    "t2i_21_turbo_negative.json": ("t2i", [1024, 1024], [], 8, 2.0, []),
     "preload_21.json": ("edit", [1024, 1024], [], 8, 1.0, ["image"]),
 }
 TURBO_21 = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0]
@@ -220,6 +228,23 @@ def test_preload_21_loads_what_the_job_loads(exe21, models, name):
     job = _load_calls(res["source"])
     for fn, calls in _load_calls(res["preload"]).items():
         assert set(calls) == set(job[fn]), fn
+
+
+@pytest.mark.parametrize("name", sorted([*EXPECTED, *EXPECTED_21]))
+def test_the_negative_prompt_is_used_above_cfg_1(exe, exe21, models, name):
+    """What was written in the box is computed (and an edit gives it the source image too); at cfg 1 it is not."""
+    is21 = name in EXPECTED_21
+    wf = json.loads((ARQUI / name).read_text(encoding="utf-8"))
+    res = workflow_dgl.build(wf, [models], exe=exe21 if is21 else exe)
+    src, cfg = res["source"], (EXPECTED_21 if is21 else EXPECTED)[name][4]
+    used = "guided = cfg(pos, neg, scale = " in src if is21 else "use_negative = true" in src
+    assert used == (cfg != 1.0)
+    if "negative" in name:
+        assert used and res["strings"]["negative"] == "plants, lamp"
+        if name.startswith("edit"):
+            line = next(ln for ln in src.splitlines() if ln.strip().startswith("neg_cond = "))
+            assert "media = [" in line
+            assert len(re.findall(r"ref_latents = \[ref_latent1?\]", src)) == 2
 
 
 @pytest.mark.parametrize("name", ["edit_21.json", "t2i_2512.json"])

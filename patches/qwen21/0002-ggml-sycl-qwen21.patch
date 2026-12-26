@@ -27,10 +27,10 @@ index 8312a83..943e3ee 100644
  if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
 diff --git a/src/ggml-sycl/arq-fused.cpp b/src/ggml-sycl/arq-fused.cpp
 new file mode 100644
-index 0000000..8560ce3
+index 0000000..92daa74
 --- /dev/null
 +++ b/src/ggml-sycl/arq-fused.cpp
-@@ -0,0 +1,986 @@
+@@ -0,0 +1,996 @@
 +// ArQ: fused paths for the Qwen-Image 2.1 diffusion transformer on Intel GPUs (SYCL).
 +//
 +// ggml keeps activations in F32, so every element-wise op over a [4096 x tokens] activation costs a full read and write
@@ -69,6 +69,7 @@ index 0000000..8560ce3
 +#include "fattn.hpp"
 +#if GGML_SYCL_DNNL
 +#include "fattn-onednn.hpp"
++#include "packed.hpp"
 +#endif
 +
 +extern int g_ggml_sycl_enable_dnn;
@@ -187,7 +188,8 @@ index 0000000..8560ce3
 +
 +struct linear {
 +    static constexpr int MAX_POST = 3, MAX_PARTS = 16;
-+    const void *  w = nullptr;             // BF16 [N, K], contiguous
++    const void *  w = nullptr;             // BF16 [N, K], contiguous (or packed, see wtype)
++    ggml_type     wtype = GGML_TYPE_BF16;  // packed ones are widened to BF16 before the matmul (packed.hpp)
 +    int64_t       M = 0, N = 0, K = 0;
 +    int64_t       xpad = 0, opad = 0;      // unused values after each row of X and of dst
 +    ggml_type     dst = GGML_TYPE_F32;
@@ -274,11 +276,18 @@ index 0000000..8560ce3
 +    }
 +    ggml_sycl_pool_alloc<uint8_t> scratch(ctx.pool());
 +    void * const                  scratch_ptr = scratch_size > 0 ? scratch.alloc(scratch_size) : nullptr;
++    ggml_sycl_pool_alloc<bf16_t>  wide(ctx.pool());
++    const void *                  w = l.w;
++    if (l.wtype != GGML_TYPE_BF16) {
++        ggml_sycl_arq_packed_to_bf16(l.wtype, l.w, wide.alloc(l.N * l.K), l.N * l.K, stream);
++        w = wide.get();
++        ggml_sycl_op_stats_split(ctx, "packed->bf16");
++    }
 +    for (int p = 0; p < l.parts; ++p) {
 +        auto & e = *l.prim[p];
 +        std::unordered_map<int, dnnl::memory> args;
 +        args.insert({ DNNL_ARG_SRC, dnnl::memory(e.a_md, eng, (void *) (x + l.row0[p] * (l.K + l.xpad))) });
-+        args.insert({ DNNL_ARG_WEIGHTS, dnnl::memory(e.b_md, eng, const_cast<void *>(l.w)) });
++        args.insert({ DNNL_ARG_WEIGHTS, dnnl::memory(e.b_md, eng, const_cast<void *>(w)) });
 +        args.insert({ DNNL_ARG_DST, dnnl::memory(e.c_md, eng, (char *) dst + l.row0[p] * (l.N + l.opad) *
 +                                                                                ggml_type_size(l.dst)) });
 +        args.insert({ DNNL_ARG_SCRATCHPAD, dnnl::memory(e.scratch_md, eng, scratch_ptr) });
@@ -295,14 +304,14 @@ index 0000000..8560ce3
 +    }
 +}
 +
-+// Whether mm is a linear layer this file runs: a BF16 weight, F32 in and out, both contiguous
++// Whether mm is a linear layer this file runs: a BF16 weight (or a packed one), F32 in and out, both contiguous
 +bool linear_ok(ggml_backend_sycl_context & ctx, const ggml_tensor * mm) {
 +    if (!linear_on() || mm->op != GGML_OP_MUL_MAT || !g_ggml_sycl_enable_dnn) {
 +        return false;
 +    }
 +    const ggml_tensor * w = mm->src[0];
 +    const ggml_tensor * x = mm->src[1];
-+    return w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] > 1 &&
++    return (w->type == GGML_TYPE_BF16 || ggml_sycl_arq_packed_weight(w)) && ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[1] > 1 &&
 +           w->ne[0] > 1 && f32_full(x) && f32_full(mm) && ggml_nrows(mm) == ggml_nrows(x) &&
 +           ggml_get_op_params_i32(mm, 1) == 0 /* no hint for another kernel */ &&
 +           ggml_sycl_dnnl_has_optimized_gemm(ctx.device);
@@ -310,7 +319,8 @@ index 0000000..8560ce3
 +
 +linear linear_of(const ggml_tensor * mm) {
 +    linear l;
-+    l.w = mm->src[0]->data;
++    l.w     = mm->src[0]->data;
++    l.wtype = mm->src[0]->type;
 +    l.K = mm->src[0]->ne[0];
 +    l.N = mm->src[0]->ne[1];
 +    l.M = ggml_nrows(mm->src[1]);
@@ -588,7 +598,7 @@ index 0000000..8560ce3
 +    if (fused) {
 +        m.gate.N /= 2;
 +        m.up     = m.gate;
-+        m.up.w   = (const bf16_t *) m.gate.w + m.gate.N * m.gate.K;
++        m.up.w   = (const char *) m.gate.w + m.gate.N * ggml_row_size(m.gate.wtype, m.gate.K);
 +        m.up_out = (bf16_t *) (m.gate_out + m.gate.M * m.gate.N);
 +    } else {
 +        m.up     = linear_of(b);
@@ -3633,3 +3643,170 @@ index fb667ac..14af815 100644
  void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul);
  
  void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* scale_tensor);
+diff --git a/include/ggml.h b/include/ggml.h
+index 8c18924..a0ef324 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -495,8 +495,14 @@ extern "C" {
+         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
+         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
++        GGML_TENSOR_FLAG_ARQ_PACKED  = 1 << 20, // ArQ: ...is a weight held smaller than BF16, multiplied as BF16
+     };
+ 
++    // ArQ: what a weight with GGML_TENSOR_FLAG_ARQ_PACKED may be (ggml-sycl/arq-unpack.hpp reads these)
++    static inline bool ggml_arq_packed_type(enum ggml_type type) {
++        return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_0;
++    }
++
+     enum ggml_tri_type {
+         GGML_TRI_TYPE_UPPER_DIAG = 0,
+         GGML_TRI_TYPE_UPPER      = 1,
+diff --git a/src/ggml-sycl/arq-unpack.hpp b/src/ggml-sycl/arq-unpack.hpp
+new file mode 100644
+index 0000000..a4ef647
+--- /dev/null
++++ b/src/ggml-sycl/arq-unpack.hpp
+@@ -0,0 +1,84 @@
++// How to read the blocks of the packed weights (packed.hpp): eight neighbouring values at a time. The layouts are ggml's
++// (its block_q* structs). No SYCL here, so the tests run it on the CPU; `half` turns the two bytes of an F16 into a float.
++#pragma once
++
++#include <cstdint>
++
++namespace arq_unpack {
++// scale * int8
++struct Q8_0 {
++    static constexpr int VALUES = 32, BYTES = 34;
++    template <class Half> static void read8(const uint8_t * b, int g, float * out, Half half) {
++        const float    d = half(b);
++        const int8_t * q = (const int8_t *) (b + 2) + g * 8;
++        for (int k = 0; k < 8; ++k) {
++            out[k] = d * (float) q[k];
++        }
++    }
++};
++
++// scale * (0..15 - 8); the low halves of the bytes are values 0..15, the high halves 16..31
++struct Q4_0 {
++    static constexpr int VALUES = 32, BYTES = 18;
++    template <class Half> static void read8(const uint8_t * b, int g, float * out, Half half) {
++        const float     d     = half(b);
++        const uint8_t * q     = b + 2 + (g & 1) * 8;
++        const int       shift = (g >> 1) * 4;
++        for (int k = 0; k < 8; ++k) {
++            out[k] = d * (float) (((q[k] >> shift) & 15) - 8);
++        }
++    }
++};
++
++// The scale and the minimum (6 bits each, times those of the block) of the 32 values of part j, 0..7. Block: d, dmin (F16), 12 bytes.
++template <class Half> inline void scale_and_min(const uint8_t * b, int j, Half half, float & d, float & m) {
++    const uint8_t * s = b + 4;
++    const int       k = j & 3;
++    const int ls = j < 4 ? s[k] & 63 : (s[k + 8] & 15) | ((s[k] >> 6) << 4);
++    const int lm = j < 4 ? s[k + 4] & 63 : (s[k + 8] >> 4) | ((s[k + 4] >> 6) << 4);
++    d            = half(b) * (float) ls;
++    m            = half(b + 2) * (float) lm;
++}
++
++struct Q4_K {
++    static constexpr int VALUES = 256, BYTES = 144;
++    template <class Half> static void read8(const uint8_t * b, int g, float * out, Half half) {
++        const int j = g >> 2;
++        float     d, m;
++        scale_and_min(b, j, half, d, m);
++        const uint8_t * q = b + 16 + (j >> 1) * 32 + (g & 3) * 8;
++        for (int k = 0; k < 8; ++k) {
++            out[k] = d * (float) ((q[k] >> ((j & 1) * 4)) & 15) - m;
++        }
++    }
++};
++
++// Q4_K with a fifth bit for each value in the 32 bytes before the low ones
++struct Q5_K {
++    static constexpr int VALUES = 256, BYTES = 176;
++    template <class Half> static void read8(const uint8_t * b, int g, float * out, Half half) {
++        const int j = g >> 2;
++        float     d, m;
++        scale_and_min(b, j, half, d, m);
++        const uint8_t * h = b + 16 + (g & 3) * 8;
++        const uint8_t * q = b + 48 + (j >> 1) * 32 + (g & 3) * 8;
++        for (int k = 0; k < 8; ++k) {
++            out[k] = d * (float) (((q[k] >> ((j & 1) * 4)) & 15) | (((h[k] >> j) & 1) << 4)) - m;
++        }
++    }
++};
++
++// scale of the block * int8 of the 16 values * (0..63 - 32)
++struct Q6_K {
++    static constexpr int VALUES = 256, BYTES = 210;
++    template <class Half> static void read8(const uint8_t * b, int g, float * out, Half half) {
++        const int       part = g >> 4, row = (g >> 2) & 3;  // 128 values; 32 of them
++        const uint8_t * lo = b + part * 64 + (row & 1) * 32 + (g & 3) * 8;
++        const uint8_t * hi = b + 128 + part * 32 + (g & 3) * 8;
++        const float     d  = half(b + 208) * (float) ((const int8_t *) (b + 192))[g >> 1];
++        for (int k = 0; k < 8; ++k) {
++            out[k] = d * (float) ((((lo[k] >> ((row >> 1) * 4)) & 15) | (((hi[k] >> (row * 2)) & 3) << 4)) - 32);
++        }
++    }
++};
++}  // namespace arq_unpack
+diff --git a/src/ggml-sycl/packed.hpp b/src/ggml-sycl/packed.hpp
+new file mode 100644
+index 0000000..cba07e7
+--- /dev/null
++++ b/src/ggml-sycl/packed.hpp
+@@ -0,0 +1,52 @@
++// Weights that sd.cpp holds smaller than BF16 (ggml.h GGML_TENSOR_FLAG_ARQ_PACKED: Q8_0, Q6_K, Q5_K, Q4_K or Q4_0), widened to
++// BF16 on the device right before the matmul. Included by arq-fused.cpp.
++#pragma once
++
++#include <sycl/sycl.hpp>
++#include <cstdint>
++
++#include "arq-unpack.hpp"
++#include "common.hpp"
++
++// Only such weights: a quantized file the user picked keeps the kernels (and the images) it always had.
++static inline bool ggml_sycl_arq_packed_weight(const ggml_tensor * w) {
++    if ((w->flags & GGML_TENSOR_FLAG_ARQ_PACKED) == 0 || !ggml_arq_packed_type(w->type) || !ggml_is_contiguous(w)) {
++        return false;
++    }
++    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
++    return extra == nullptr || !extra->optimized_feature.reorder;
++}
++
++// n values (whole blocks) as BF16: the value in F32, then to the nearest BF16 (ties to even). 8 values per work item, like
++// the FP8 widening.
++template <class Block>
++static inline void ggml_sycl_arq_widen(const void * w, sycl::ext::oneapi::bfloat16 * y, int64_t n, sycl::queue * stream) {
++    const uint8_t * src = (const uint8_t *) w;
++    uint16_t *      dst = (uint16_t *) y;
++    stream->parallel_for(sycl::range<2>((size_t) (n / Block::VALUES), Block::VALUES / 8), [=](sycl::id<2> id) {
++#pragma clang fp contract(off)
++        float v[8];
++        Block::read8(src + id[0] * Block::BYTES, (int) id[1], v, [](const uint8_t * p) { return (float) *(const sycl::half *) p; });
++        sycl::vec<uint16_t, 8> out;
++        for (int k = 0; k < 8; ++k) {
++            const uint32_t u = sycl::bit_cast<uint32_t>(v[k]);
++            out[k]           = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++        }
++        *(sycl::vec<uint16_t, 8> *) (dst + id[0] * Block::VALUES + id[1] * 8) = out;
++    });
++}
++
++static inline void ggml_sycl_arq_packed_to_bf16(ggml_type type, const void * w, sycl::ext::oneapi::bfloat16 * y, int64_t n,
++                                                sycl::queue * stream) {
++    static_assert(sizeof(block_q8_0) == arq_unpack::Q8_0::BYTES && sizeof(block_q4_0) == arq_unpack::Q4_0::BYTES);
++    static_assert(sizeof(block_q6_K) == arq_unpack::Q6_K::BYTES && sizeof(block_q5_K) == arq_unpack::Q5_K::BYTES &&
++                  sizeof(block_q4_K) == arq_unpack::Q4_K::BYTES);
++    switch (type) {
++        case GGML_TYPE_Q8_0: return ggml_sycl_arq_widen<arq_unpack::Q8_0>(w, y, n, stream);
++        case GGML_TYPE_Q6_K: return ggml_sycl_arq_widen<arq_unpack::Q6_K>(w, y, n, stream);
++        case GGML_TYPE_Q5_K: return ggml_sycl_arq_widen<arq_unpack::Q5_K>(w, y, n, stream);
++        case GGML_TYPE_Q4_K: return ggml_sycl_arq_widen<arq_unpack::Q4_K>(w, y, n, stream);
++        case GGML_TYPE_Q4_0: return ggml_sycl_arq_widen<arq_unpack::Q4_0>(w, y, n, stream);
++        default: GGML_ABORT("not a packed weight");
++    }
++}

@@ -32,11 +32,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from qwen_edit import (  # noqa: E402
     MODEL_DIR,
     NEGATIVE_DEFAULT,
+    PRECISIONS,
     _num,
     _q,
     _request,
     fast_cache,
+    pick_precision,
     simple_sigmas,
+    weight_type,
 )
 
 MODELS = MODEL_DIR  # ARQ_MODEL_DIR (as in qwen_edit.py)
@@ -67,6 +70,8 @@ class T2IParams:
     vae_tile: int = 512
     save_path: str = ""               # for sd-cli: save the image to this path
     fast: bool = False                # fast mode: skip some steps (qwen_edit.fast_cache)
+    auto_8bit: bool = False           # the name of v1.7.0 for precision "auto"
+    precision: str = ""               # of the weights (qwen_edit.PRECISIONS)
 
 
 def render_t2i_script(p: T2IParams) -> str:
@@ -90,6 +95,7 @@ def render_t2i_script(p: T2IParams) -> str:
                   if p.vae_tile > 0 else "")
     sigmas = simple_sigmas(p.steps, p.shift)
     cache = fast_cache(len(sigmas) - 1, p.eta) if p.fast else ""
+    wtype = weight_type("", pick_precision(p.precision, p.auto_8bit))
     backend = _q(p.device)
     params_backend = _q(p.params_backend)
     return f"""# version: 0.0.0
@@ -110,7 +116,7 @@ var {{
 
 fn main({main_args}) {{
 {prompt_lines}    model = load_dit(model_path, family = "qwen_image", backend = {backend},
-                     params_backend = {params_backend}, attn_type = {_q(p.attention)})
+                     params_backend = {params_backend}, attn_type = {_q(p.attention)}{wtype})
     text = load_text_encoder(text_path, family = "qwen_image", backend = {backend}, params_backend = {params_backend})
     vae = load_vae(vae_path, family = "qwen_image", backend = {backend}, params_backend = {params_backend})
 
@@ -191,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--attention", default=d.attention, choices=["auto", "flash", "off"])
     ap.add_argument("--vae-tile", type=int, default=d.vae_tile)
     ap.add_argument("--fast", action="store_true", help="fast mode (as in qwen_edit.py)")
+    ap.add_argument("--precision", default="", choices=PRECISIONS, help="of the weights (as in qwen_edit.py)")
+    ap.add_argument("--auto-8bit", action="store_true", help="the same as --precision auto")
     ap.add_argument("--print-script", action="store_true")
     ap.add_argument("--save-path", default="", help="with --print-script: path to save the image to (for sd-cli)")
     ap.add_argument("--poll", type=float, default=1.0, help="seconds between status checks (shorter to time steps)")
@@ -198,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     p = T2IParams(prompt=a.prompt, negative=a.negative, steps=a.steps, cfg=a.cfg, seed=a.seed, width=a.width,
                   height=a.height, shift=a.shift, eta=a.eta, sampler=a.sampler, cfg_norm=a.cfg_norm, model=a.model,
                   text_encoder=a.text_encoder, vae=a.vae, device=a.device, params_backend=a.params_backend,
-                  attention=a.attention, vae_tile=a.vae_tile, save_path=a.save_path, fast=a.fast)
+                  attention=a.attention, vae_tile=a.vae_tile, save_path=a.save_path, fast=a.fast,
+                  precision=a.precision, auto_8bit=a.auto_8bit)
     if a.print_script:
         print(render_t2i_script(p))
         return 0

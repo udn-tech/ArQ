@@ -45,6 +45,21 @@ static class FakeModels
         f.Write(json);
     }
 
+    /// <summary>The same with a type and a shape for each tensor.</summary>
+    public static void Typed(string path, params (string Key, string Type, long[] Shape)[] tensors)
+    {
+        long at = 0;
+        var header = tensors.ToDictionary(t => t.Key, t => new
+        {
+            dtype = t.Type, shape = t.Shape,
+            data_offsets = new[] { at, at += t.Shape.Aggregate(1L, (a, b) => a * b) * (t.Type is "BF16" or "F16" ? 2 : t.Type == "F32" ? 4 : 1) },
+        });
+        var json = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(header));
+        using var f = File.Create(path);
+        f.Write(BitConverter.GetBytes((ulong)json.Length));
+        f.Write(json);
+    }
+
     /// <summary>The same with real shapes (the 2.1 files are told from them).</summary>
     public static void Shaped(string path, params (string Key, long[] Shape)[] tensors)
     {

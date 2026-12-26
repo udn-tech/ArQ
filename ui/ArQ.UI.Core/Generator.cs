@@ -8,6 +8,7 @@ public sealed record GeneratedImage(string Path, long Seed, int Width, int Heigh
 {
     public Mode Mode { get; init; } = Mode.T2I;
     public string Prompt { get; init; } = "";
+    public string NegativePrompt { get; init; } = "";
 
     /// <summary>The source of an edit: its file (empty when it came through the API) and its bytes (null for T2I).</summary>
     public string SourcePath { get; init; } = "";
@@ -16,6 +17,9 @@ public sealed record GeneratedImage(string Path, long Seed, int Width, int Heigh
 
     /// <summary>Made in fast mode.</summary>
     public bool Fast { get; init; }
+
+    /// <summary>The precision sd-server held the weights in, and why. Null when it did not say.</summary>
+    public WeightsPick? Weights { get; init; }
 
     /// <summary>How long sd-server took for this image (from sending the job to the saved file).</summary>
     public TimeSpan Elapsed { get; init; }
@@ -86,7 +90,7 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                 var index = i;
                 var body = WorkflowBuilder.RequestBody(r, seeds[i]);
                 var watch = Stopwatch.StartNew();
-                var png = await client.RunAsync(body, new SyncProgress<JobProgress>(p => progress?.Report(new GenerationProgress(index + 1, seeds.Length, p))), ct);
+                var (png, weights) = await client.RunAsync(body, new SyncProgress<JobProgress>(p => progress?.Report(new GenerationProgress(index + 1, seeds.Length, p))), ct);
                 // the size of the image itself: an edit comes out in the source's exact ratio (Sizes.EditOutput)
                 var size = ImageInfo.Size(png) ?? new ImageSize(r.Width, r.Height);
                 var path = UniquePath(outputDir, FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, r.Fast));
@@ -95,9 +99,11 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                 {
                     Mode = r.Mode,
                     Prompt = r.Prompt,
+                    NegativePrompt = r.NegativePrompt,
                     SourcePath = r.Mode == Mode.Edit ? r.SourcePath : "",
                     SourceImage = r.Mode == Mode.Edit ? r.SourceImage : null,
                     Fast = r.Fast,
+                    Weights = weights,
                     Elapsed = watch.Elapsed,
                 };
                 done.Add(image);

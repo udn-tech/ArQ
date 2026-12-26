@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -8,6 +9,42 @@ namespace ArQ.UI.Core;
 
 /// <summary>Where a job is: the stage and, while sampling, the step.</summary>
 public sealed record JobProgress(string Status, string Stage, int? Completed, int? Total, string? Unit, long StageElapsedMs = 0);
+
+/// <summary>The precision sd-server held the weights of a job in, and why.</summary>
+/// <param name="Asked">What the request asked for, one of <see cref="Precisions.All"/>.</param>
+/// <param name="Packed">Held smaller than BF16 and multiplied as BF16.</param>
+/// <param name="Bits">What most of the weights were held in: 16, 8, 4...</param>
+/// <param name="Reason">asked, enough_memory or memory_short (auto), or already_small (the file has little to make smaller).</param>
+/// <param name="NeedGiB">The weights every step uses, without packing them.</param>
+/// <param name="HeldGiB">The same as they were held.</param>
+/// <param name="RoomGiB">The main memory there was for them.</param>
+public sealed record WeightsPick(string Asked, bool Packed, int Bits, string Reason, double NeedGiB, double HeldGiB, double RoomGiB)
+{
+    /// <summary>"weights" in the result of a job; null when it is not there (an older sd-server).</summary>
+    public static WeightsPick? Read(JsonNode? result)
+    {
+        if (result is not JsonObject r || r["weights"] is not JsonObject w)
+            return null;
+        double Number(string k) => w[k] is JsonValue v && v.GetValueKind() == JsonValueKind.Number ? double.Parse(v.ToJsonString(), CultureInfo.InvariantCulture) : 0;
+        return new WeightsPick(w["asked"]?.ToString() ?? "", w["held"]?.ToString() is { } held && held != "file", (int)Number("bits"),
+            w["reason"]?.ToString() ?? "", Number("need_gib"), Number("held_gib"), Number("room_gib"));
+    }
+
+    public JsonObject ToJson() => new()
+    {
+        ["asked"] = Asked, ["held"] = Packed ? $"{Bits}bit" : "file", ["bits"] = Bits, ["reason"] = Reason,
+        ["need_gib"] = NeedGiB, ["held_gib"] = HeldGiB, ["room_gib"] = RoomGiB,
+    };
+
+    /// <summary>The words for the window: {0} bits, {1} GB a step uses unpacked, {2} GB as held, {3} GB of room.</summary>
+    public string WordKey => Reason switch
+    {
+        "memory_short" => "weightsShort",
+        "enough_memory" => "weightsEnough",
+        "already_small" => "weightsSmall",
+        _ => Packed ? "weightsPacked" : "weightsFull",
+    };
+}
 
 public class EngineException(string message, bool outOfDeviceMemory = false) : Exception(message)
 {
@@ -99,8 +136,9 @@ public sealed class SdServerClient(HttpClient http, Uri baseUri)
         return new JobProgress(job["status"]?.ToString() ?? "", p?["stage"]?.ToString() ?? "", Int("completed"), Int("total"), p?["unit"]?.ToString(), elapsed);
     }
 
-    /// <summary>Runs one workflow to the end and returns the PNG. Cancelling the token cancels the job on the server.</summary>
-    public async Task<byte[]> RunAsync(JsonObject body, IProgress<JobProgress>? progress, CancellationToken ct, TimeSpan? poll = null)
+    /// <summary>Runs one workflow to the end and returns the PNG, and how the weights were held when the request left that
+    /// to sd-server. Cancelling the token cancels the job on the server.</summary>
+    public async Task<(byte[] Png, WeightsPick? Weights)> RunAsync(JsonObject body, IProgress<JobProgress>? progress, CancellationToken ct, TimeSpan? poll = null)
     {
         var job = await SubmitAsync(body, ct);
         var id = job["id"]?.ToString() ?? throw new EngineException("sd-server: no job id");
@@ -136,7 +174,7 @@ public sealed class SdServerClient(HttpClient http, Uri baseUri)
                     var b64 = media?.OfType<JsonObject>().Select(m => m["b64_json"]?.ToString()).FirstOrDefault(s => !string.IsNullOrEmpty(s));
                     if (b64 == null)
                         throw new EngineException("sd-server returned no image");
-                    return Convert.FromBase64String(b64);
+                    return (Convert.FromBase64String(b64), WeightsPick.Read(st["result"]));
                 case "cancelled":
                     throw new OperationCanceledException(ct.IsCancellationRequested ? ct : CancellationToken.None);
                 case "failed":

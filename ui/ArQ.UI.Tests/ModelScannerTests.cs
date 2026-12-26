@@ -190,4 +190,34 @@ public class ModelScannerTests
         Assert.Equal(5000, ModelScanner.StepBytes(File_("qwen_image_2.1_bf16.safetensors", "DiffusionModels", "", QwenRuntime.Qwen21), true));
         Assert.Equal(607, ModelScanner.StepBytes(File_("Qwen-Rapid-AIO-example.safetensors", "StableDiffusion", "model.diffusion_model."), true));
     }
+
+    /// <summary>Matrices get smaller (Q8_0: 34 bytes for 32 values, Q5_K: 176 and Q4_K: 144 for 256); vectors stay, and so do 8-bit
+    /// weights asked for as 8-bit, and below 8 bits the layers around the blocks. A file is never held larger than it is.</summary>
+    [Fact]
+    public void HeldStepOfEachPrecision()
+    {
+        using var t = new TempDir();
+        ModelFile Model(string name, params (string, string, long[])[] tensors)
+        {
+            var path = Path.Combine(t.Path, name);
+            FakeModels.Typed(path, tensors);
+            return new ModelFile(ModelKind.EditModel, name, "DiffusionModels", path, 100_000);
+        }
+        var bf16 = Model("qwen_image_edit_2511_bf16.safetensors", ("transformer_blocks.0.attn.to_q.weight", "BF16", [64, 32]), ("transformer_blocks.0.attn.to_q.bias", "BF16", [64]),
+            ("transformer_blocks.0.img_mod.1.weight", "BF16", [64, 32]), ("transformer_blocks.0.attn.to_k.weight", "F8_E4M3", [32, 32]),
+            ("proj_out.weight", "BF16", [8, 32]));
+        Assert.Equal((4096 + 128 + 1024 + 512, 16), ModelScanner.HeldStep(bf16, false, "16bit"));
+        Assert.Equal((2176 + 128 + 1024 + 272, 8), ModelScanner.HeldStep(bf16, false, "8bit"));
+        Assert.Equal((1408 + 128 + 704 + 512, 5), ModelScanner.HeldStep(bf16, false, "5bit"));
+        Assert.Equal((1152 + 128 + 576 + 512, 4), ModelScanner.HeldStep(bf16, false, "4bit"));
+        var fp8 = Model("qwen_image_2512_fp8_e4m3fn.safetensors", ("transformer_blocks.0.attn.to_k.weight", "F8_E4M3", [64, 32]), ("transformer_blocks.0.attn.to_k.bias", "BF16", [64]));
+        Assert.Equal((2048 + 128, 8), ModelScanner.HeldStep(fp8, false, "16bit"));
+        Assert.Equal((2048 + 128, 8), ModelScanner.HeldStep(fp8, false, "8bit"));
+        Assert.Equal((1152 + 128, 4), ModelScanner.HeldStep(fp8, false, "4bit"));
+        var gguf = new ModelFile(ModelKind.T2IModel, "qwen-image-2.1-custom-Q8_0.gguf", "Unet", bf16.FullPath, 7_600_000_000) { Runtime = QwenRuntime.Qwen21 };
+        Assert.Equal((7_600_000_000, 8), ModelScanner.HeldStep(gguf, false, "16bit"));
+        Assert.Equal((ModelScanner.Bf16Bytes21, 16), ModelScanner.HeldStep(gguf, true, "16bit"));
+        Assert.Equal((7_600_000_000, 8), ModelScanner.HeldStep(gguf, true, "8bit")); // its own weights stay
+        Assert.Equal((ModelScanner.Bf16Bytes21 / 2 * 144 / 256, 4), ModelScanner.HeldStep(gguf, true, "4bit"));
+    }
 }

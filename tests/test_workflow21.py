@@ -259,6 +259,9 @@ def test_values_sigmas_and_steps(exe, models):
     ({"vae_tile": 0, "ref_megapixels": 1.0, "multi_gpu": "none", "attention": "flash"}, True),
     ({"multi_gpu": "layer", "device2": "SYCL1"}, True),
     ({"fast": True}, True), ({"fast": "true"}, False),
+    ({"auto_8bit": True}, True), ({"auto_8bit": "true"}, False),
+    ({"precision": "4bit"}, True), ({"precision": "4bit", "auto_8bit": False}, True), ({"precision": "4"}, False),
+    ({"precision": "4bit", "auto_8bit": True}, False),
     ({"multi_gpu": "layer"}, False), ({"multi_gpu": "cfg", "device2": "SYCL1"}, False), ({"unknown": 1}, False)])
 def test_options(exe, models, options, ok):
     assert build(exe, models, load("custom_qwen_image_21_edit.json"), options=options)["ok"] is ok
@@ -279,3 +282,23 @@ def test_fast_matches_the_client(exe, models, gguf):
     for part in ("source", "preload"):
         assert ('wtype = "bf16"' in on[part]) is gguf
         assert "wtype" not in off[part]
+
+
+@pytest.mark.parametrize("precision", ["auto", "8bit", "5bit", "4bit"])
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("gguf", [False, True])
+def test_precision_matches_the_client(exe, models, gguf, fast, precision):
+    """The type of the weights is all that changes, and --arq-preload asks for the same."""
+    p, name = params(models, seed=7, fast=fast, precision=precision), "custom_qwen_image_21_edit.json"
+    if gguf:
+        name = "custom_qwen_image_21_edit_gguf_lora.json"
+        p.model = f"{models}/DiffusionModels/qwen-image-2.1-custom-Q8_0.gguf"
+        p.loras = [qwen_edit.Lora(f"{models}/Lora/qwen21-style.safetensors", 1.0)]
+    on = build(exe, models, load(name), values={"seed": 7}, options={"fast": fast, "precision": precision})
+    off = build(exe, models, load(name), values={"seed": 7}, options={"fast": fast})
+    assert (on["values"]["precision"], off["values"]["precision"]) == (precision, "16bit")
+    assert workflow_dgl.compare(on["source"], qwen_edit.render_script_21(p)) == []
+    base = "bf16" if gguf and fast else ""
+    for part in ("source", "preload"):
+        assert on[part] != off[part]
+        assert on[part].replace(qwen_edit.weight_type(base, precision), base and f', wtype = "{base}"') == off[part]

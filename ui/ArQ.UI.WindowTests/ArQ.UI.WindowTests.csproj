@@ -18,6 +18,14 @@
     <ProjectReference Include="..\ArQ.UI\ArQ.UI.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- the fake model folders -->
+    <Compile Include="..\ArQ.UI.Tests\Helpers.cs" Link="Helpers.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- a GitHub on a loopback port -->
+    <Compile Include="..\ArQ.UI.Tests\FakeGitHub.cs" Link="FakeGitHub.cs" />
   </ItemGroup>
 </Project>

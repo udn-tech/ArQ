@@ -118,6 +118,8 @@ class EditParams:
     vae_tile: int = 512
     save_path: str = ""              # for sd-cli: save the image to this path (empty: return a PNG)
     fast: bool = False               # fast mode: skip some steps (see fast_cache). The image changes a little
+    auto_8bit: bool = False          # the name of v1.7.0 for precision "auto"
+    precision: str = ""              # of the weights: one of PRECISIONS, "" for 16bit (see weight_type)
 
 
 def simple_sigmas(steps: int, shift: float) -> list[float]:
@@ -142,6 +144,33 @@ def _bool(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be true or false: {value!r}")
     return value
+
+
+# The precision the server holds the weights in (arq_weights.hpp). Smaller ones are made while the file is read and
+# multiplied as BF16; the files never change, and weights are never made larger than in the file.
+#   16bit       as they are in the file (the default)
+#   auto        the same while the memory is enough for them, 8bit when it is not
+#   8bit, 5bit, 4bit  always that small, for less memory. The smaller, the more the image changes
+PRECISIONS = ("auto", "16bit", "8bit", "5bit", "4bit")
+
+
+def pick_precision(precision: str, auto_8bit: bool = False) -> str:
+    """One of PRECISIONS from the two settings. auto_8bit is the name v1.7.0 had for "auto"."""
+    if precision and precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}: {precision!r}")
+    if _bool(auto_8bit, "auto_8bit"):
+        if precision not in ("", "auto"):
+            raise ValueError(f'auto_8bit is precision "auto": leave it out to use precision "{precision}"')
+        return "auto"
+    return precision or "16bit"
+
+
+def weight_type(base: str, precision: str) -> str:
+    """The wtype argument of load_dit() for one of PRECISIONS, or "" for the precision of the file."""
+    if precision != "16bit":
+        mark = "arq_auto8" if precision == "auto" else f"arq_{precision}"
+        base = f"{mark}:{base}" if base else mark
+    return f', wtype = "{base}"' if base else ""
 
 
 # Fast mode: some steps are not computed but estimated from the ones before, with a step cache of stable-diffusion.cpp.
@@ -177,6 +206,7 @@ def render_script(p: EditParams) -> str:
     use_negative = p.cfg != 1.0
     sigmas = simple_sigmas(p.steps, p.shift)
     cache = fast_cache(len(sigmas) - 1, p.eta) if _bool(p.fast, "fast") else ""
+    wtype = weight_type("", pick_precision(p.precision, p.auto_8bit))
     if p.sampler == "res4lyf_euler":
         method, eta, extra = "euler_a", p.eta, "noise_mode=hard,normalize_noise=true"
     else:
@@ -219,7 +249,7 @@ def render_script(p: EditParams) -> str:
     if parallel:
         # CFG on two GPUs: the negative runs at the same time on the same model on the second GPU (with the same LoRAs)
         neg_lines = (f'    neg_l0 = load_dit(model_path, family = "qwen_image", backend = {_q(p.device2)}, '
-                     f'params_backend = {_q(p.params_backend)}, attn_type = {_q(p.attention)})\n')
+                     f'params_backend = {_q(p.params_backend)}, attn_type = {_q(p.attention)}{wtype})\n')
         neg_lines += "".join(
             f'    neg_l{i} = apply_lora(neg_l{i - 1}, load_lora({_q(lo.path)}),\n'
             f'                          weight = {_num(lo.weight)}, mode = "merge")\n'
@@ -266,7 +296,7 @@ fn main({main_args}) {{
 {size_lines}
     model_l0 = load_dit(model_path, family = "qwen_image", backend = {_q(dit_backend)},
                         params_backend = {_q(p.params_backend)},
-                        attn_type = {_q(p.attention)})
+                        attn_type = {_q(p.attention)}{wtype})
 {lora_lines}    model = {lora_last}
 {neg_lines}    text = load_text_encoder(text_path, family = "qwen_image", backend = {_q(p.device)},
                              params_backend = {_q(p.params_backend)})
@@ -337,6 +367,8 @@ class Edit21Params:
     vae_tile: int = 512
     save_path: str = ""
     fast: bool = False               # fast mode: skip some steps, load a GGUF as BF16. The image changes a little
+    auto_8bit: bool = False          # the name of v1.7.0 for precision "auto"
+    precision: str = ""              # of the weights: one of PRECISIONS, "" for 16bit (see weight_type)
 
 
 def flux_simple_sigmas(steps: int, mu: float = 0.69) -> list[float]:
@@ -395,7 +427,8 @@ def render_script_21(p: Edit21Params) -> str:
     fast = _bool(p.fast, "fast")
     cache = fast_cache(len(sigmas) - 1, p.eta) if fast else ""
     # quantized weights are multiplied as BF16, which the matrix units of the GPU take as it is
-    wtype = ', wtype = "bf16"' if fast and p.model.lower().endswith(".gguf") else ""
+    wtype = weight_type("bf16" if fast and p.model.lower().endswith(".gguf") else "",
+                        pick_precision(p.precision, p.auto_8bit))
     names = [f"image{i}" if i > 1 else "image" for i in range(1, p.images + 1)]
     if p.save_path:
         main_args = ", ".join(names)
@@ -654,6 +687,8 @@ def _workflow_main(a: argparse.Namespace) -> int:
                "device": a.device, "device2": a.device2, "params_backend": a.params_backend, "attention": a.attention}
     if a.fast:
         options["fast"] = True
+    if a.precision or a.auto_8bit:
+        options["precision"] = pick_precision(a.precision, a.auto_8bit)
     t0 = time.time()
     try:
         png, st = run_workflow(server, workflow, images, values, options, dry_run=a.dry_run)
@@ -668,8 +703,7 @@ def _workflow_main(a: argparse.Namespace) -> int:
         return 0
     with open(a.out, "wb") as f:
         f.write(png)
-    print(json.dumps({"out": a.out, "seconds": round(time.time() - t0, 2), "job": st.get("id"),
-                      "timings": st.get("timings")}, ensure_ascii=False))
+    _report(a, st, t0)
     return 0
 
 
@@ -696,7 +730,7 @@ def _main_21(a: argparse.Namespace) -> int:
         if value is not None:
             setattr(d, key, value)
     d.megapixels = a.megapixels
-    d.fast = a.fast
+    d.fast, d.precision, d.auto_8bit = a.fast, a.precision, a.auto_8bit
     d.loras = _parse_loras(a.lora)
     d.device, d.params_backend, d.attention, d.save_path = a.device, a.params_backend, a.attention, a.save_path
     try:
@@ -719,11 +753,18 @@ def _main_21(a: argparse.Namespace) -> int:
     return 0
 
 
+def _report(a: argparse.Namespace, st: dict, t0: float) -> None:
+    report = {"out": a.out, "seconds": round(time.time() - t0, 2), "job": st.get("id"), "timings": st.get("timings")}
+    weights = (st.get("result") or {}).get("weights")
+    if weights:  # the precision the server held the weights in, and why
+        report["weights"] = weights
+    print(json.dumps(report, ensure_ascii=False))
+
+
 def _finish(a: argparse.Namespace, png: bytes, st: dict, t0: float) -> None:
     with open(a.out, "wb") as f:
         f.write(png)
-    print(json.dumps({"out": a.out, "seconds": round(time.time() - t0, 2), "job": st.get("id"),
-                      "timings": st.get("timings")}, ensure_ascii=False))
+    _report(a, st, t0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -762,6 +803,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vae-tile", type=int, default=None, help="VAE tile (pixels; 0 = no tiles; default 512)")
     ap.add_argument("--fast", action="store_true",
                     help="fast mode: some steps are estimated from the ones before (the image changes a little)")
+    ap.add_argument("--precision", default="", choices=PRECISIONS,
+                    help="of the weights: 16bit (default) as in the file, auto: 8bit when memory is short, "
+                         "8bit / 5bit / 4bit: always that small (less memory; the image changes more)")
+    ap.add_argument("--auto-8bit", action="store_true", help="the same as --precision auto")
     ap.add_argument("--print-script", action="store_true")
     ap.add_argument("--save-path", default="", help="with --print-script: path to save the image to (for sd-cli)")
     ap.add_argument("--workflow", help="a ComfyUI workflow in API format (sd-server reads it as it is)")
@@ -793,7 +838,7 @@ def main(argv: list[str] | None = None) -> int:
                    loras=_parse_loras(a.lora), ref_timestep_zero=a.ref_timestep_zero, device=a.device,
                    device2=a.device2, multi_gpu=a.multi_gpu, params_backend=a.params_backend, attention=a.attention,
                    vae_tile=value(a.vae_tile, 512), ref_megapixels=a.ref_megapixels,
-                   save_path=a.save_path, fast=a.fast)
+                   save_path=a.save_path, fast=a.fast, precision=a.precision, auto_8bit=a.auto_8bit)
     if a.print_script:
         print(render_script(p))
         return 0

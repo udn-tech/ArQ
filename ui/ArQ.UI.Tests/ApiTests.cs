@@ -100,6 +100,30 @@ public class ApiRequestTests
         Assert.Equal((1664, 928), (sized.Width, sized.Height));
     }
 
+    /// <summary>negative_prompt: only what the request says (as with the prompt, the box in the window is not used).</summary>
+    [Theory]
+    [InlineData("""{"prompt": "a room"}""", "")]
+    [InlineData("""{"prompt": "a room", "negative_prompt": null}""", "")]
+    [InlineData("""{"prompt": "a room", "negative_prompt": "  "}""", "")]
+    [InlineData("""{"prompt": "a room", "negative_prompt": " plants, lamp\n"}""", "plants, lamp")]
+    public void NegativePromptComesFromTheRequest(string json, string expected)
+    {
+        using var t = new TempDir();
+        Assert.Equal(expected, ApiRequests.Parse(J(json), Mode.T2I, Context(t)).NegativePrompt);
+        var edit = J(json);
+        edit["image"] = Convert.ToBase64String(Png4x3);
+        Assert.Equal(expected, ApiRequests.Parse(edit, Mode.Edit, Context(t)).NegativePrompt);
+    }
+
+    [Fact]
+    public void NegativePromptMustBeAString()
+    {
+        using var t = new TempDir();
+        Assert.Contains("negative_prompt", Assert.Throws<ApiException>(() => ApiRequests.Parse(J("""{"prompt": "a room", "negative_prompt": ["plants"]}"""), Mode.T2I, Context(t))).Message);
+        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() != McpHandler.ToolList))
+            Assert.Equal("string", tool!["inputSchema"]!["properties"]!["negative_prompt"]!["type"]!.ToString());
+    }
+
     /// <summary>fast: what the request says, else the check box in the window.</summary>
     [Theory]
     [InlineData("""{"prompt": "a cat"}""", false, false)]
@@ -112,6 +136,67 @@ public class ApiRequestTests
         var c = Context(t) with { Fast = window };
         Assert.Equal(expected, ApiRequests.Parse(J(json), Mode.T2I, c).Fast);
         Assert.Equal(window, (bool)ApiRequests.Catalog(c)["default_fast"]!);
+    }
+
+    /// <summary>precision: what the request says, else the list in the window. auto_8bit is the older name of "auto".</summary>
+    [Theory]
+    [InlineData("""{"prompt": "a cat"}""", "16bit", "16bit")]
+    [InlineData("""{"prompt": "a cat"}""", "4bit", "4bit")]
+    [InlineData("""{"prompt": "a cat", "precision": "8bit"}""", "4bit", "8bit")]
+    [InlineData("""{"prompt": "a cat", "precision": "16bit"}""", "auto", "16bit")]
+    [InlineData("""{"prompt": "a cat", "precision": "4bit", "auto_8bit": false}""", "auto", "4bit")]
+    [InlineData("""{"prompt": "a cat", "auto_8bit": true}""", "16bit", "auto")]
+    [InlineData("""{"prompt": "a cat", "auto_8bit": false}""", "auto", "16bit")]
+    public void PrecisionFollowsTheRequestThenTheWindow(string json, string window, string expected)
+    {
+        using var t = new TempDir();
+        var c = Context(t) with { Precision = window };
+        var r = ApiRequests.Parse(J(json), Mode.T2I, c);
+        Assert.Equal((expected, false), (r.Precision, r.Fast));
+        var catalog = ApiRequests.Catalog(c);
+        Assert.Equal((window, window == "auto"), (catalog["default_precision"]!.ToString(), (bool)catalog["default_auto_8bit"]!));
+        Assert.Equal(["auto", "16bit", "8bit", "5bit", "4bit"], catalog["precisions"]!.AsArray().Select(p => p!.ToString()));
+        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() != McpHandler.ToolList))
+        {
+            var props = tool!["inputSchema"]!["properties"]!;
+            Assert.Equal(Precisions.All, props["precision"]!["enum"]!.AsArray().Select(p => p!.ToString()));
+            Assert.Equal("boolean", props["auto_8bit"]!["type"]!.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData("""{"prompt": "a cat", "precision": "3bit"}""", "precision must be one of auto, 16bit")]
+    [InlineData("""{"prompt": "a cat", "precision": 8}""", "precision must be one of auto, 16bit")]
+    [InlineData("""{"prompt": "a cat", "precision": "4bit", "auto_8bit": true}""", "leave it out")]
+    [InlineData("""{"prompt": "a cat", "auto_8bit": "yes"}""", "auto_8bit")]
+    public void BadPrecisions(string json, string message)
+    {
+        using var t = new TempDir();
+        Assert.Contains(message, Assert.Throws<ApiException>(() => ApiRequests.Parse(J(json), Mode.T2I, Context(t))).Message);
+    }
+
+    /// <summary>What sd-server held goes from the job to the answer of the API and to the words of the window.</summary>
+    [Theory]
+    [InlineData("""{"asked": "auto", "held": "8bit", "bits": 8, "reason": "memory_short", "need_gib": 25.2, "held_gib": 13.4, "room_gib": 18.0, "text": "x"}""", true, "weightsShort", "8|25.2|18.0")]
+    [InlineData("""{"asked": "auto", "held": "file", "bits": 16, "reason": "enough_memory", "need_gib": 25.2, "held_gib": 25.2, "room_gib": 40}""", false, "weightsEnough", "16")]
+    [InlineData("""{"asked": "16bit", "held": "file", "bits": 8, "reason": "already_small", "need_gib": 12.0, "held_gib": 12.0, "room_gib": 8.5}""", false, "weightsSmall", "8")]
+    [InlineData("""{"asked": "4bit", "held": "4bit", "bits": 4, "reason": "asked", "need_gib": 25.2, "held_gib": 7.1, "room_gib": 40}""", true, "weightsPacked", "4|7.1")]
+    [InlineData("""{"asked": "16bit", "held": "file", "bits": 16, "reason": "asked", "need_gib": 25.2, "held_gib": 25.2, "room_gib": 40}""", false, "weightsFull", "16")]
+    public void ThePrecisionThatWasUsedIsShown(string weights, bool packed, string word, string shown)
+    {
+        var pick = WeightsPick.Read(J($$"""{"weights": {{weights}}}"""))!;
+        Assert.Equal((packed, word), (pick.Packed, pick.WordKey));
+        foreach (var lang in new[] { "en", "ja" })
+        {
+            var text = new Localizer(lang).T(word, pick.Bits, pick.NeedGiB.ToString("0.0"), pick.HeldGiB.ToString("0.0"), pick.RoomGiB.ToString("0.0"));
+            Assert.All(shown.Split('|'), part => Assert.Contains(part, text));
+        }
+        var image = new GeneratedImage("a.png", 1, 64, 64, 8, []) { Weights = pick };
+        var sent = ApiRequests.Result([image], withPng: false)["images"]![0]!;
+        Assert.Equal(pick, WeightsPick.Read(sent));
+        // an older sd-server says nothing about it
+        Assert.Null(WeightsPick.Read(J("""{"media": []}""")));
+        Assert.Null(ApiRequests.Result([image with { Weights = null }], withPng: false)["images"]![0]!["weights"]);
     }
 
     [Fact]

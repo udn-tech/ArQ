@@ -1,9 +1,9 @@
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..0fc012b
+index 0000000..92ec4e7
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1922 @@
+@@ -0,0 +1,1956 @@
 +// ArQ: turn a ComfyUI workflow (API format) for Qwen-Image 2.1 into a DGL program.
 +//
 +// The Qwen-Image 2.1 runtime's counterpart of the reader in ArQ's 25xx runtime (same request, same
@@ -79,6 +79,9 @@ index 0000000..0fc012b
 +        std::vector<Problem> problems_;
 +    };
 +
++    // The precision weights are held in: as in the file (16bit), 8-bit when memory is short (auto), or always that small.
++    inline constexpr const char* PRECISIONS[] = {"auto", "16bit", "8bit", "5bit", "4bit"};
++
 +    // Settings that a workflow does not carry. Defaults are the same as qwen_edit.py.
 +    struct Options {
 +        int vae_tile              = 512;  // decoding, and encoding above WHOLE_ENCODE_PIXELS
@@ -88,6 +91,7 @@ index 0000000..0fc012b
 +        std::string params_backend = "cpu";
 +        std::string attention     = "flash";
 +        bool fast                 = false;  // skip some steps: the image changes a little (qwen_edit.fast_cache)
++        std::string precision     = "16bit";  // of the weights: one of PRECISIONS (qwen_edit.weight_type)
 +    };
 +
 +    struct ImageInput {
@@ -1429,6 +1433,15 @@ index 0000000..0fc012b
 +            return out;
 +        }
 +
++        // The wtype argument of load_dit(), or "" for the precision of the file (the same as qwen_edit.weight_type).
++        inline std::string weight_type(const Options& o, std::string base = "") {
++            if (o.precision != "16bit") {
++                const std::string mark = o.precision == "auto" ? "arq_auto8" : "arq_" + o.precision;
++                base                   = base.empty() ? mark : mark + ":" + base;
++            }
++            return base.empty() ? "" : ", wtype = \"" + base + "\"";
++        }
++
 +        inline std::string header_lines(const Plan& p) {
 +            return "# version: 0.0.0\n"
 +                   "# ArQ: built from a ComfyUI workflow by arq_workflow.hpp (kind: " + p.kind + ", sampler node " + p.sampler.node + ").\n"
@@ -1443,9 +1456,8 @@ index 0000000..0fc012b
 +            body += "                        params_backend = " + quote(o.params_backend) + ", attn_type = " + quote(o.attention);
 +            if (!p.model.prefix_cache)
 +                body += ", model_args = \"qwen_image_2_1_prefix_cache=false\"";
-+            if (o.fast && is_gguf(p.model_path))
-+                body += ", wtype = \"bf16\"";  // quantized weights are multiplied as BF16 (the matrix units of the GPU take it)
-+            body += ")\n";
++            // fast: quantized weights are multiplied as BF16 (the matrix units of the GPU take it)
++            body += weight_type(o, o.fast && is_gguf(p.model_path) ? "bf16" : "") + ")\n";
 +            return body;
 +        }
 +
@@ -1570,6 +1582,7 @@ index 0000000..0fc012b
 +
 +    inline Options parse_options(const json& j) {
 +        Options o;
++        bool auto_8bit = false;
 +        if (j.is_null())
 +            return o;
 +        if (!j.is_object())
@@ -1607,9 +1620,28 @@ index 0000000..0fc012b
 +                if (!v.is_boolean())
 +                    throw bad("fast must be true or false");
 +                o.fast = v.get<bool>();
++            } else if (k == "precision") {
++                const auto known = std::find(std::begin(PRECISIONS), std::end(PRECISIONS), v.is_string() ? v.get<std::string>() : "");
++                if (known == std::end(PRECISIONS)) {
++                    std::string names;
++                    for (const char* name : PRECISIONS)
++                        names += (names.empty() ? "" : ", ") + std::string(name);
++                    throw bad("precision must be one of " + names);
++                }
++                o.precision = *known;
++            } else if (k == "auto_8bit") {
++                if (!v.is_boolean())
++                    throw bad("auto_8bit must be true or false");
++                auto_8bit = v.get<bool>();
 +            } else {
-+                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention, fast)");
++                throw bad("unknown option " + k + " (known: vae_tile, ref_megapixels, multi_gpu, device, device2, params_backend, attention, fast, precision, auto_8bit)");
 +            }
++        }
++        // the name of v1.7.0 for precision "auto"
++        if (auto_8bit) {
++            if (j.contains("precision") && o.precision != "auto")
++                throw bad("auto_8bit is precision \"auto\": leave it out to use precision \"" + o.precision + "\"");
++            o.precision = "auto";
 +        }
 +        return o;
 +    }
@@ -1878,6 +1910,8 @@ index 0000000..0fc012b
 +            {"shift", p.model.shift ? json(*p.model.shift) : json(FLUX_MU)},
 +            {"prefix_cache", p.model.prefix_cache},
 +            {"fast", p.options.fast},
++            {"precision", p.options.precision},
++            {"auto_8bit", p.options.precision == "auto"},
 +            {"model", p.model_path},
 +            {"text_encoder", p.text_path},
 +            {"vae", p.vae_path},
@@ -2754,10 +2788,18 @@ index 82257cd..3bf989c 100644
  
  #ifndef SD_USE_UPSTREAM_GGML
 diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
-index 113e10a..3764c25 100644
+index 113e10a..35bebe8 100644
 --- a/src/core/ggml_runner.h
 +++ b/src/core/ggml_runner.h
-@@ -265,6 +265,11 @@ protected:
+@@ -53,6 +53,7 @@ struct WeightAdapter {
+         } conv2d;
+     };
+ 
++    virtual bool arq_only_packed() const { return false; }  // ArQ: covers the packed weights (arq_weights.hpp) only
+     virtual ggml_tensor* patch_weight(GGMLRunnerContext* runner_ctx,
+                                       ggml_tensor* weight,
+                                       const std::string& weight_name) = 0;
+@@ -265,6 +266,11 @@ protected:
          return !execution_session_.cache().empty();
      }
  
@@ -3477,10 +3519,18 @@ index cf8c8e9..ef59916 100644
          SDVersion version() const { return runtime_.version; }
          int get_latent_channel() const;
 diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
-index a9cd456..91c4357 100644
+index a9cd456..b126e1d 100644
 --- a/src/model/adapter/lora.hpp
 +++ b/src/model/adapter/lora.hpp
-@@ -1006,6 +1006,29 @@ struct LoraModel : public GGMLRunner {
+@@ -32,6 +32,7 @@ struct LoraModel : public GGMLRunner {
+     std::string file_path;
+     ggml_backend_t params_backend              = nullptr;
+     bool load_failed                           = false;
++    bool arq_packed_apart                      = false;  // ArQ: a merge leaves the packed weights (arq_weights.hpp) alone
+     bool applied                               = false;
+     bool tensor_preprocessed                   = false;
+     ModelLoader::FileId source_file            = 0;
+@@ -1006,6 +1007,29 @@ struct LoraModel : public GGMLRunner {
          return out_diff;
      }
  
@@ -3510,7 +3560,18 @@ index a9cd456..91c4357 100644
      ggml_cgraph* build_lora_graph(const std::map<std::string, ggml_tensor*>& model_tensors,
                                    const std::set<std::string>& model_tensor_names,
                                    const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights,
-@@ -1049,6 +1072,23 @@ struct LoraModel : public GGMLRunner {
+@@ -1024,6 +1048,10 @@ struct LoraModel : public GGMLRunner {
+             std::string model_tensor_name = it.first;
+             ggml_tensor* model_tensor     = it.second;
+ 
++            if (arq_packed_apart && ggml_arq_packed_type(model_tensor->type)) {
++                continue;  // ArQ: MultiLoraAdapter multiplies it apart
++            }
++
+             // lora
+             ggml_tensor* diff = get_weight_diff(model_tensor_name, &runner_ctx, model_tensor);
+             if (diff == nullptr) {
+@@ -1049,6 +1077,23 @@ struct LoraModel : public GGMLRunner {
                  continue;
              }
  
@@ -3534,6 +3595,60 @@ index a9cd456..91c4357 100644
              ggml_tensor* original_tensor = model_tensor;
              if (!sd_backend_is_cpu(runtime_backend) && ggml_backend_buffer_is_host(original_tensor->buffer)) {
                  model_tensor = ggml_dup_tensor(compute_ctx, model_tensor);
+@@ -1164,6 +1209,9 @@ struct LoraModel : public GGMLRunner {
+ struct MultiLoraAdapter : public WeightAdapter {
+ protected:
+     std::vector<std::shared_ptr<LoraModel>> lora_models;
++    bool arq_only_packed_ = false;  // ArQ: the other weights have it merged already
++
++    bool arq_merged(const ggml_tensor* weight) const { return arq_only_packed_ && !ggml_arq_packed_type(weight->type); }
+ 
+     static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_tensor* output, ggml_tensor* diff) {
+         if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&
+@@ -1174,14 +1222,19 @@ protected:
+     }
+ 
+ public:
+-    explicit MultiLoraAdapter(const std::vector<std::shared_ptr<LoraModel>>& lora_models)
+-        : lora_models(lora_models) {
++    explicit MultiLoraAdapter(const std::vector<std::shared_ptr<LoraModel>>& lora_models, bool arq_only_packed = false)
++        : lora_models(lora_models), arq_only_packed_(arq_only_packed) {
+     }
+ 
++    bool arq_only_packed() const override { return arq_only_packed_; }
++
+     ggml_tensor* patch_weight(GGMLRunnerContext* runner_ctx,
+                               ggml_tensor* weight,
+                               const std::string& weight_name,
+                               bool with_lora_and_lokr) {
++        if (arq_merged(weight)) {
++            return weight;
++        }
+         auto ctx = runner_ctx->ggml_ctx;
+         for (auto& lora_model : lora_models) {
+             ggml_tensor* diff = lora_model->get_weight_diff(weight_name, runner_ctx, weight, with_lora_and_lokr);
+@@ -1209,8 +1262,9 @@ public:
+                                    ggml_tensor* b,
+                                    const std::string& prefix,
+                                    WeightAdapter::ForwardParams forward_params) override {
+-        auto ctx = runner_ctx->ggml_ctx;
+-        w        = patch_weight(runner_ctx, w, prefix + "weight", false);
++        auto ctx          = runner_ctx->ggml_ctx;
++        const bool merged = arq_merged(w);
++        w                 = patch_weight(runner_ctx, w, prefix + "weight", false);
+         if (b) {
+             b = patch_weight(runner_ctx, b, prefix + "bias", false);
+         }
+@@ -1233,6 +1287,9 @@ public:
+                                    forward_params.conv2d.circular_y,
+                                    forward_params.conv2d.scale);
+         }
++        if (merged) {
++            return out;
++        }
+         for (auto& lora_model : lora_models) {
+             ggml_tensor* out_diff = lora_model->get_out_diff(runner_ctx, x, w, forward_params, prefix + "weight");
+             if (out_diff == nullptr) {
 diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
 index cae00b9..c490b64 100644
 --- a/src/model/diffusion/qwen_image_2_1.hpp
@@ -3994,10 +4109,18 @@ index 30690b4..b3f9e69 100644
              for (int64_t i = 1; i < repeats; i++) {
                  x = ggml_concat(ctx->ggml_ctx, x, x_, 2);
 diff --git a/src/model_manager.h b/src/model_manager.h
-index 2fd9160..008b4bd 100644
+index 2fd9160..2af1015 100644
 --- a/src/model_manager.h
 +++ b/src/model_manager.h
-@@ -128,6 +128,8 @@ public:
+@@ -106,6 +106,7 @@ private:
+     bool prepare_lora_sources(Resource& resource, std::vector<LoraSpec>& loras);
+     bool set_loras(Resource& resource, std::vector<LoraSpec> loras, SDVersion version, std::set<std::string> targets);
+     std::set<std::string> tensor_names(const Resource& resource) const;
++    std::set<std::string> arq_packed_names(const Resource& resource) const;  // ArQ: held smaller than BF16 (arq_weights.hpp)
+     bool register_param_tensors(Resource& resource, ModelComponent component, std::map<std::string, ggml_tensor*> tensors, ResidencyMode residency_mode, ggml_backend_t compute_backend, ggml_backend_t params_backend, size_t* size, bool allow_split_buffer, bool follow_compute, const std::map<ggml_tensor*, enum ggml_op>* tensor_ops, ModelLoader::FileId source_file, SDVersion source_version);
+     bool unregister_param_tensors(Resource& resource, ModelComponent component, size_t* size);
+     bool unregister_param_tensors(const std::vector<ggml_tensor*>& tensors, const Resource* resource);
+@@ -128,6 +129,8 @@ public:
      const sd::MaxVramAssignment& max_vram() const { return residency_.max_vram(); }
      size_t max_vram_bytes(ggml_backend_t backend) const { return residency_.max_vram_bytes(backend); }
      size_t max_ram() const { return residency_.max_ram(); }
@@ -4006,6 +4129,22 @@ index 2fd9160..008b4bd 100644
      void set_idle_resource_eviction(std::function<bool()> evict) { residency_.set_idle_resource_eviction(std::move(evict)); }
      const std::string& host_memory_error() const { return residency_.host_memory_error(); }
      void clear_host_memory_error() { residency_.clear_host_memory_error(); }
+@@ -135,6 +138,7 @@ public:
+         return residency_.available_vram_for_fit(backend, free_bytes, total_bytes);
+     }
+     RAMBudget available_ram_for_fit() const { return residency_.available_ram_for_fit(); }
++    void set_arq_fill_ram(bool on) { residency_.set_arq_fill_ram(on); }  // ArQ
+     void set_weight_use_priorities(std::map<std::string, size_t> priorities) { residency_.set_weight_use_priorities(std::move(priorities)); }
+ 
+     const ModelLoader& loader() const { return default_resource_.model_loader_; }
+@@ -293,6 +297,7 @@ public:
+         return manager_->set_loras(resource(), std::move(loras), version, std::move(targets));
+     }
+     std::set<std::string> tensor_names() const { return manager_->tensor_names(resource()); }
++    std::set<std::string> arq_packed_names() const { return manager_->arq_packed_names(resource()); }  // ArQ
+     bool register_param_tensors(ModelComponent component, std::map<std::string, ggml_tensor*> tensors, ResidencyMode mode, ggml_backend_t compute_backend, ggml_backend_t params_backend, size_t* size = nullptr, bool allow_split_buffer = false, bool follow_compute = false, const std::map<ggml_tensor*, enum ggml_op>* tensor_ops = nullptr, ModelLoader::FileId source_file = 0, SDVersion source_version = VERSION_COUNT) {
+         return manager_->register_param_tensors(resource(), component, std::move(tensors), mode, compute_backend, params_backend,
+                                                 size, allow_split_buffer, follow_compute, tensor_ops, source_file, source_version);
 diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
 index 4276268..7ac0f2c 100644
 --- a/src/name_conversion.cpp
@@ -4027,10 +4166,26 @@ index 4276268..7ac0f2c 100644
          return convert_esrgan_tensor_name(std::move(name));
      }
 diff --git a/src/weights/residency.h b/src/weights/residency.h
-index efb873d..19938ac 100644
+index efb873d..d15dfe4 100644
 --- a/src/weights/residency.h
 +++ b/src/weights/residency.h
-@@ -136,6 +136,11 @@ namespace sd::weights {
+@@ -84,8 +84,15 @@ namespace sd::weights {
+         void set_split_devices(ggml_backend_buffer_type_t type, const std::vector<std::pair<ggml_backend_t, size_t>>& devices) {
+             split_buffer_devices_[type] = devices;
+         }
++        // ArQ (auto_8bit): when a phase starts, weights this job has finished with make room for the ones it reads. Without
++        // it a large text encoder stays, and the diffusion model is read from its file at every step.
++        void set_arq_fill_ram(bool on) { arq_fill_ram_ = on; }
++        void arq_drop_finished_weights();
++
+         void set_weight_use_priorities(std::map<std::string, size_t> priorities) {
+             planned_next_use_ = std::move(priorities);
++            if (arq_fill_ram_)
++                arq_drop_finished_weights();
+             ++pin_epoch_;
+         }
+         void set_runtime_memory(std::weak_ptr<RuntimeMemory> memory) { runtime_memory_ = std::move(memory); }
+@@ -136,6 +143,11 @@ namespace sd::weights {
          size_t max_vram_bytes(ggml_backend_t backend) const { return max_vram_.bytes_for_backend(backend); }
          bool set_max_ram(size_t bytes);
          size_t max_ram() const { return max_ram_bytes_; }
@@ -4042,6 +4197,14 @@ index efb873d..19938ac 100644
          void set_idle_resource_eviction(std::function<bool()> evict) { evict_idle_resource_ = std::move(evict); }
          const std::string& host_memory_error() const { return host_memory_error_; }
          void clear_host_memory_error() { host_memory_error_.clear(); }
+@@ -319,6 +331,7 @@ namespace sd::weights {
+         uint64_t pin_epoch_ = 1;
+         mutable MaxVramAssignment max_vram_;
+         size_t max_ram_bytes_ = 0;
++        bool arq_fill_ram_ = false;
+         std::string host_memory_error_;
+         std::function<bool()> evict_idle_resource_;
+ 
 diff --git a/src/weights/residency_capacity.cpp b/src/weights/residency_capacity.cpp
 index 847ccd8..a3dede1 100644
 --- a/src/weights/residency_capacity.cpp
@@ -4120,7 +4283,7 @@ index 847ccd8..a3dede1 100644
          const auto weights = max_ram_bytes_ ? std::min(available, max_ram_bytes_ > fixed ? max_ram_bytes_ - fixed : 0) : available;
          return {weights, available};
 diff --git a/src/weights/residency_reclaim.cpp b/src/weights/residency_reclaim.cpp
-index 032fe50..6177b36 100644
+index 032fe50..e728114 100644
 --- a/src/weights/residency_reclaim.cpp
 +++ b/src/weights/residency_reclaim.cpp
 @@ -1,3 +1,4 @@
@@ -4137,6 +4300,37 @@ index 032fe50..6177b36 100644
  
          // Early segments tend to stay on the device. Give their RAM copies to later
          // segments before falling back to loading those weights from file on every pass.
+@@ -228,6 +231,30 @@ namespace sd::weights {
+         return false;
+     }
+ 
++    void Residency::arq_drop_finished_weights() {
++        size_t phase = SIZE_MAX;
++        for (const auto& [_, next] : planned_next_use_)
++            phase = std::min(phase, next);
++        if (!max_ram_bytes_ || phase == SIZE_MAX)
++            return;
++        size_t wanted = 0;
++        for (const auto& state : store_.tensor_states()) {
++            if (next_weight_use(*state) == phase && state->tensor && !state->tensor->view_src && !state->sources.empty() && !state->loaded())
++                wanted += ggml_nbytes(state->tensor);
++        }
++        // the same room for reads as retain_file_storage()
++        const size_t limit = max_ram_bytes_ - std::min(2 * MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
++        Request request;
++        request.tier   = Tier::Host;
++        request.filter = [](const Allocation& allocation) {
++            return std::all_of(allocation.copies.begin(), allocation.copies.end(), [](const Copy& copy) {
++                return copy.next_use == SIZE_MAX && !copy.leased;
++            });
++        };
++        while (wanted && host_weight_bytes(false) + wanted > limit && evict_host_weight_block(request)) {
++        }
++    }
++
+     bool Residency::evict_host_weight_block(const Request& request) {
+         const auto actions = sd::weights::plan_reclaim(residency_snapshot(request, nullptr), request);
+         if (actions.empty())
 diff --git a/src/weights/weight_transfer.cpp b/src/weights/weight_transfer.cpp
 index e425f95..4bd96ee 100644
 --- a/src/weights/weight_transfer.cpp
@@ -4158,3 +4352,877 @@ index e425f95..4bd96ee 100644
          queues_[compute_backend] = queue;
          return queue;
      }
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index 668b587..06d4ae6 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -19,6 +19,8 @@
+ #include "common/resource_owners.hpp"
+ #include "model_catalog.h"
+ 
++#include "../../src/core/arq_weights.hpp"
++
+ class JobCancellationMonitor {
+     std::mutex mutex_;
+     std::condition_variable cv_;
+@@ -873,6 +875,12 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
+         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
+         inputs.clear();
+         result_info = describe_dgl_result(result.get());
++        // ArQ: the precision the weights were held in, and why (option "precision")
++        if (arq::weights::Choice choice; arq::weights::picks().last(choice))
++            result_info["weights"] = {{"asked", arq::weights::ask_key(choice.ask)}, {"held", arq::weights::held_key(choice)},
++                                      {"bits", choice.bits}, {"reason", arq::weights::reason_key(choice.reason)},
++                                      {"need_gib", arq::weights::rounded_gib(choice.need.large)}, {"held_gib", arq::weights::rounded_gib(choice.held())},
++                                      {"room_gib", arq::weights::rounded_gib(choice.room.ram)}, {"text", arq::weights::describe(choice)}};
+         return SD_STATUS_OK;
+     } catch (const std::exception& error) {
+         error_message = error.what();
+diff --git a/src/core/arq_weights.hpp b/src/core/arq_weights.hpp
+new file mode 100644
+index 0000000..e0d61ce
+--- /dev/null
++++ b/src/core/arq_weights.hpp
+@@ -0,0 +1,234 @@
++#ifndef __SD_CORE_ARQ_WEIGHTS_HPP__
++#define __SD_CORE_ARQ_WEIGHTS_HPP__
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <string>
++
++// ArQ: the precision the weights of a model are held in (the option "precision", wtype = "arq_..." in a DGL).
++//   16bit  as they are in the file, the default. Nothing is written into the DGL
++//   auto   BF16 while the memory holds it, 8-bit when it does not: a part of the weights would then be read from the disk
++//          again at every step (auto_8bit of v1.7.0, "arq_auto8")
++//   8bit, 5bit, 4bit  that precision, however much memory there is ("arq_8bit"...)
++// Smaller weights are made while the file is read, and widened to BF16 on the GPU right before they are multiplied. The
++// files on the disk never change, and weights are never made larger than in the file. Standard library only, so the tests
++// build it without ggml.
++
++namespace arq::weights {
++    // What a request asks for.
++    struct Ask {
++        bool automatic = false;
++        int bits       = 16;  // 16: as in the file
++        std::string base = "auto";  // the wtype without the mark: "auto", or the type quantized weights are widened to ("bf16")
++    };
++
++    // Reads the wtype of load_dit(). False when it is not one of these marks.
++    inline bool parse(const std::string& wtype, Ask& ask) {
++        static const struct {
++            const char* mark;
++            bool automatic;
++            int bits;
++        } marks[] = {{"arq_auto8", true, 8}, {"arq_8bit", false, 8}, {"arq_5bit", false, 5}, {"arq_4bit", false, 4}};
++        for (const auto& m : marks) {
++            const std::string mark = m.mark;
++            if (wtype.compare(0, mark.size(), mark) != 0)
++                continue;
++            const auto rest = wtype.substr(mark.size());
++            if (!rest.empty() && (rest[0] != ':' || rest.size() == 1))
++                return false;
++            ask = {m.automatic, m.bits, rest.empty() ? "auto" : rest.substr(1)};
++            return true;
++        }
++        return false;
++    }
++
++    // Bytes of the weights that every step needs. `large` as the request would have them without a mark, `packed` in the
++    // smaller precision. Equal when there is nothing to make smaller.
++    struct Need {
++        uint64_t large  = 0;
++        uint64_t packed = 0;
++    };
++
++    // Main memory that weights may use: --max-ram, or the free memory when that is less.
++    struct Room {
++        uint64_t ram = 0;
++    };
++
++    enum class Reason {
++        Enough,       // auto: the weights fit as they are
++        Short,        // auto: they do not, so 8-bit
++        Asked,        // the request named this precision
++        NothingToDo,  // the file is that small already
++    };
++
++    struct Measured {
++        Need need;
++        bool convert       = false;  // the file has weights to make smaller; else its own small weights stay
++        uint64_t file      = 0;      // bytes of the same weights as they are in the file
++        int file_bits      = 16;     // the precision most of them have there
++    };
++
++    struct Choice {
++        bool packed   = false;  // held smaller than BF16 and multiplied as BF16
++        bool convert  = false;
++        int bits      = 16;  // what the weights are held in
++        Ask ask;
++        Reason reason = Reason::NothingToDo;
++        Need need;
++        Room room;
++
++        uint64_t held() const { return packed ? need.packed : need.large; }
++    };
++
++    constexpr uint64_t GIB = 1ULL << 30;
++
++    // Going back to the large weights reads the whole file again, so it takes this much more room than staying there.
++    // Without it, free memory that moves around the limit would read the model anew at every request.
++    constexpr uint64_t RETURN_MARGIN = 2 * GIB;
++
++    // Whether `fewer` bytes save enough. An FP8 file may have a few BF16 layers: making those 8-bit costs precision and hardly
++    // saves memory. A GGUF of "4 bits" has some layers of 5 and 6.
++    inline bool worth(uint64_t fewer, uint64_t large) { return fewer <= large / 10 * 9; }
++
++    // Whether a weight of the diffusion model is made smaller at all. The layers around the blocks (img_in, proj_out...)
++    // are under 1% of the bytes, but 4 bits there can leave a grid as wide as a patch on the whole image.
++    inline bool packs(const std::string& name, int bits) {
++        return bits >= 8 || name.find("transformer_blocks.") != std::string::npos;
++    }
++
++    inline Choice choose(const Ask& ask, const Measured& file, const Room& room, bool held_as_8bit) {
++        Choice choice;
++        choice.ask     = ask;
++        choice.need    = file.need;
++        choice.room    = room;
++        choice.convert = file.convert;
++        choice.bits    = ask.base == "auto" ? file.file_bits : 16;
++        if (!ask.automatic) {
++            if (ask.bits >= 16) {
++                choice.reason = choice.bits < 16 ? Reason::NothingToDo : Reason::Asked;
++                return choice;
++            }
++            if (!worth(file.need.packed, file.file)) {  // not smaller than the file: its own weights stay
++                choice.convert     = false;
++                choice.need.packed = file.file;
++            }
++            choice.reason = choice.convert ? Reason::Asked : Reason::NothingToDo;
++        }
++        if (!worth(choice.need.packed, choice.need.large))
++            return choice;
++        if (ask.automatic) {
++            choice.packed = choice.need.large + (held_as_8bit ? RETURN_MARGIN : 0) > room.ram;
++            choice.reason = choice.packed ? Reason::Short : Reason::Enough;
++        } else {
++            choice.packed = true;
++        }
++        if (choice.packed)
++            choice.bits = choice.convert ? ask.bits : file.file_bits;
++        return choice;
++    }
++
++    inline const char* reason_key(Reason reason) {
++        switch (reason) {
++            case Reason::Enough: return "enough_memory";
++            case Reason::Short: return "memory_short";
++            case Reason::Asked: return "asked";
++            default: return "already_small";
++        }
++    }
++
++    // The word of the request: the values of the option "precision".
++    inline std::string ask_key(const Ask& ask) { return ask.automatic ? "auto" : std::to_string(ask.bits) + "bit"; }
++
++    // "file" (as in the file, or widened from it), "8bit", "5bit" or "4bit"
++    inline std::string held_key(const Choice& choice) {
++        return choice.packed ? std::to_string(choice.bits) + "bit" : "file";
++    }
++
++    inline double gib(uint64_t bytes) { return double(bytes) / double(GIB); }
++
++    // One decimal, for JSON. By way of text: with fast-math, a division by 10 gives 25.400000000000002.
++    inline double rounded_gib(uint64_t bytes) {
++        char text[32];
++        std::snprintf(text, sizeof(text), "%.1f", gib(bytes));
++        return std::strtod(text, nullptr);
++    }
++
++    // One line for the log.
++    inline std::string describe(const Choice& choice) {
++        char text[256];
++        if (choice.ask.automatic) {
++            if (choice.reason == Reason::NothingToDo)
++                return "kept as in the file: it has few or no BF16 weights to make smaller";
++            std::snprintf(text, sizeof(text), "%s: a step needs %.1f GiB of weights, main memory has room for %.1f GiB",
++                          choice.packed ? "8-bit (Q8_0, multiplied as BF16)" : "kept as in the file (full precision)",
++                          gib(choice.need.large), gib(choice.room.ram));
++        } else if (choice.convert && choice.packed) {
++            std::snprintf(text, sizeof(text), "%d-bit as asked (multiplied as BF16): a step needs %.1f GiB of weights, %.1f GiB as in the file",
++                          choice.bits, gib(choice.need.packed), gib(choice.need.large));
++        } else if (choice.reason == Reason::NothingToDo) {
++            std::snprintf(text, sizeof(text), "%d-bit, as in the file: weights are never made larger (%d-bit asked), a step needs %.1f GiB",
++                          choice.bits, choice.ask.bits, gib(choice.held()));
++        } else {
++            std::snprintf(text, sizeof(text), "%d-bit, full precision: a step needs %.1f GiB of weights", choice.bits, gib(choice.held()));
++        }
++        return text;
++    }
++
++    // The choices of the running job, and what the jobs before held. One job runs at a time, but the server reads the
++    // choice from its own thread.
++    class Picks {
++        std::mutex mutex_;
++        std::map<std::string, Choice> run_;  // by model file; a job loads a model more than once and must not change its mind
++        std::map<std::string, bool> held_;
++        std::map<std::string, Measured> files_;  // reading the head of a file takes a moment
++        bool any_ = false;
++        Choice last_;
++
++    public:
++        void begin_run() {
++            std::lock_guard<std::mutex> lock(mutex_);
++            run_.clear();
++            any_ = false;
++        }
++
++        // `model` names the file, its revision and what is asked. `measure` returns Measured, `room` returns Room; both are
++        // called for the first load of `model` in a job only.
++        template <class Measure, class FreeRoom>
++        Choice pick(const std::string& model, const Ask& ask, Measure&& measure, FreeRoom&& room, bool* fresh = nullptr) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            auto found = run_.find(model);
++            if (fresh)
++                *fresh = found == run_.end();
++            if (found == run_.end()) {
++                auto file = files_.find(model);
++                if (file == files_.end())
++                    file = files_.emplace(model, measure()).first;
++                const auto held     = held_.find(model);
++                const Choice choice = choose(ask, file->second, room(), held != held_.end() && held->second);
++                found               = run_.emplace(model, choice).first;
++                held_[model]        = choice.packed;
++            }
++            last_ = found->second;
++            any_  = true;
++            return last_;
++        }
++
++        // The choice for the model of the last job; false when it is not known.
++        bool last(Choice& out) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            if (any_)
++                out = last_;
++            return any_;
++        }
++    };
++
++    inline Picks& picks() {
++        static Picks instance;
++        return instance;
++    }
++}  // namespace arq::weights
++
++#endif  // __SD_CORE_ARQ_WEIGHTS_HPP__
+diff --git a/src/dgl/bindings/component_loader.cpp b/src/dgl/bindings/component_loader.cpp
+index 779701a..54130a2 100644
+--- a/src/dgl/bindings/component_loader.cpp
++++ b/src/dgl/bindings/component_loader.cpp
+@@ -72,7 +72,19 @@ namespace sd::dgl {
+         params.conv_scale       = float(get_number(args, "conv_scale"));
+         params.linear_scale     = float(get_number(args, "linear_scale"));
+         params.attn_scale       = float(get_number(args, "attn_scale"));
+-        if (get_string(args, "wtype") != "auto") {
++        const auto wtype = get_string(args, "wtype");
++        if (wtype == "arq_packed" || starts_with(wtype, "arq_packed:")) {
++            // ArQ: weights held smaller than BF16, made while reading ("arq_packed:<type>") or that small in the file
++            // already. The modulation is not needed at every step, so it stays as it is.
++            params.arq_packed = true;
++            if (wtype != "arq_packed") {
++                params.wtype = str_to_sd_type(wtype.substr(11).c_str());
++                if (params.wtype == SD_TYPE_COUNT || !ggml_arq_packed_type(sd_type_to_ggml_type(params.wtype)))
++                    throw std::runtime_error("unknown weight type");
++                if (params.tensor_type_rules.empty())
++                    params.tensor_type_rules = "mod(ulation)?\\.1\\.weight=bf16";
++            }
++        } else if (wtype != "auto") {
+             params.wtype = str_to_sd_type(string_option(args, "wtype"));
+             if (params.wtype == SD_TYPE_COUNT)
+                 throw std::runtime_error("unknown weight type");
+@@ -90,7 +102,7 @@ namespace sd::dgl {
+         for (float* scale : {&params.conv_scale, &params.linear_scale, &params.attn_scale})
+             if (*scale == 0.f)
+                 *scale = 0.f;
+-        return {
++        nlohmann::json key = {
+             {"path", params.path},
+             {"family", int(params.family)},
+             {"family_from", params.family_from},
+@@ -108,6 +120,9 @@ namespace sd::dgl {
+             {"linear_scale", params.linear_scale},
+             {"attn_scale", params.attn_scale},
+         };
++        if (params.arq_packed)  // only then, so the keys of the files kept on the disk stay as they were
++            key["arq_q8"] = true;
++        return key;
+     }
+ 
+     template <class T, class Params>
+diff --git a/src/dgl/context.cpp b/src/dgl/context.cpp
+index 062838a..14720e7 100644
+--- a/src/dgl/context.cpp
++++ b/src/dgl/context.cpp
+@@ -7,6 +7,7 @@
+ #include <iterator>
+ #include <limits>
+ 
++#include "core/arq_weights.hpp"
+ #include "core/max_vram.h"
+ #include "core/probe/backend_probe.h"
+ #include "core/util.h"
+@@ -218,9 +219,112 @@ namespace sd::dgl {
+         return value;
+     }
+ 
++    // ArQ: the smaller precisions of arq_weights.hpp
++    static ggml_type packed_weight_type(int bits) {
++        return bits == 4 ? GGML_TYPE_Q4_K : bits == 5 ? GGML_TYPE_Q5_K : GGML_TYPE_Q8_0;
++    }
++
++    static int weight_bits(const TensorStorage& stored) {
++        const char* name = ggml_type_name(stored.type);
++        if (name[0] == 'q' && name[1] >= '1' && name[1] <= '9')
++            return name[1] - '0';
++        return static_cast<int>(stored.nbytes() * 8 / std::max<int64_t>(stored.nelements(), 1));
++    }
++
++    // ArQ: the bytes of the diffusion weights in a file that every step needs: as they are, with `large_type` for the
++    // quantized ones when it is given, and in `bits` where that saves something (component_sources.cpp has the
++    // same rule).
++    static arq::weights::Measured measure_step_weights(const std::string& path, ggml_type large_type, int bits) {
++        const auto small_type = packed_weight_type(bits);
++        ModelLoader loader;
++        if (!loader.init_from_file(path))
++            throw std::runtime_error("cannot read the weights of '" + path + "'");
++        arq::weights::Measured file;
++        std::map<int, uint64_t> by_bits;
++        for (const auto& [name, stored] : loader.get_tensor_storage_map()) {
++            if (contains(name, "text_encoder") || contains(name, "cond_stage_model") || contains(name, "conditioner.") ||
++                contains(name, "first_stage_model") || starts_with(name, "vae.") || ends_with(name, "mod.1.weight"))
++                continue;
++            const auto bytes = static_cast<uint64_t>(stored.nbytes());
++            uint64_t large   = bytes;
++            uint64_t packed  = bytes;
++            if (arq::weights::packs(name, bits) && loader.tensor_should_be_converted(stored, small_type)) {
++                const auto small = static_cast<uint64_t>(stored.nelements()) / ggml_blck_size(small_type) * ggml_type_size(small_type);
++                if (arq::weights::worth(small, bytes)) {
++                    packed       = small;
++                    file.convert = true;
++                }
++            }
++            if (large_type != GGML_TYPE_COUNT && ggml_is_quantized(stored.type) && loader.tensor_should_be_converted(stored, large_type))
++                large = static_cast<uint64_t>(stored.nelements()) * ggml_type_size(large_type);
++            file.file += bytes;
++            file.need.large += large;
++            file.need.packed += packed;
++            by_bits[weight_bits(stored)] += bytes;
++        }
++        uint64_t most = 0;
++        for (const auto& [bits, bytes] : by_bits)
++            if (bytes > most)
++                most = bytes, file.file_bits = bits;
++        return file;
++    }
++
++    // ArQ: the precision a request asks for (arq_weights.hpp). The mark is replaced here, before the key of the cache is
++    // made, so a model that keeps its weights is the very one of a request without it. Without a mark nothing changes;
++    // the precision of the file is only noted for the answer.
++    static void pick_weight_type(const Context& context, Kind kind, Values& args) {
++        arq::weights::Ask ask;
++        const auto found  = args.find("wtype");
++        const auto wtype  = found == args.end() ? "auto" : get_string(args, "wtype");
++        const bool marked = arq::weights::parse(wtype, ask);
++        if (!marked) {
++            if (kind != Kind::Denoiser || (wtype != "auto" && wtype != "bf16") || args.find("path") == args.end())
++                return;  // component_loader.cpp refuses what it does not know
++            ask.base = wtype;
++        }
++        if (marked)
++            context.models->set_arq_fill_ram(true);
++        auto large_type = GGML_TYPE_COUNT;
++        if (ask.base != "auto") {
++            const auto type = str_to_sd_type(ask.base.c_str());
++            if (type == SD_TYPE_COUNT)
++                throw std::runtime_error("unknown weight type");
++            large_type = sd_type_to_ggml_type(type);
++        }
++        const auto path       = get_string(args, "path");
++        nlohmann::json revision;
++        auto key = file_key(path, revision);
++        key += "\n" + revision.dump() + "\n" + arq::weights::ask_key(ask) + "\n" + ask.base;
++        bool fresh = false;
++        arq::weights::Choice choice;
++        const auto measure = [&] { return measure_step_weights(path, large_type, ask.bits); };
++        const auto room    = [&] {
++            // what Residency::retain_file_storage keeps free for the blocks being read
++            constexpr size_t READ_AHEAD = 2ULL << 30;
++            const size_t room           = context.models->available_ram_for_fit().weights;
++            return arq::weights::Room{room > READ_AHEAD ? room - READ_AHEAD : 0};
++        };
++        try {
++            choice = arq::weights::picks().pick(key, ask, measure, room, &fresh);
++        } catch (const std::exception&) {
++            if (marked)
++                throw;
++            return;  // the load itself says what is wrong
++        }
++        if (fresh)
++            LOG_INFO("ArQ weights: %s", arq::weights::describe(choice).c_str());
++        if (!marked)
++            return;
++        std::string held = ask.base;
++        if (choice.packed)
++            held = choice.convert ? std::string("arq_packed:") + ggml_type_name(packed_weight_type(ask.bits)) : "arq_packed";
++        args.insert_or_assign("wtype", Value::literal(held));
++    }
++
+     Value Context::load(const Registry::Entry& registration, Values& args, bool prepare_only) {
+         const auto& [name, operation] = registration;
+         const auto kind               = operation.output.type.kind;
++        pick_weight_type(*this, kind, args);
+         nlohmann::json key            = {{"operation", name}};
+         if (operation.backend_module) {
+             const auto mode = linear_type_.get(*operation.backend_module);
+diff --git a/src/dgl/dgl.cpp b/src/dgl/dgl.cpp
+index 8eab443..98d2a67 100644
+--- a/src/dgl/dgl.cpp
++++ b/src/dgl/dgl.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "api/api.h"
+ #include "bytes.h"
++#include "core/arq_weights.hpp"
+ #include "context.h"
+ #include "diagnostic.h"
+ #include "executor.h"
+@@ -257,6 +258,8 @@ sd_status_t sd_dgl_run(sd_dgl_ctx_t* ctx, const char* source, const sd_dgl_input
+         const auto kinds = input_kinds(inputs, input_count);
+         auto graph       = compile(source, operations(), true, &kinds);
+         active.events.check_cancelled();
++        arq::weights::picks().begin_run();
++        ctx->models->set_arq_fill_ram(false);
+         auto bound  = bind_inputs(inputs, input_count);
+         auto result = execute(*ctx, active.events, graph, std::move(bound));
+         active.complete(result, result_out);
+diff --git a/src/dgl/models/model_load_params.h b/src/dgl/models/model_load_params.h
+index e19e212..1137489 100644
+--- a/src/dgl/models/model_load_params.h
++++ b/src/dgl/models/model_load_params.h
+@@ -40,6 +40,7 @@ namespace sd::dgl::models {
+         std::string split_mode;
+         sd_type_t wtype = SD_TYPE_COUNT;
+         std::string tensor_type_rules;
++        bool arq_packed = false;  // ArQ: its weights smaller than BF16 are multiplied as BF16 (GGML_TENSOR_FLAG_ARQ_PACKED)
+         std::string model_args;
+         AttnType attn_type = AttnType::Auto;
+         // Attention mode for non-diffusion components.
+diff --git a/src/dgl/models/model_runtime.cpp b/src/dgl/models/model_runtime.cpp
+index b694792..600ceaa 100644
+--- a/src/dgl/models/model_runtime.cpp
++++ b/src/dgl/models/model_runtime.cpp
+@@ -118,6 +118,13 @@ namespace sd::dgl::models {
+         std::map<std::string, ggml_tensor*> group_tensors;
+         std::map<ggml_tensor*, enum ggml_op> tensor_ops;
+         model->get_param_tensors(group_tensors);
++        // ArQ: tell the SYCL kernels to widen the packed weights of this model to BF16
++        if (params.arq_packed) {
++            for (auto& [name, tensor] : group_tensors) {
++                if (ggml_arq_packed_type(tensor->type))
++                    tensor->flags |= GGML_TENSOR_FLAG_ARQ_PACKED;
++            }
++        }
+         if constexpr (std::is_base_of_v<Conditioner, T>) {
+             model->get_param_tensor_ops(tensor_ops);
+         }
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index cf39c17..19aaa15 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -16,6 +16,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "core/arq_pack.hpp"
+ #include "core/file_access.h"
+ #include "core/util.h"
+ #include "model_io/gguf_io.h"
+@@ -119,6 +120,35 @@ void convert_tensor(void* src,
+                     int n_per_row,
+                     std::vector<float> imatrix) {
+     int n = nrows * n_per_row;
++    if (src_type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_Q8_0 && n_per_row % arq::Q8_BLOCK == 0) {
++        arq::bf16_to_q8(src, dst, n);  // ArQ: the same blocks, many times faster
++        return;
++    }
++    if ((dst_type == GGML_TYPE_Q4_K || dst_type == GGML_TYPE_Q5_K) && src_type != dst_type &&
++        n_per_row % arq::QK_BLOCK == 0 && imatrix.empty()) {
++        // ArQ: as close to the weights as ggml's own, several times faster
++        const auto* traits = ggml_get_type_traits(src_type);
++        const size_t bytes = ggml_row_size(src_type, arq::QK_BLOCK);
++        const auto pack    = [&](auto&& to_f32) {
++            if (dst_type == GGML_TYPE_Q4_K)
++                arq::to_qk<4>(src, bytes, dst, n, to_f32);
++            else
++                arq::to_qk<5>(src, bytes, dst, n, to_f32);
++        };
++        if (src_type == GGML_TYPE_BF16) {
++            pack(arq::bf16_to_f32);
++            return;
++        }
++        if (src_type == GGML_TYPE_F32 || traits->to_float != nullptr) {
++            pack([&](const uint8_t* in, float* out) {
++                if (src_type == GGML_TYPE_F32)
++                    memcpy(out, in, bytes);
++                else
++                    traits->to_float(in, out, arq::QK_BLOCK);
++            });
++            return;
++        }
++    }
+     if (src_type == dst_type) {
+         size_t nbytes = n * ggml_type_size(src_type) / ggml_blck_size(src_type);
+         memcpy(((char*)dst), ((char*)src), nbytes);
+diff --git a/src/dgl/models/component_sources.cpp b/src/dgl/models/component_sources.cpp
+index e576556..93cfaf8 100644
+--- a/src/dgl/models/component_sources.cpp
++++ b/src/dgl/models/component_sources.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ 
++#include "core/arq_weights.hpp"
+ #include "core/file_access.h"
+ #include "core/util.h"
+ #include "dgl/models/audio_encoder.h"
+@@ -239,6 +240,17 @@ namespace sd::dgl::models {
+             return false;
+         }
+         loader.set_wtype_override(sd_type_to_ggml_type(params.wtype), params.tensor_type_rules.c_str());
++        if (params.arq_packed) {
++            // ArQ: weights only get smaller here. FP8 ones as Q8_0, say, would lose precision and stay the same size
++            const auto type = sd_type_to_ggml_type(params.wtype);
++            const int bits  = type < GGML_TYPE_COUNT ? static_cast<int>(ggml_type_size(type) * 8 / ggml_blck_size(type)) : 16;
++            for (auto& [name, stored] : loader.get_tensor_storage_map()) {
++                if (stored.expected_type != GGML_TYPE_COUNT &&
++                    (!arq::weights::packs(name, bits) ||
++                     ggml_row_size(stored.expected_type, stored.ne[0]) * 10 > ggml_row_size(stored.type, stored.ne[0]) * 9))
++                    stored.expected_type = GGML_TYPE_COUNT;
++            }
++        }
+         return true;
+     }
+ 
+diff --git a/src/dgl/models/lora.cpp b/src/dgl/models/lora.cpp
+index 437700e..b347571 100644
+--- a/src/dgl/models/lora.cpp
++++ b/src/dgl/models/lora.cpp
+@@ -142,13 +142,25 @@ namespace sd::dgl::models {
+             matched.push_back(spec);
+             models.push_back(std::move(model));
+         }
++        // ArQ: rounded to 8 bits or less again, a merged weight would lose the changes smaller than half a step of its block, which is
++        // most of a LoRA. For such weights it is multiplied apart; the others (modulation, in BF16) take the merge.
++        bool packed_apart = false;
++        if (merge_weights) {
++            for (const auto& name : weights->arq_packed_names())
++                packed_apart |= targets.erase(name) != 0;
++            for (const auto& model : models)
++                model->arq_packed_apart = packed_apart;
++            if (targets.empty())
++                matched.clear();
++        }
+         if (!weights->set_loras(merge_weights ? std::move(matched) : std::vector<ModelManager::LoraSpec>{},
+                                 version, merge_weights ? std::move(targets) : std::set<std::string>{}))
+             return false;
+-        if (!merge_weights && !models.empty())
+-            adapter_ = std::make_shared<MultiLoraAdapter>(models);
++        if ((!merge_weights || packed_apart) && !models.empty())
++            adapter_ = std::make_shared<MultiLoraAdapter>(models, packed_apart);
+         if (!models.empty())
+-            LOG_INFO("LoRA apply mode: %s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD));
++            LOG_INFO("LoRA apply mode: %s%s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD),
++                     packed_apart ? " (forward for the weights held smaller)" : "");
+         module_ = module;
+         models_ = std::move(models);
+         ready_  = true;
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index d7fed61..e0b7eab 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -151,6 +151,15 @@ bool ModelManager::set_loras(Resource& resource, std::vector<LoraSpec> loras, SD
+     return true;
+ }
+ 
++std::set<std::string> ModelManager::arq_packed_names(const Resource& resource) const {
++    std::set<std::string> names;
++    for (const auto& state : store().tensor_states()) {
++        if (state->resource == &resource && state->tensor && (state->tensor->flags & GGML_TENSOR_FLAG_ARQ_PACKED))
++            names.insert(state->name);
++    }
++    return names;
++}
++
+ std::set<std::string> ModelManager::tensor_names(const Resource& resource) const {
+     std::set<std::string> names;
+     for (const auto& state : store().tensor_states()) {
+diff --git a/src/core/arq_pack.hpp b/src/core/arq_pack.hpp
+new file mode 100644
+index 0000000..20c5ffa
+--- /dev/null
++++ b/src/core/arq_pack.hpp
+@@ -0,0 +1,251 @@
++// ArQ: weights as Q8_0, Q5_K or Q4_K while they are read (arq_weights.hpp decides when), many times faster than ggml, whose
++// scalar loops take minutes for a 40 GB model. No GPU and no ggml here: tests/cpp/arq_weights_test.cpp runs it.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__SSE2__) || defined(_M_X64)
++#define ARQ_Q8_SSE2 1
++#include <emmintrin.h>
++#endif
++
++namespace arq {
++    constexpr int64_t Q8_BLOCK      = 32;
++    constexpr size_t Q8_BLOCK_BYTES = 34;
++
++    // F32 -> F16 bits, to nearest even, for the finite scale of a block (0 or more)
++    inline uint16_t scale_to_f16(float f) {
++        if (f >= 65520.0f)
++            return 0x7c00;
++        if (f < 6.103515625e-05f)  // subnormal: units of 2^-24
++            return static_cast<uint16_t>(std::lrint(f * 16777216.0f));
++        uint32_t u;
++        std::memcpy(&u, &f, 4);
++        const uint32_t v = u - (112u << 23);
++        const uint32_t r = v & 0x1fffu;
++        uint32_t h       = v >> 13;
++        if (r > 0x1000u || (r == 0x1000u && (h & 1u)))
++            ++h;
++        return static_cast<uint16_t>(h);
++    }
++
++    // The value of the F16 bits scale_to_f16() gives
++    inline float scale_from_f16(uint16_t h) {
++        const uint32_t e = h >> 10, m = h & 1023u;
++        if (e == 0)
++            return static_cast<float>(m) / 16777216.0f;
++        const uint32_t u = ((e + 112u) << 23) | (m << 13);
++        float f;
++        std::memcpy(&f, &u, 4);
++        return f;
++    }
++
++    // n values (a multiple of 32) of BF16 at src to n / 32 Q8_0 blocks at dst: the same blocks as ggml's, an F16 scale of
++    // max|x| / 127 and int8 values rounded to nearest
++    inline void bf16_to_q8(const void* src, void* dst, int64_t n) {
++        const auto* in = static_cast<const uint8_t*>(src);
++        auto* out      = static_cast<uint8_t*>(dst);
++        for (int64_t b = 0; b < n / Q8_BLOCK; ++b, in += Q8_BLOCK * 2, out += Q8_BLOCK_BYTES) {
++#ifdef ARQ_Q8_SSE2
++            const __m128i zero = _mm_setzero_si128();
++            const __m128 sign  = _mm_set1_ps(-0.0f);
++            __m128 x[8];
++            __m128 top = _mm_setzero_ps();
++            for (int k = 0; k < 4; ++k) {
++                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 16 * k));
++                x[2 * k]        = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, v));
++                x[2 * k + 1]    = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, v));
++                top             = _mm_max_ps(top, _mm_max_ps(_mm_andnot_ps(sign, x[2 * k]), _mm_andnot_ps(sign, x[2 * k + 1])));
++            }
++            alignas(16) float m[4];
++            _mm_store_ps(m, top);
++            const float scale = std::max(std::max(m[0], m[1]), std::max(m[2], m[3])) / 127.0f;
++            const __m128 inv  = _mm_set1_ps(scale > 0.0f ? 1.0f / scale : 0.0f);
++            for (int k = 0; k < 2; ++k) {
++                __m128i q[4];
++                for (int j = 0; j < 4; ++j)
++                    q[j] = _mm_cvtps_epi32(_mm_mul_ps(x[4 * k + j], inv));
++                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2 + 16 * k),
++                                 _mm_packs_epi16(_mm_packs_epi32(q[0], q[1]), _mm_packs_epi32(q[2], q[3])));
++            }
++#else
++            float x[Q8_BLOCK];
++            float top = 0.0f;
++            for (int k = 0; k < Q8_BLOCK; ++k) {
++                uint16_t h;
++                std::memcpy(&h, in + 2 * k, 2);
++                const uint32_t u = static_cast<uint32_t>(h) << 16;
++                std::memcpy(&x[k], &u, 4);
++                top = std::max(top, std::fabs(x[k]));
++            }
++            const float scale = top / 127.0f;
++            const float inv   = scale > 0.0f ? 1.0f / scale : 0.0f;
++            for (int k = 0; k < Q8_BLOCK; ++k)
++                out[2 + k] = static_cast<uint8_t>(static_cast<int8_t>(std::lrint(x[k] * inv)));
++#endif
++            const uint16_t h = scale_to_f16(scale);
++            std::memcpy(out, &h, 2);
++        }
++    }
++
++    typedef float F8 __attribute__((ext_vector_type(8)));
++    typedef int32_t I8 __attribute__((ext_vector_type(8)));
++    typedef uint8_t B8 __attribute__((ext_vector_type(8)));
++
++    constexpr int64_t QK_BLOCK       = 256;
++    constexpr size_t Q4K_BLOCK_BYTES = 144;
++    constexpr size_t Q5K_BLOCK_BYTES = 176;
++
++    inline float sum_of(F8 v) {
++        float s = 0.0f;
++        for (int k = 0; k < 8; ++k)
++            s += v[k];
++        return s;
++    }
++
++    // 0..most, rounded to nearest
++    inline I8 to_steps(F8 v, int most) {
++        const F8 zero = 0.0f, top = static_cast<float>(most) + 0.5f;
++        return __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(v + 0.5f, zero), top), I8);
++    }
++
++    // The scale and the lowest value (0 or less) that give 32 values the smallest squared error as low + scale * 0..most.
++    // An error counts more on a large value (by rms + |x|, as in ggml). From a few scales that cut the ends off more or
++    // less, the values are rounded and both are solved for again. As good as the tries ggml makes (within 1% of its error).
++    inline void fit_steps(const F8* x, int most, float& scale, float& low) {
++        F8 lo = x[0], hi = x[0], s2 = 0.0f;
++        for (int k = 0; k < 4; ++k) {
++            lo = __builtin_elementwise_min(lo, x[k]);
++            hi = __builtin_elementwise_max(hi, x[k]);
++            s2 += x[k] * x[k];
++        }
++        float bottom = 0.0f, top = 0.0f;
++        for (int k = 0; k < 8; ++k) {
++            bottom = std::min(bottom, lo[k]);
++            top    = std::max(top, hi[k]);
++        }
++        scale = 0.0f;
++        low   = bottom;
++        if (!(top > bottom))
++            return;
++        const F8 rms = std::sqrt(sum_of(s2) / 32.0f);
++        F8 w[4], wx[4], w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
++        for (int k = 0; k < 4; ++k) {
++            w[k]  = rms + __builtin_elementwise_abs(x[k]);
++            wx[k] = w[k] * x[k];
++            w1 += w[k];
++            w2 += wx[k];
++            w3 += wx[k] * x[k];
++        }
++        const float sw = sum_of(w1), sx = sum_of(w2), sxx = sum_of(w3);
++        float best = 3.4e38f;
++        for (const float cut : {1.5f, 0.8f, 0.1f, -0.6f}) {
++            float s = (top - bottom) / (static_cast<float>(most) - cut), m = bottom;
++            for (int turn = 0; turn < 3 && s > 0.0f; ++turn) {
++                const float inv = 1.0f / s;
++                F8 l1 = 0.0f, l2 = 0.0f, xl = 0.0f;
++                for (int k = 0; k < 4; ++k) {
++                    const F8 l = __builtin_convertvector(to_steps((x[k] - m) * inv, most), F8);
++                    l1 += w[k] * l;
++                    l2 += w[k] * l * l;
++                    xl += wx[k] * l;
++                }
++                const float sl = sum_of(l1), sll = sum_of(l2), sxl = sum_of(xl);
++                const float det = sw * sll - sl * sl;
++                if (!(det > 0.0f))
++                    break;
++                s = (sw * sxl - sx * sl) / det;
++                m = (sx * sll - sl * sxl) / det;
++                if (m > 0.0f) {
++                    m = 0.0f;
++                    s = sxl / sll;
++                }
++                const float error = sxx + sw * m * m + s * s * sll - 2.0f * (m * sx + s * sxl) + 2.0f * m * s * sl;
++                if (error < best && s > 0.0f) {
++                    best  = error;
++                    scale = s;
++                    low   = m;
++                }
++            }
++        }
++    }
++
++    // 256 values to one Q4_K or Q5_K block (ggml's layout): the scale of the scales and of the minima in F16, both for 8
++    // parts of 32 values in 6 bits each, for Q5_K the fifth bits of the values, and their 4 low bits
++    template <int BITS>
++    inline void f32_to_qk(const float* in, uint8_t* out) {
++        static_assert(BITS == 4 || BITS == 5);
++        constexpr int most = (1 << BITS) - 1;
++        F8 x[32];
++        std::memcpy(x, in, sizeof(x));
++        float scale[8], down[8];
++        float most_scale = 0.0f, most_down = 0.0f;
++        for (int j = 0; j < 8; ++j) {
++            float low;
++            fit_steps(x + 4 * j, most, scale[j], low);
++            down[j]    = -low;
++            most_scale = std::max(most_scale, scale[j]);
++            most_down  = std::max(most_down, down[j]);
++        }
++        const uint16_t hs = scale_to_f16(most_scale / 63.0f), hd = scale_to_f16(most_down / 63.0f);
++        const float ds = scale_from_f16(hs), dd = scale_from_f16(hd);
++        std::memcpy(out, &hs, 2);
++        std::memcpy(out + 2, &hd, 2);
++        uint8_t level[256];
++        int ls[8], ld[8];
++        for (int j = 0; j < 8; ++j) {
++            ls[j]           = ds > 0.0f ? std::min(63, static_cast<int>(scale[j] / ds + 0.5f)) : 0;
++            ld[j]           = dd > 0.0f ? std::min(63, static_cast<int>(down[j] / dd + 0.5f)) : 0;
++            const float s   = ds * static_cast<float>(ls[j]);
++            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
++            const float m   = dd * static_cast<float>(ld[j]);
++            for (int k = 0; k < 4; ++k) {
++                const B8 l = __builtin_convertvector(to_steps((x[4 * j + k] + m) * inv, most), B8);
++                std::memcpy(level + 32 * j + 8 * k, &l, 8);
++            }
++        }
++        for (int k = 0; k < 4; ++k) {
++            out[4 + k]  = static_cast<uint8_t>(ls[k] | (ls[k + 4] >> 4) << 6);
++            out[8 + k]  = static_cast<uint8_t>(ld[k] | (ld[k + 4] >> 4) << 6);
++            out[12 + k] = static_cast<uint8_t>((ls[k + 4] & 15) | (ld[k + 4] & 15) << 4);
++        }
++        uint8_t* low_bits = out + 16;
++        if (BITS == 5) {
++            for (int k = 0; k < 32; ++k) {
++                int high = 0;
++                for (int j = 0; j < 8; ++j)
++                    high |= (level[32 * j + k] >> 4) << j;
++                out[16 + k] = static_cast<uint8_t>(high);
++            }
++            low_bits += 32;
++        }
++        for (int part = 0; part < 4; ++part)
++            for (int k = 0; k < 32; ++k)
++                low_bits[32 * part + k] = static_cast<uint8_t>((level[64 * part + k] & 15) | (level[64 * part + 32 + k] & 15) << 4);
++    }
++
++    // n values (a multiple of 256) at src to Q4_K or Q5_K. `to_f32` reads 256 of them, `bytes` apart, into floats.
++    template <int BITS, class ToF32>
++    inline void to_qk(const void* src, size_t bytes, void* dst, int64_t n, ToF32&& to_f32) {
++        const auto* in = static_cast<const uint8_t*>(src);
++        auto* out      = static_cast<uint8_t*>(dst);
++        float x[QK_BLOCK];
++        for (int64_t b = 0; b < n / QK_BLOCK; ++b, in += bytes, out += BITS == 4 ? Q4K_BLOCK_BYTES : Q5K_BLOCK_BYTES) {
++            to_f32(in, x);
++            f32_to_qk<BITS>(x, out);
++        }
++    }
++
++    inline void bf16_to_f32(const uint8_t* in, float* out) {
++        for (int k = 0; k < QK_BLOCK; ++k) {
++            uint16_t h;
++            std::memcpy(&h, in + 2 * k, 2);
++            const uint32_t u = static_cast<uint32_t>(h) << 16;
++            std::memcpy(out + k, &u, 4);
++        }
++    }
++}  // namespace arq

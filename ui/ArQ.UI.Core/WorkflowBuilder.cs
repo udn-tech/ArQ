@@ -12,6 +12,11 @@ public sealed class GenerationRequest
 {
     public Mode Mode { get; init; }
     public string Prompt { get; init; } = "";
+
+    /// <summary>What should not be in the image. Empty (or only blanks): the workflow is the one without this field.
+    /// Written: it is used, and where the CFG would be 1 (which ignores it) the CFG goes up (WorkflowBuilder.Cfg).</summary>
+    public string NegativePrompt { get; init; } = "";
+
     public IReadOnlyList<LoraChoice> Loras { get; init; } = [];
     public int Steps { get; init; } = 8;
     public int Count { get; init; } = 1;
@@ -41,6 +46,9 @@ public sealed class GenerationRequest
 
     /// <summary>Fast mode (the sd-server option fast): the image changes a little.</summary>
     public bool Fast { get; init; }
+
+    /// <summary>The sd-server option precision, one of <see cref="Precisions.All"/>.</summary>
+    public string Precision { get; init; } = Precisions.Default;
 }
 
 /// <summary>Builds the ComfyUI workflow (API format) that sd-server reads at POST /arq/v1/workflow (arq_workflow.hpp).
@@ -71,12 +79,52 @@ public static class WorkflowBuilder
 
     /// <summary>The Turbo model (or a Turbo LoRA) at its own 8 steps takes its own sigmas; at other steps the simple schedule.</summary>
     public static bool UsesTurboSigmas(GenerationRequest r) =>
-        r.Runtime == QwenRuntime.Qwen21 && r.Steps == Runtimes.StepsTurbo21 &&
-        (Runtimes.IsTurboName(r.Model) || r.Loras.Any(l => l.Weight != 0 && Runtimes.IsTurboName(l.Name)));
+        r.Runtime == QwenRuntime.Qwen21 && r.Steps == Runtimes.StepsTurbo21 && IsTurbo(r);
 
-    /// <summary>The CFG used for a request (not shown in the window).</summary>
-    public static double Cfg(GenerationRequest r) =>
+    static bool IsTurbo(GenerationRequest r) =>
+        Runtimes.IsTurboName(r.Model) || r.Loras.Any(l => l.Weight != 0 && Runtimes.IsTurboName(l.Name));
+
+    /// <summary>The CFG with a negative prompt where it is 1 without one. At 1 only the prompt is computed, so the negative
+    /// has no effect; above 1 each step computes both. Chosen by looking at images on a real GPU. Qwen-Image 2.1 at its own
+    /// steps: at 4 everything written went away in an edit and in a text to image, at 3 some of it stayed; no burnt colours.</summary>
+    public const double NegativeCfg21 = 4.0;
+
+    /// <summary>The fewest steps at which Qwen-Image 2.1 takes NegativeCfg21, and the fewest at which it takes
+    /// NegativeCfgFewSteps. The fewer the steps, the lower the CFG at which the picture falls apart: at 12 steps 4 broke the face
+    /// of the subject, at 8 steps 3 did, and 2 did with some negative prompts.</summary>
+    public const int NegativeSteps21 = 20;
+
+    public const int NegativeStepsFew21 = 12;
+
+    /// <summary>For Qwen-Image 2.1 below NegativeStepsFew21.</summary>
+    public const double NegativeCfgLeast21 = 1.5;
+
+    /// <summary>For the models distilled for few steps (the AIO, the Lightning LoRAs, Turbo), and for 2.1 below NegativeSteps21.
+    /// Above 2 the newer AIO models burn the colours and Turbo goes dark. The effect is weaker than at 4: things get fewer, but
+    /// some may stay, and with the Lightning LoRA for edits a CFG up to 8 did not change that.</summary>
+    public const double NegativeCfgFewSteps = 2.0;
+
+    public static bool HasNegative(GenerationRequest r) => !string.IsNullOrWhiteSpace(r.NegativePrompt);
+
+    /// <summary>The CFG of a request without a negative prompt.</summary>
+    static double PlainCfg(GenerationRequest r) =>
         r.Runtime == QwenRuntime.Qwen21 ? 1.0 : r.Mode == Mode.Edit && r.ModelIsCheckpoint ? 1.0 : HasLightning(r.Loras) ? LightningCfg : TemplateCfg;
+
+    /// <summary>The CFG used for a request.</summary>
+    public static double Cfg(GenerationRequest r) => HasNegative(r) && NegativeRaisesCfg(r) ? NegativeCfg(r) : PlainCfg(r);
+
+    /// <summary>True when a negative prompt raises the CFG from 1, so each step takes about twice as long.</summary>
+    public static bool NegativeRaisesCfg(GenerationRequest r) => PlainCfg(r) == 1.0;
+
+    /// <summary>The CFG with a negative prompt.</summary>
+    public static double NegativeCfg(GenerationRequest r) =>
+        !NegativeRaisesCfg(r) ? PlainCfg(r)
+        : r.Runtime != QwenRuntime.Qwen21 || IsTurbo(r) ? NegativeCfgFewSteps
+        : r.Steps >= NegativeSteps21 ? NegativeCfg21
+        : r.Steps >= NegativeStepsFew21 ? NegativeCfgFewSteps : NegativeCfgLeast21;
+
+    /// <summary>True when the negative prompt works only weakly (few steps).</summary>
+    public static bool NegativeIsWeak(GenerationRequest r) => NegativeRaisesCfg(r) && NegativeCfg(r) <= NegativeCfgFewSteps;
 
     /// <summary>ModelSamplingAuraFlow shift of the template.</summary>
     public static double Shift(GenerationRequest r) =>
@@ -171,7 +219,7 @@ public static class WorkflowBuilder
         {
             w["7"] = Node("EmptySD3LatentImage", new JsonObject { ["width"] = r.Width, ["height"] = r.Height, ["batch_size"] = 1 });
             w["10"] = Node("CLIPTextEncode", new JsonObject { ["text"] = r.Prompt, ["clip"] = clip }, "positive");
-            w["11"] = Node("CLIPTextEncode", new JsonObject { ["text"] = T2INegative, ["clip"] = clip }, "negative");
+            w["11"] = Node("CLIPTextEncode", new JsonObject { ["text"] = HasNegative(r) ? r.NegativePrompt : T2INegative, ["clip"] = clip }, "negative");
             positive = Link("10");
             negative = Link("11");
         }
@@ -185,7 +233,20 @@ public static class WorkflowBuilder
                 ["upscale_method"] = "lanczos", ["megapixels"] = RefMegapixels(r), ["resolution_steps"] = 1, ["image"] = Link("6"),
             });
             w["7"] = Node("VAEEncode", new JsonObject { ["pixels"] = Link("14"), ["vae"] = vae });
-            if (newAio)
+            JsonObject EditPlus(string text, string title) => Node("TextEncodeQwenImageEditPlus",
+                new JsonObject { ["prompt"] = text, ["clip"] = clip, ["vae"] = vae, ["image1"] = Link("6") }, title);
+            if (HasNegative(r))
+            {
+                // A written negative is computed, so it takes the same node and the same source image as the prompt, as in the
+                // Comfy-Org edit templates: the two then differ only in the words, and the image stays close to the source.
+                w["10"] = EditPlus(r.Prompt, "positive");
+                w["11"] = EditPlus(r.NegativePrompt, "negative");
+                positive = Link("10");
+                negative = Link("11");
+                if (ScannerIs2511(r))
+                    (positive, negative) = TimestepZero(w, positive, negative);
+            }
+            else if (newAio)
             {
                 // official_qwen_rapid_aio_edit.json: Plus for both, the negative empty and without images (unused at cfg 1)
                 w["10"] = Node("TextEncodeQwenImageEditPlus",
@@ -215,24 +276,17 @@ public static class WorkflowBuilder
                 positive = Link("10");
                 negative = Link("11");
                 if (ModelScanner.Is2511(r.Model))
-                {
-                    w["12"] = Node("FluxKontextMultiReferenceLatentMethod",
-                        new JsonObject { ["reference_latents_method"] = "index_timestep_zero", ["conditioning"] = positive });
-                    w["13"] = Node("FluxKontextMultiReferenceLatentMethod",
-                        new JsonObject { ["reference_latents_method"] = "index_timestep_zero", ["conditioning"] = negative });
-                    positive = Link("12");
-                    negative = Link("13");
-                }
+                    (positive, negative) = TimestepZero(w, positive, negative);
             }
         }
 
         if (r.Mode == Mode.Edit && r.ModelIsCheckpoint && !newAio)
         {
-            // custom_qwen_image_i2i.json: ClownsharKSampler_Beta linear/euler, eta 0.5, cfg 1
+            // custom_qwen_image_i2i.json: ClownsharKSampler_Beta linear/euler, eta 0.5
             w["8"] = Node("ClownsharKSampler_Beta", new JsonObject
             {
                 ["eta"] = 0.5, ["sampler_name"] = "linear/euler", ["scheduler"] = "simple", ["steps"] = r.Steps, ["steps_to_run"] = -1,
-                ["denoise"] = 1.0, ["cfg"] = 1.0, ["seed"] = seed, ["sampler_mode"] = "standard", ["bongmath"] = true,
+                ["denoise"] = 1.0, ["cfg"] = Cfg(r), ["seed"] = seed, ["sampler_mode"] = "standard", ["bongmath"] = true,
                 ["model"] = model, ["positive"] = positive, ["negative"] = negative, ["latent_image"] = Link("7"),
             });
         }
@@ -250,8 +304,18 @@ public static class WorkflowBuilder
         return w;
     }
 
+    /// <summary>The nodes of the 2511 template that time the references at step zero.</summary>
+    static (Out Positive, Out Negative) TimestepZero(JsonObject w, Out positive, Out negative)
+    {
+        w["12"] = Node("FluxKontextMultiReferenceLatentMethod",
+            new JsonObject { ["reference_latents_method"] = "index_timestep_zero", ["conditioning"] = positive });
+        w["13"] = Node("FluxKontextMultiReferenceLatentMethod",
+            new JsonObject { ["reference_latents_method"] = "index_timestep_zero", ["conditioning"] = negative });
+        return (Link("12"), Link("13"));
+    }
+
     /// <summary>Qwen-Image 2.1, read by sd-server-qwen21 (patches/qwen21, arq_workflow.hpp). The shape and the values are the
-    /// ones of custom_qwen_image_21_edit.json and custom_qwen_image_21_t2i.json in tests/workflows: euler / simple, cfg 1, the
+    /// ones of custom_qwen_image_21_edit.json and custom_qwen_image_21_t2i.json in tests/workflows: euler / simple, the CFG of Cfg, the
     /// source scaled to the area with sides that are multiples of 32, and that same image as the reference (an output of
     /// another size shifts the picture). Turbo takes the sampler nodes of the official Turbo workflow.</summary>
     static JsonObject Build21(GenerationRequest r, long seed)
@@ -282,7 +346,7 @@ public static class WorkflowBuilder
         w["4"] = Node("QwenImage21Cache", new JsonObject { ["device"] = "auto", ["dtype"] = "default", ["model"] = model });
         model = Link("4");
 
-        var text = new JsonObject { ["prompt"] = r.Prompt, ["negative_prompt"] = "", ["clip"] = clip };
+        var text = new JsonObject { ["prompt"] = r.Prompt, ["negative_prompt"] = HasNegative(r) ? r.NegativePrompt : "", ["clip"] = clip };
         if (r.Mode == Mode.Edit)
         {
             w["6"] = Node("LoadImage", new JsonObject { ["image"] = "source.png" });
@@ -348,6 +412,8 @@ public static class WorkflowBuilder
         // left out when off: the request is then the same as without the mode
         if (r.Fast)
             options["fast"] = true;
+        if (r.Precision != Precisions.Default)
+            options["precision"] = r.Precision;
         if (options.Count > 0)
             body["options"] = options;
         return body;
@@ -356,7 +422,7 @@ public static class WorkflowBuilder
     /// <summary>The models of a tab, for sd-server --arq-preload. Only the model files matter: sd-server loads them with
     /// the same arguments as a job of the same tab, so the job finds the weights already read. No LoRA (merges run in jobs).</summary>
     public static GenerationRequest PreloadRequest(Mode mode, string model, bool checkpoint, string textEncoder, string vae,
-        QwenRuntime runtime = QwenRuntime.Qwen25xx, bool fast = false) => new()
+        QwenRuntime runtime = QwenRuntime.Qwen25xx, bool fast = false, string precision = Precisions.Default) => new()
     {
         Mode = mode,
         Prompt = "preload",
@@ -369,15 +435,21 @@ public static class WorkflowBuilder
         TextEncoder = textEncoder,
         Vae = vae,
         Fast = fast,
+        Precision = precision,
     };
 
     /// <summary>The body of sd-server --arq-preload: the workflow of <see cref="PreloadRequest"/>, no images.
-    /// Fast mode goes with it, since it loads a GGUF in another precision.</summary>
+    /// Fast mode and the precision go with it, since they change the precision the weights are loaded in.</summary>
     public static JsonObject PreloadBody(GenerationRequest r)
     {
         var body = new JsonObject { ["workflow"] = Build(r, 0, preload: true) };
+        var options = new JsonObject();
         if (r.Fast)
-            body["options"] = new JsonObject { ["fast"] = true };
+            options["fast"] = true;
+        if (r.Precision != Precisions.Default)
+            options["precision"] = r.Precision;
+        if (options.Count > 0)
+            body["options"] = options;
         return body;
     }
 

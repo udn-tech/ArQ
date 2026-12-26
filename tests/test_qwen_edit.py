@@ -124,6 +124,66 @@ def test_fast_21_loads_a_gguf_as_bf16():
     assert "wtype" not in load(model="D:/m/qwen-image-2.1-custom.safetensors", fast=True)
 
 
+RENDERERS = ((qwen_edit.render_script, EditParams), (qwen_edit.render_script_21, qwen_edit.Edit21Params))
+MARKS = {"auto": "arq_auto8", "8bit": "arq_8bit", "5bit": "arq_5bit", "4bit": "arq_4bit"}
+
+
+@pytest.mark.parametrize("precision", MARKS)
+def test_precision_adds_only_the_weight_type(precision):
+    mark = f', wtype = "{MARKS[precision]}"'
+    for render, params in RENDERERS:
+        for extra in ({}, {"fast": True}):
+            off, on = render(params(**extra)), render(params(precision=precision, **extra))
+            assert render(params(precision="16bit", **extra)) == off and "wtype" not in off
+            assert on.count(mark) == 1 and on.replace(mark, "") == off
+    # both copies of the model take the same type, or they would be read twice
+    split = qwen_edit.render_script(EditParams(cfg=4.0, multi_gpu="cfg", device2="SYCL1", precision=precision))
+    assert split.count(mark) == split.count("load_dit(") == 2
+
+
+def test_auto_8bit_is_the_old_name_of_auto():
+    for render, params in RENDERERS:
+        assert params().auto_8bit is False and params().precision == ""
+        auto = render(params(precision="auto"))
+        assert render(params(auto_8bit=True)) == render(params(auto_8bit=True, precision="auto")) == auto
+        assert render(params(auto_8bit=False)) == render(params())
+        assert "arq_4bit" in render(params(auto_8bit=False, precision="4bit"))
+        with pytest.raises(ValueError, match="auto_8bit"):
+            render(params(auto_8bit=True, precision="4bit"))
+
+
+def test_precision_with_a_gguf():
+    # the fast mode multiplies a GGUF as BF16: the server keeps it smaller when asked to, or when that does not fit
+    gguf = "D:/m/qwen-image-2.1-custom-Q8_0.gguf"
+    render = lambda **k: qwen_edit.render_script_21(qwen_edit.Edit21Params(model=gguf, **k))  # noqa: E731
+    for precision, mark in MARKS.items():
+        assert f'wtype = "{mark}:bf16")' in render(fast=True, precision=precision)
+        assert f'wtype = "{mark}")' in render(precision=precision)
+
+
+@pytest.mark.parametrize("bad", ["false", "true", 1, None])
+def test_auto_8bit_must_be_a_boolean(bad):
+    for render, params in RENDERERS:
+        with pytest.raises(ValueError, match="auto_8bit"):
+            render(params(auto_8bit=bad))
+
+
+@pytest.mark.parametrize("bad", ["3bit", "16", "Auto", 8, True])
+def test_unknown_precision(bad):
+    for render, params in RENDERERS:
+        with pytest.raises(ValueError, match="precision must be one of auto, 16bit"):
+            render(params(precision=bad))
+
+
+def test_precision_arguments(capsys):
+    for runtime in ((), ("--runtime", "21")):
+        for precision, mark in MARKS.items():
+            assert f'"{mark}"' in _printed(capsys, "--precision", precision, *runtime)
+        assert '"arq_auto8"' in _printed(capsys, "--auto-8bit", *runtime)
+        assert _printed(capsys, "--precision", "16bit", *runtime) == _printed(capsys, *runtime)
+        assert "wtype" not in _printed(capsys, *runtime)
+
+
 def test_fast_argument(capsys):
     assert "cache(" in _printed(capsys, "--fast") and "cache(" not in _printed(capsys)
     assert "cache(" in _printed(capsys, "--fast", "--runtime", "21")

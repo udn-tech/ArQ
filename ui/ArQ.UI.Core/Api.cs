@@ -18,7 +18,8 @@ public sealed record ApiContext(
     long MaxPixels,
     string TextEncoder21 = "",
     string Vae21 = "",
-    bool Fast = false)
+    bool Fast = false,
+    string Precision = Precisions.Default)
 {
     public string TextEncoderFor(QwenRuntime r) => r == QwenRuntime.Qwen21 ? TextEncoder21 : TextEncoder;
 
@@ -103,13 +104,16 @@ public static class ApiRequests
     /// the bytes as they are.</summary>
     public static GenerationRequest Parse(JsonObject o, Mode mode, ApiContext c, Func<byte[], int, byte[]>? turn = null)
     {
-        var known = new HashSet<string> { "mode", "prompt", "loras", "steps", "count", "seed", "size", "aspect", "image", "long_side", "model", "fast" };
+        var known = new HashSet<string> { "mode", "prompt", "negative_prompt", "loras", "steps", "count", "seed", "size", "aspect", "image", "long_side", "model", "fast", "precision", "auto_8bit" };
         foreach (var k in o.Select(p => p.Key))
             if (!known.Contains(k))
                 throw new ApiException($"unknown field {k} (known: {string.Join(", ", known)})");
         var prompt = Str(o, "prompt");
         if (string.IsNullOrWhiteSpace(prompt))
             throw new ApiException("prompt is needed");
+        // left out or empty: none (what is written in the window is not used, as with the prompt)
+        if (o["negative_prompt"] != null && Str(o, "negative_prompt") == null)
+            throw new ApiException("negative_prompt must be a string");
 
         // model: the window's choice, or one by name from the list
         var modelName = Str(o, "model");
@@ -215,6 +219,7 @@ public static class ApiRequests
         {
             Mode = mode,
             Prompt = prompt,
+            NegativePrompt = Str(o, "negative_prompt")?.Trim() ?? "",
             Loras = loras,
             Steps = steps,
             Count = count,
@@ -228,7 +233,22 @@ public static class ApiRequests
             TextEncoder = model.IsCheckpoint ? "" : c.TextEncoderFor(runtime),
             Vae = model.IsCheckpoint ? "" : c.VaeFor(runtime),
             Fast = Bool(o, "fast") ?? c.Fast,
+            Precision = PrecisionOf(o) ?? c.Precision,
         };
+    }
+
+    /// <summary>precision, or auto_8bit, the name of v1.7.0 (true: auto, false: 16bit). Null when the request has neither.</summary>
+    static string? PrecisionOf(JsonObject o)
+    {
+        var auto = Bool(o, "auto_8bit");
+        if (!o.ContainsKey("precision"))
+            return auto == null ? null : auto.Value ? Precisions.Auto : Precisions.Default;
+        var p = o["precision"] is JsonValue v && v.TryGetValue<string>(out var word) ? word : null;
+        if (!Precisions.IsKnown(p))
+            throw new ApiException($"precision must be one of {string.Join(", ", Precisions.All)}");
+        if (auto == true && p != Precisions.Auto)
+            throw new ApiException($"auto_8bit is precision \"auto\": leave it out to use precision \"{p}\"");
+        return p;
     }
 
     /// <summary>The models, LoRAs and sizes (GET /api/v1/models and the list_models tool).</summary>
@@ -264,8 +284,11 @@ public static class ApiRequests
             ["edit_long_sides"] = new JsonArray(Sizes.LongSides.Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
             ["edit_recommended_long_side"] = Sizes.RecommendedLongSide(c.MaxPixels),
             ["default_steps"] = new JsonObject { ["edit"] = c.EditSteps, ["t2i"] = c.T2ISteps },
-            // fast mode when a request leaves it out: the check box in the window
+            // fast mode and the precision when a request leaves them out: what the window has
             ["default_fast"] = c.Fast,
+            ["default_precision"] = c.Precision,
+            ["precisions"] = new JsonArray(Precisions.All.Select(p => (JsonNode)JsonValue.Create(p)).ToArray()),
+            ["default_auto_8bit"] = c.Precision == Precisions.Auto,
         };
     }
 
@@ -278,6 +301,8 @@ public static class ApiRequests
                 ["file"] = i.Path, ["seed"] = i.Seed, ["width"] = i.Width, ["height"] = i.Height, ["steps"] = i.Steps,
                 ["fast"] = i.Fast,
             };
+            if (i.Weights != null) // the precision that was used, and why
+                o["weights"] = i.Weights.ToJson();
             if (withPng)
                 o["png_base64"] = Convert.ToBase64String(i.Png);
             return (JsonNode)o;

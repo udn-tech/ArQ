@@ -87,7 +87,8 @@ generated = [
     "[*]_[*].png", "_seed*_steps*_*x*.png", "ArQ-*windows-x64*.zip", "ArQ.zip", "ArQ-UI.zip", "ArQ-UI.exe", "ArQ.UI.Lang.*.json",
     "ArQ-engine-README.txt", "README.txt", "RUNTIMES.json", "SHA256SUMS.txt", "sd-server*.exe", "sd-cli*.exe",
     "-qwen21.exe", "sd-server.log", "arq-ui-error.log", "server.log", "mem.csv", "CMakeCache.txt", "ggml*-tree.diff",
-    "sdcpp*-tree.diff", "local.bat", "settings.json", "preload.json", "summary.json", "graph.json", "nodes.yaml",
+    "sdcpp*-tree.diff", "local.bat", "settings.json", "plan.json", "download.zip",
+    "ArQ-UI.dll", "preload.json", "summary.json", "graph.json", "nodes.yaml",
     "sitecustomize.py", "notes.md", "vae_check.dgl", "vae_check.log", "vae_check.png",
 ]
 # Internal files that tools/release_github.py leaves out by name
@@ -108,7 +109,7 @@ licenses = [
 # Files of Windows, Visual Studio, oneAPI, ComfyUI and Codex
 others = [
     "dumpbin.exe", "explorer.exe", "icx.exe", "python.exe", "main.py", "config.toml", "setvars.bat", "vcvars64.bat",
-    "vc_redist.x64.exe", "kernel32.dll", "windows.h", "sycl.hpp", "esimd.hpp", "grf_size_properties.hpp",
+    "vc_redist.x64.exe", "kernel32.dll", "windows.h", "emmintrin.h", "sycl.hpp", "esimd.hpp", "grf_size_properties.hpp",
     "dxgi1_4.h", "dxgi.dll", "MSVCP140*.dll", "VCRUNTIME140*.dll", "dnnl.dll", "libhwloc-15.dll", "libmmd.dll",
     "mkl_*.dll",
     "svml_dispmd.dll", "sycl9.dll", "tbb12.dll", "tbbmalloc.dll", "tcm.dll", "umf.dll", "ur_*.dll", "ze_loader.dll",
@@ -126,6 +127,7 @@ zip = ["ADVAPI32.dll", "SHELL32.dll", "SHLWAPI.dll", "WINTRUST.dll", "WS2_32.dll
 # localhost, 127.0.0.1, 0.0.0.0, the documentation addresses (RFC 5737) and *.example are always allowed.
 prefixes = [
     "https://github.com/udn-tech/ArQ", "https://github.com/{GITHUB_REPO}",
+    "https://api.github.com/repos/udn-tech/ArQ/releases/latest",
     "https://github.com/leejet/stable-diffusion.cpp", "https://www.intel.com/", "https://pypi.org/simple",
     "https://files.pythonhosted.org/packages/", "http://h:1",
 ]

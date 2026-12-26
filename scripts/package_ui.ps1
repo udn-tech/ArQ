@@ -121,6 +121,8 @@ $('=' * 44)
 3. Write a prompt, pick LoRAs, steps, images and size, and press Generate.
 - Needs: Windows 11 x64, an Intel Arc GPU with its driver (Level Zero), 64 GB of RAM is comfortable.
 - The API and MCP (for agent apps) work only while ArQ UI is open. See README.md of ArQ for details.
+- "Check for updates" looks for a newer release on GitHub, and "Update" replaces the files of this folder with it.
+  ArQ UI contacts GitHub only when you click them.
 
 [日本語]
 1. このフォルダをどこかに広げて、ArQ-UI.exe をダブルクリックする。Python も .NET も要らない。
@@ -133,6 +135,7 @@ $('=' * 44)
 3. プロンプト・LoRA・ステップ数・枚数・大きさを選んで「生成」を押す。
 - 動く環境: Windows 11 x64・Intel Arc の GPU とドライバー（Level Zero）。メインメモリは 64GB あると楽。
 - API と MCP（エージェントのアプリから）は、ArQ UI を開いている間だけ使える。くわしくは ArQ の README.md。
+- 「更新を確認」で GitHub の新しい版を確かめ、「更新する」でこのフォルダの中身を入れ替える。押したときだけ通信する。
 
 [Build]
 - Name:        $Name

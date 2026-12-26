@@ -8,6 +8,7 @@ public sealed class TabSettings
 {
     public string Model { get; set; } = "";
     public string Prompt { get; set; } = "";
+    public string NegativePrompt { get; set; } = "";
     public List<LoraChoice> Loras { get; set; } = [];
     public int Steps { get; set; }
 
@@ -88,6 +89,12 @@ public sealed class AppSettings
     /// <summary>Fast mode, for both tabs: some steps are estimated from the ones before, so the image changes a little.
     /// False (the default): the same image as always.</summary>
     public bool Fast { get; set; }
+    /// <summary>For both tabs: the precision of the weights, one of <see cref="Precisions.All"/>. 16bit (the default): as they
+    /// are in the file.</summary>
+    public string Precision { get; set; } = "";
+    /// <summary>The check box of v1.7.0, only read: on becomes the precision "auto".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Auto8Bit { get; set; }
     /// <summary>How the image window compares an edit with its source: "single", "side" (the default) or "slide".</summary>
     public string ViewerCompare { get; set; } = CompareView.Key(CompareView.Default);
 
@@ -156,6 +163,9 @@ public sealed class AppSettings
             ApiKey = NewKey();
         if (Tab != "edit" && Tab != "t2i")
             Tab = "t2i";
+        if (!Precisions.IsKnown(Precision))
+            Precision = Auto8Bit == true ? Precisions.Auto : Precisions.Default;
+        Auto8Bit = null;
         ViewerCompare = CompareView.Key(CompareView.Parse(ViewerCompare));
         return this;
     }

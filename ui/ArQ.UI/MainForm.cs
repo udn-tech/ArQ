@@ -5,7 +5,7 @@ using ArQ.UI.Core;
 namespace ArQ.UI;
 
 /// <summary>The ArQ UI window: model folder, text-to-image (T2I), edit (I2I) and API / MCP tabs (in this order), output.</summary>
-public sealed class MainForm : Form, IArqBackend
+public sealed class MainForm : Form, IArqBackend, IUpdateHost
 {
     // ---- state ----
     readonly string settingsPath;
@@ -14,6 +14,11 @@ public sealed class MainForm : Form, IArqBackend
     readonly EngineManager engine;
     readonly Generator generator;
     readonly ApiHost api = new();
+    // no image begins once an update is about to close the window, and the other way round
+    readonly RunGate runs = new();
+    readonly UpdateFolder updateFolder = new(AppContext.BaseDirectory);
+    readonly UpdateSession updates;
+    readonly UpdateBar updateBar;
     ScanResult scan = new();
     GpuInfo? gpu;
     double vramGiB;
@@ -77,6 +82,8 @@ public sealed class MainForm : Form, IArqBackend
     readonly ComboBox longSide = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     readonly Label editSize = new() { AutoSize = true, Anchor = AnchorStyles.Left };
     readonly TextBox editPrompt = new() { Multiline = true, Height = 70, Width = 700, ScrollBars = ScrollBars.Vertical };
+    readonly TextBox editNegative = new() { Multiline = true, Height = 44, Width = 700, ScrollBars = ScrollBars.Vertical };
+    readonly Label editNegativeNote = new() { AutoSize = true };
     readonly LoraEditor editLoras = new() { Width = 700 };
     readonly NumericUpDown editSteps = new() { Minimum = 1, Maximum = 200, Width = 70 };
     readonly NumericUpDown editCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
@@ -87,6 +94,8 @@ public sealed class MainForm : Form, IArqBackend
     readonly ComboBox aspect = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
     readonly ComboBox t2iSize = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
     readonly TextBox t2iPrompt = new() { Multiline = true, Height = 70, Width = 700, ScrollBars = ScrollBars.Vertical };
+    readonly TextBox t2iNegative = new() { Multiline = true, Height = 44, Width = 700, ScrollBars = ScrollBars.Vertical };
+    readonly Label t2iNegativeNote = new() { AutoSize = true };
     readonly LoraEditor t2iLoras = new() { Width = 700 };
     readonly NumericUpDown t2iSteps = new() { Minimum = 1, Maximum = 200, Width = 70 };
     readonly NumericUpDown t2iCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
@@ -94,6 +103,11 @@ public sealed class MainForm : Form, IArqBackend
 
     // for both tabs: fast mode (the image changes a little)
     readonly CheckBox fast = new() { AutoSize = true };
+
+    // for both tabs: the precision of the weights, and what the last image was made with
+    readonly ComboBox precision = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
+    readonly Label weightsNote = new() { AutoSize = true, MaximumSize = new Size(940, 0), Visible = false };
+    WeightsPick? lastPick;
 
     // bottom
     readonly TextBox outputFolder = new() { ReadOnly = true, Width = 520 };
@@ -132,8 +146,8 @@ public sealed class MainForm : Form, IArqBackend
     {
     }
 
-    /// <summary>With another settings file (the tests must not touch the user's).</summary>
-    internal MainForm(string settingsFile)
+    /// <summary>With another settings file and another GitHub (the tests must not touch the user's, nor ask the real one).</summary>
+    internal MainForm(string settingsFile, UpdateClient? releases = null)
     {
         settingsPath = settingsFile;
         s = AppSettings.Load(settingsPath);
@@ -143,6 +157,8 @@ public sealed class MainForm : Form, IArqBackend
             s.OutputFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "ArQ-UI");
         L = new Localizer(s.Language);
         engine = new EngineManager(AppContext.BaseDirectory);
+        updates = new UpdateSession(releases ?? new UpdateClient(), updateFolder, runs, this);
+        updateBar = new UpdateBar(L, updates);
         generator = new Generator(async (r, ct) =>
         {
             if (!await EnsureEngineAsync(r))
@@ -187,9 +203,13 @@ public sealed class MainForm : Form, IArqBackend
         var width = Math.Max(300, ClientSize.Width - LogicalToDeviceUnits(60));
         foreach (var l in new[] { folderInfo, engineInfo, memNote, gpuInfo, ramInfo })
             l.MaximumSize = new Size(width, 0);
+        updateBar.FitNote(width);
         var inTab = Math.Max(300, width - LogicalToDeviceUnits(40));
         foreach (var l in new[] { apiIntro, apiHelp, apiState })
             l.MaximumSize = new Size(inTab, 0);
+        // as wide as the box above them
+        foreach (var (note, box) in new[] { (editNegativeNote, editNegative), (t2iNegativeNote, t2iNegative) })
+            note.MaximumSize = new Size(box.Width, 0);
         progress.Width = LogicalToDeviceUnits(240);
         FitStatus();
         FitThumbs();
@@ -357,6 +377,13 @@ public sealed class MainForm : Form, IArqBackend
         return f;
     }
 
+    static FlowLayoutPanel Stack(params Control[] cs)
+    {
+        var f = Row(cs);
+        f.FlowDirection = FlowDirection.TopDown;
+        return f;
+    }
+
     static TableLayoutPanel Grid()
     {
         // the page does not scroll: the grid takes its whole height and FitTabs makes the tabs tall enough
@@ -410,7 +437,7 @@ public sealed class MainForm : Form, IArqBackend
         // system
         var sys = Bind(new GroupBox { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(8, 4, 8, 4) }, "systemGroup");
         var sysFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-        sysFlow.Controls.AddRange([gpuInfo, ramInfo, engineInfo]);
+        sysFlow.Controls.AddRange([gpuInfo, ramInfo, engineInfo, updateBar]);
         sys.Controls.Add(sysFlow);
         Add(sys);
 
@@ -423,6 +450,7 @@ public sealed class MainForm : Form, IArqBackend
         AddRow(e, "sourceImage", Row(sourcePath, Bind(sourceBrowse, "browse"), sourcePic));
         AddRow(e, "longSide", Row(longSide, editSize));
         AddRow(e, "prompt", editPrompt);
+        AddRow(e, "negativePrompt", Stack(editNegative, editNegativeNote));
         AddRow(e, "lora", editLoras);
         AddRow(e, "steps", Row(editSteps, Bind(Caption(), "count"), editCount, Bind(Caption(), "seed"), editSeed));
         editTab.Controls.Add(e);
@@ -430,6 +458,7 @@ public sealed class MainForm : Form, IArqBackend
         AddRow(t, "model", t2iModel);
         AddRow(t, "size", Row(Bind(Caption(), "aspect"), aspect, t2iSize));
         AddRow(t, "prompt", t2iPrompt);
+        AddRow(t, "negativePrompt", Stack(t2iNegative, t2iNegativeNote));
         AddRow(t, "lora", t2iLoras);
         AddRow(t, "steps", Row(t2iSteps, Bind(Caption(), "count"), t2iCount, Bind(Caption(), "seed"), t2iSeed));
         t2iTab.Controls.Add(t);
@@ -458,6 +487,8 @@ public sealed class MainForm : Form, IArqBackend
         tabsRow = r.RowCount - 1;
         tabs.SizeChanged += (_, _) => FitTabs();
         Add(Bind(fast, "fast"));
+        Add(Row(Bind(Caption(), "precision"), precision));
+        Add(weightsNote);
         Add(memNote);
 
         // output + generate
@@ -525,6 +556,8 @@ public sealed class MainForm : Form, IArqBackend
         longSide.Name = "longSide";
         editSize.Name = "editSize";
         editPrompt.Name = "editPrompt";
+        editNegative.Name = "editNegative";
+        editNegativeNote.Name = "editNegativeNote";
         editLoras.Name = "editLoras";
         editSteps.Name = "editSteps";
         editCount.Name = "editCount";
@@ -533,11 +566,15 @@ public sealed class MainForm : Form, IArqBackend
         aspect.Name = "aspect";
         t2iSize.Name = "t2iSize";
         t2iPrompt.Name = "t2iPrompt";
+        t2iNegative.Name = "t2iNegative";
+        t2iNegativeNote.Name = "t2iNegativeNote";
         t2iLoras.Name = "t2iLoras";
         t2iSteps.Name = "t2iSteps";
         t2iCount.Name = "t2iCount";
         t2iSeed.Name = "t2iSeed";
         fast.Name = "fast";
+        precision.Name = "precision";
+        weightsNote.Name = "weightsNote";
         outputFolder.Name = "outputFolder";
         outputBrowse.Name = "outputBrowse";
         outputOpen.Name = "outputOpen";
@@ -566,7 +603,11 @@ public sealed class MainForm : Form, IArqBackend
 
     void WireEvents()
     {
-        Shown += async (_, _) => await StartupAsync();
+        Shown += async (_, _) =>
+        {
+            FinishUpdate();
+            await StartupAsync();
+        };
         FormClosing += OnClosing;
         language.SelectedIndexChanged += (_, _) =>
         {
@@ -605,6 +646,11 @@ public sealed class MainForm : Form, IArqBackend
             SaveSettings();
             UpdateMemNote();
         };
+        precision.SelectedIndexChanged += (_, _) =>
+        {
+            SaveSettings();
+            UpdateMemNote();
+        };
         tabs.SelectedIndexChanged += (_, _) =>
         {
             if (tabs.SelectedTab == apiTab)
@@ -625,8 +671,17 @@ public sealed class MainForm : Form, IArqBackend
                 KeepShared();
                 UpdateMemNote();
             };
-        editLoras.Changed += UpdateMemNote;
-        t2iLoras.Changed += UpdateMemNote;
+        foreach (var edit in new[] { false, true })
+        {
+            var tab = edit;
+            LorasOf(tab).Changed += () =>
+            {
+                UpdateMemNote();
+                UpdateNegativeNote(tab); // a Lightning LoRA changes the CFG
+            };
+            NegativeOf(tab).TextChanged += (_, _) => UpdateNegativeNote(tab);
+            StepsOf(tab).ValueChanged += (_, _) => UpdateNegativeNote(tab); // so do few steps with 2.1
+        }
         longSide.SelectedIndexChanged += (_, _) => UpdateEditSize();
         aspect.SelectedIndexChanged += (_, _) =>
         {
@@ -690,6 +745,8 @@ public sealed class MainForm : Form, IArqBackend
         outputFolder.Text = s.OutputFolder;
         editPrompt.Text = s.Edit.Prompt;
         t2iPrompt.Text = s.T2I.Prompt;
+        editNegative.Text = s.Edit.NegativePrompt;
+        t2iNegative.Text = s.T2I.NegativePrompt;
         foreach (var edit in new[] { false, true })
         {
             LorasOf(edit).Value = TabOf(edit).LorasOf(shown[edit].Runtime);
@@ -703,6 +760,9 @@ public sealed class MainForm : Form, IArqBackend
             aspect.Items.Add(a.Aspect);
         aspect.SelectedIndex = Math.Max(0, Array.FindIndex(Sizes.T2I, a => a.Aspect == s.T2I.Aspect));
         fast.Checked = s.Fast;
+        foreach (var p in Precisions.All)
+            precision.Items.Add(new Choice<string>(p, () => T(Precisions.WordKey(p))));
+        precision.SelectedIndex = Array.IndexOf(Precisions.All, s.Precision);
         editMode = s.Tab == "edit";
         tabs.SelectedTab = editMode ? editTab : t2iTab;
         apiPort.Value = s.ApiPort;
@@ -723,6 +783,8 @@ public sealed class MainForm : Form, IArqBackend
         KeepShared();
         s.Edit.Prompt = editPrompt.Text;
         s.T2I.Prompt = t2iPrompt.Text;
+        s.Edit.NegativePrompt = editNegative.Text;
+        s.T2I.NegativePrompt = t2iNegative.Text;
         KeepTab(edit: true);
         KeepTab(edit: false);
         s.Edit.Count = (int)editCount.Value;
@@ -736,6 +798,7 @@ public sealed class MainForm : Form, IArqBackend
             s.T2I.Size = $"{sz.Value.Width}x{sz.Value.Height}";
         s.Tab = editMode ? "edit" : "t2i";
         s.Fast = fast.Checked;
+        s.Precision = ChosenPrecision;
         s.ApiEnabled = apiOn.Checked;
         s.ApiPort = (int)apiPort.Value;
         try
@@ -798,6 +861,8 @@ public sealed class MainForm : Form, IArqBackend
     }
 
     /// <summary>Re-reads the labels of the combo items (after a language change) and keeps the selection.</summary>
+    string ChosenPrecision => (precision.SelectedItem as Choice<string>)?.Value ?? s.Precision;
+
     static void RelabelCombo(ComboBox c)
     {
         var items = c.Items.Cast<object>().ToArray();
@@ -830,6 +895,9 @@ public sealed class MainForm : Form, IArqBackend
         editLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
         t2iLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
         tips.SetToolTip(fast, T("fastTip"));
+        tips.SetToolTip(precision, T("precisionTip"));
+        RelabelCombo(precision);
+        UpdateWeightsNote();
         editSeed.PlaceholderText = T("seedRandom");
         t2iSeed.PlaceholderText = T("seedRandom");
         RelabelCombo(longSide);
@@ -838,7 +906,10 @@ public sealed class MainForm : Form, IArqBackend
         UpdateFolderInfo();
         UpdateHardwareInfo();
         UpdateEngineInfo();
+        updateBar.ShowState();
         UpdateMemNote();
+        UpdateNegativeNote(edit: true);
+        UpdateNegativeNote(edit: false);
         UpdateApiTexts();
         RenderStatus();
         RetipThumbs();
@@ -1004,6 +1075,8 @@ public sealed class MainForm : Form, IArqBackend
 
     LoraEditor LorasOf(bool edit) => edit ? editLoras : t2iLoras;
 
+    TextBox NegativeOf(bool edit) => edit ? editNegative : t2iNegative;
+
     NumericUpDown StepsOf(bool edit) => edit ? editSteps : t2iSteps;
 
     ModelFile? ModelOf(bool edit) => (edit ? editModel : t2iModel).SelectedItem as ModelFile;
@@ -1045,6 +1118,32 @@ public sealed class MainForm : Form, IArqBackend
         FillShared();
         UpdateModelEnablement();
         UpdateMemNote();
+        UpdateNegativeNote(edit);
+    }
+
+    /// <summary>The line under the negative prompt: what an empty box does, and what a written one costs with the model and
+    /// the LoRAs of the tab. It is always there, so the window does not move at the first letter.</summary>
+    void UpdateNegativeNote(bool edit)
+    {
+        var note = edit ? editNegativeNote : t2iNegativeNote;
+        if (ModelOf(edit) is not { } model)
+        {
+            note.Text = T("negativeEmpty");
+            note.ForeColor = SystemColors.GrayText;
+            return;
+        }
+        var r = new GenerationRequest
+        {
+            Mode = edit ? Mode.Edit : Mode.T2I, Model = model.Name, ModelIsCheckpoint = model.IsCheckpoint, Runtime = model.Runtime,
+            Loras = LorasOf(edit).Value, Steps = (int)StepsOf(edit).Value, NegativePrompt = NegativeOf(edit).Text,
+        };
+        var written = WorkflowBuilder.HasNegative(r);
+        var slower = WorkflowBuilder.NegativeRaisesCfg(r);
+        note.Text = slower
+            ? T(written ? "negativeSlower" : "negativeEmptySlower", WorkflowBuilder.NegativeCfg(r).ToString("0.#", CultureInfo.InvariantCulture))
+              + (WorkflowBuilder.NegativeIsWeak(r) ? T("negativeWeak") : "")
+            : T(written ? "negativeSame" : "negativeEmpty");
+        note.ForeColor = written && slower ? Color.DarkOrange : SystemColors.GrayText;
     }
 
     void KeepShared()
@@ -1127,22 +1226,58 @@ public sealed class MainForm : Form, IArqBackend
             memNote.Text = "";
             return;
         }
-        var c = MemoryPlan.CheckRam(modelBytes, loraBytes, ramLimit, stepBytes);
+        var chosen = ChosenPrecision;
+        var held = "";
+        RamCheck c;
+        if (ModelOf(editMode) is not { } model)
+            c = MemoryPlan.CheckRam(modelBytes, loraBytes, ramLimit, stepBytes);
+        else if (chosen == Precisions.Auto)
+        {
+            c = MemoryPlan.CheckRam(modelBytes, loraBytes, ramLimit, stepBytes);
+            var small = ModelScanner.HeldStep(model, fast.Checked, "8bit").Bytes;
+            if (MemoryPlan.Holds8Bit(stepBytes, small, ramLimit, model.Runtime))
+            {
+                memNote.Text = T("ramAuto8Bit", F1(c.StepGiB), c.LimitGiB, F1((small + loraBytes) / MemoryPlan.GiB));
+                memNote.ForeColor = Color.DarkOrange;
+                return;
+            }
+        }
+        else
+        {
+            // the estimate counts the weights in the precision they will be held in
+            var (bytes, bits) = ModelScanner.HeldStep(model, fast.Checked, chosen);
+            c = MemoryPlan.CheckRam(modelBytes - stepBytes + bytes, loraBytes, ramLimit, bytes);
+            if (bits < Precisions.Bits(chosen) || (bits < 16 && bytes == stepBytes))
+                held = T("ramFileBits", bits) + " ";
+            else if (bits < 16)
+                held = T("ramPacked", bits, F1(bytes / MemoryPlan.GiB), F1(stepBytes / MemoryPlan.GiB)) + " ";
+        }
         if (c.IsShort)
         {
-            memNote.Text = T("ramShort", F1(c.ShortGiB), F1(c.StepGiB), c.LimitGiB, Math.Ceiling(c.ExtraSecondsPerStep).ToString(CultureInfo.InvariantCulture),
+            memNote.Text = held + T("ramShort", F1(c.ShortGiB), F1(c.StepGiB), c.LimitGiB, Math.Ceiling(c.ExtraSecondsPerStep).ToString(CultureInfo.InvariantCulture),
                 MemoryPlan.DiskReadGBps.ToString(CultureInfo.InvariantCulture), c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
             memNote.ForeColor = Color.DarkOrange;
         }
         else if (c.TakesTurns)
         {
-            memNote.Text = T("ramTurns", F1(c.WeightsGiB), F1(c.StepGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
+            memNote.Text = held + T("ramTurns", F1(c.WeightsGiB), F1(c.StepGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
             memNote.ForeColor = SystemColors.GrayText;
         }
         else
         {
-            memNote.Text = T("ramOk", F1(c.WeightsGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
+            memNote.Text = held + T("ramOk", F1(c.WeightsGiB), c.LimitGiB, c.NeededRamNoLoraGB, c.NeededRamWithLoraGB);
             memNote.ForeColor = SystemColors.GrayText;
+        }
+    }
+
+    /// <summary>The precision sd-server held the weights of the last image in, and why.</summary>
+    void UpdateWeightsNote()
+    {
+        weightsNote.Visible = lastPick != null;
+        if (lastPick is { } p)
+        {
+            weightsNote.Text = T(p.WordKey, p.Bits, F1(p.NeedGiB), F1(p.HeldGiB), F1(p.RoomGiB));
+            weightsNote.ForeColor = p.Reason == "memory_short" ? Color.DarkOrange : SystemColors.GrayText;
         }
     }
 
@@ -1220,7 +1355,7 @@ public sealed class MainForm : Form, IArqBackend
 
     /// <summary>The same for the models of a request (sd-server is started for it).</summary>
     static GenerationRequest PreloadRequest(GenerationRequest r) =>
-        WorkflowBuilder.PreloadRequest(r.Mode, r.Model, r.ModelIsCheckpoint, r.TextEncoder, r.Vae, r.Runtime, r.Fast);
+        WorkflowBuilder.PreloadRequest(r.Mode, r.Model, r.ModelIsCheckpoint, r.TextEncoder, r.Vae, r.Runtime, r.Fast, r.Precision);
 
     /// <summary>--max-ram from the memory free right now (before sd-server starts, after our old one has stopped).</summary>
     void MeasureRam()
@@ -1241,7 +1376,7 @@ public sealed class MainForm : Form, IArqBackend
         if (!checkpoint && (te == null || v == null))
             return null;
         return WorkflowBuilder.PreloadRequest(edit ? Mode.Edit : Mode.T2I, model.Name, checkpoint,
-            checkpoint ? "" : te!.Name, checkpoint ? "" : v!.Name, model.Runtime, fast.Checked);
+            checkpoint ? "" : te!.Name, checkpoint ? "" : v!.Name, model.Runtime, fast.Checked, ChosenPrecision);
     }
 
     /// <summary>Writes the preload body next to the engine log; null when there is nothing to preload.</summary>
@@ -1380,6 +1515,7 @@ public sealed class MainForm : Form, IArqBackend
         {
             Mode = edit ? Mode.Edit : Mode.T2I,
             Prompt = prompt,
+            NegativePrompt = NegativeOf(edit).Text.Trim(),
             Loras = (edit ? editLoras : t2iLoras).Value,
             Steps = (int)(edit ? editSteps : t2iSteps).Value,
             Count = (int)(edit ? editCount : t2iCount).Value,
@@ -1394,12 +1530,13 @@ public sealed class MainForm : Form, IArqBackend
             TextEncoder = checkpoint ? "" : te!.Name,
             Vae = checkpoint ? "" : v!.Name,
             Fast = fast.Checked,
+            Precision = ChosenPrecision,
         };
     }
 
     async Task GenerateAsync()
     {
-        if (runCts != null)
+        if (runCts != null || runs.Closed)
             return;
         GenerationRequest r;
         try
@@ -1477,6 +1614,7 @@ public sealed class MainForm : Form, IArqBackend
     /// <summary>Runs on the shared queue and shows the progress and the images in the window (also for API runs).</summary>
     async Task<List<GeneratedImage>> RunGeneratorAsync(GenerationRequest r, string prefix, CancellationToken ct)
     {
+        using var run = runs.Enter();
         var p = new SyncProgress<GenerationProgress>(g => SafeInvoke(() => ShowProgress(g, prefix)));
         return await generator.RunAsync(r, s.OutputFolder, p, img => SafeInvoke(() => AddThumb(img)), ct);
     }
@@ -1506,6 +1644,11 @@ public sealed class MainForm : Form, IArqBackend
 
     void AddThumb(GeneratedImage img)
     {
+        if (img.Weights != null)
+        {
+            lastPick = img.Weights;
+            UpdateWeightsNote();
+        }
         var pic = new PictureBox { Width = ThumbSize, Height = ThumbSize, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle, Cursor = Cursors.Hand, Margin = new Padding(LogicalToDeviceUnits(3)) };
         SetThumbImage(pic, img, ThumbGrid.ImagePixels(ThumbSize));
         pic.Tag = img;
@@ -1559,7 +1702,8 @@ public sealed class MainForm : Form, IArqBackend
     {
         var modes = CompareView.Modes.ToDictionary(m => m, m => T(CompareView.WordKey(m)));
         var viewer = new ImageViewer(img, MadeImages, new ImageViewer.Texts(
-            T("viewerTitle"), T("viewerSource"), T("viewerResult"), i => T("viewerPrompt", i.Prompt),
+            T("viewerTitle"), T("viewerSource"), T("viewerResult"),
+            i => T("viewerPrompt", i.Prompt) + (i.NegativePrompt.Length > 0 ? Environment.NewLine + T("viewerNegative", i.NegativePrompt) : ""),
             i => T("viewerInfo", Duration(i.Elapsed), i.Width, i.Height, i.Steps, i.Seed),
             T("viewerOpen"), T("viewerClose"), T("viewerNoImage"), T("viewerCompare"), modes, T("viewerSlideHint"),
             T("viewerPrevious"), T("viewerNext")),
@@ -1633,7 +1777,8 @@ public sealed class MainForm : Form, IArqBackend
             maxPixels,
             SharedFor(QwenRuntime.Qwen21).TextEncoder?.Name ?? "",
             SharedFor(QwenRuntime.Qwen21).Vae?.Name ?? "",
-            fast.Checked);
+            fast.Checked,
+            ChosenPrecision);
         if (InvokeRequired)
             Invoke(Read);
         else
@@ -1647,6 +1792,33 @@ public sealed class MainForm : Form, IArqBackend
     (byte[] Bytes, string MimeType) IArqBackend.Preview(byte[] png) => ImageCodec.Preview(png);
 
     byte[] IArqBackend.Turn(byte[] image, int orientation) => ImageCodec.Turn(image, orientation);
+
+    // ================================================================ update
+
+    /// <summary>What the last update came to, read before the window was made.</summary>
+    internal void ShowUpdateOutcome(UpdateOutcome? last) => updateBar.ShowOutcome(last);
+
+    /// <summary>The window is open: the updater need not go back to the version before, and what it left can go.</summary>
+    void FinishUpdate()
+    {
+        if (!updateFolder.Exists)
+            return;
+        UpdateStart.SayStarted(updateFolder);
+        updates.Before = UpdateStart.CleanUpAsync(updateFolder, Program.UpdaterRuns, CancellationToken.None);
+    }
+
+    List<ProcessRef> IUpdateHost.Processes()
+    {
+        using var self = Process.GetCurrentProcess();
+        List<ProcessRef> all = [ProcessRef.Of(self)];
+        if (engine.OwnProcess is { } own)
+            all.Add(own);
+        return all;
+    }
+
+    void IUpdateHost.StartUpdater(UpdateFolder folder) => Program.StartUpdater(folder);
+
+    void IUpdateHost.Close() => Close();
 
     // ================================================================ closing
 
@@ -1662,6 +1834,7 @@ public sealed class MainForm : Form, IArqBackend
         Enabled = false;
         SetStatus("statusClosing");
         runCts?.Cancel();
+        await updates.StopAsync(TimeSpan.FromSeconds(5));
         try
         {
             await api.StopAsync();

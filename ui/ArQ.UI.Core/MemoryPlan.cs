@@ -110,6 +110,16 @@ public static class MemoryPlan
             NeededRamGB(models + Math.Max(loras, TypicalLoraGiB)));
     }
 
+    /// <summary>The part of --max-ram the Qwen-Image 2.1 engine keeps free for the weights being read.</summary>
+    public const int ReadAhead21GiB = 2;
+
+    /// <summary>Whether sd-server will hold the weights as 8-bit with the precision "auto": the same rule as its own
+    /// (arq_weights.hpp), for the guide before the first image.</summary>
+    /// <param name="stepBytes">What every step reads of the model, as it is in the file.</param>
+    /// <param name="step8BitBytes">The same with 8-bit weights.</param>
+    public static bool Holds8Bit(long stepBytes, long step8BitBytes, int limitGiB, QwenRuntime runtime) =>
+        Precisions.Worth(step8BitBytes, stepBytes) && stepBytes > (limitGiB - (runtime == QwenRuntime.Qwen21 ? ReadAhead21GiB : 0)) * GiB;
+
     /// <summary>When no LoRA is chosen yet, "with a LoRA" assumes one of this size (the one used in tests is 0.55 GB).</summary>
     public const double TypicalLoraGiB = 0.5;
 

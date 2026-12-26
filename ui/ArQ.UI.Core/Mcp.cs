@@ -33,11 +33,26 @@ public sealed class McpHandler(IArqBackend backend)
     static JsonObject Common(JsonObject props)
     {
         props["prompt"] = new JsonObject { ["type"] = "string", ["description"] = "What to draw (or how to change the image). English or Chinese works best." };
+        props["negative_prompt"] = new JsonObject
+        {
+            ["type"] = "string",
+            ["description"] = "What should not be in the image, as a list of words (\"plants, lamp\"), not as a sentence with \"no\". Leave out for none. " +
+                              "With Qwen-Image 2.1, the AIO models and the Lightning or Turbo LoRAs it makes each step take about twice as long; with the other models the time stays the same. " +
+                              "With those LoRAs, the AIO models and Qwen-Image 2.1 below 20 steps the effect is weaker: things get fewer, but some may stay.",
+        };
         props["loras"] = LoraSchema();
         props["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out to use ArQ UI's setting." };
         props["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of images (each with the next seed). Default 1." };
         props["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first image. Leave out for a random one." };
         props["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the image differs a little from the normal one with the same seed (some steps are estimated from the ones before). false: the normal image. Leave out to use ArQ UI's setting." };
+        props["precision"] = new JsonObject
+        {
+            ["type"] = "string",
+            ["enum"] = new JsonArray(Precisions.All.Select(p => (JsonNode)JsonValue.Create(p)).ToArray()),
+            ["description"] = "Precision of the model's weights. 16bit: as in the file, the best image. 8bit: about half the memory, and the image changes a little. 5bit: about 35%, and it changes more. 4bit: about 30%, but words written in the image and fine shapes may break. " +
+                              "auto: 16bit while memory is enough, 8bit when it is not (faster than reading from disk at every step). A file that is smaller already stays as it is. Leave out to use ArQ UI's setting.",
+        };
+        props["auto_8bit"] = new JsonObject { ["type"] = "boolean", ["description"] = "Older name: true is precision auto, false is 16bit. Use precision instead." };
         props["model"] = new JsonObject { ["type"] = "string", ["description"] = "Model name from list_models. Leave out to use the one chosen in ArQ UI." };
         return props;
     }
@@ -162,7 +177,7 @@ public sealed class McpHandler(IArqBackend backend)
                         var (bytes, mime) = backend.Preview(image.Png);
                         content.Add(new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(bytes), ["mimeType"] = mime });
                     }
-                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, seed {i.Seed}, {i.Steps} steps{(i.Fast ? ", fast mode" : "")})");
+                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, seed {i.Seed}, {i.Steps} steps{(i.Fast ? ", fast mode" : "")}{(i.Weights is { } w ? $", {w.Bits}-bit weights{(w.Reason == "memory_short" ? ": memory was short" : "")}" : "")})");
                     content.Add(new JsonObject { ["type"] = "text", ["text"] = string.Join("\n", lines) });
                     return new JsonObject { ["content"] = content, ["isError"] = false };
                 }

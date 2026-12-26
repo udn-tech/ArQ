@@ -60,7 +60,106 @@ public class WorkflowBuilderTests
             Mode = Mode.T2I, Prompt = "A red fox in the snow, photo.", Steps = 25, Width = 1152, Height = 864, Runtime = QwenRuntime.Qwen21,
             Model = "qwen-image-2.1-custom-Q8_0.gguf", TextEncoder = "qwen3vl_8b_bf16.safetensors", Vae = "qwen_image_2.1_vae_bf16.safetensors",
         }, 42),
+        // with a negative prompt
+        ["edit_aio_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "Put the cat in a living room.", NegativePrompt = Unwanted, Steps = 8, Width = 1024, Height = 768,
+            SourceImage = Png, Model = "Qwen-Rapid-AIO-example.safetensors", ModelIsCheckpoint = true,
+        }, 42),
+        ["edit_aio_v23_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "Put the cat in a living room.", NegativePrompt = Unwanted, Steps = 4, Width = 1024, Height = 768,
+            SourceImage = Png, Model = "Qwen-Rapid-AIO-example-v23.safetensors", ModelIsCheckpoint = true,
+        }, 42),
+        ["edit_2511_lightning_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "Put the cat in a living room.", NegativePrompt = Unwanted, Steps = 4, Width = 768, Height = 1024, SourceImage = Png,
+            Loras = [new("Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors", 1.0)],
+            Model = "qwen_image_edit_2511_bf16.safetensors", TextEncoder = "qwen_2.5_vl_7b_fp8_scaled.safetensors", Vae = "qwen_image_vae.safetensors",
+        }, 1),
+        ["t2i_2512_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.T2I, Prompt = "A living room, photo.", NegativePrompt = Unwanted, Steps = 20, Width = 1024, Height = 1024,
+            Model = "qwen_image_2512_fp8_e4m3fn.safetensors", TextEncoder = "qwen_2.5_vl_7b_fp8_scaled.safetensors", Vae = "qwen_image_vae.safetensors",
+        }, 42),
+        ["edit_21_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.Edit, Prompt = "Put the cat in a living room.", NegativePrompt = Unwanted, Steps = 25, Width = 1024, Height = 768,
+            SourceImage = Png, Runtime = QwenRuntime.Qwen21,
+            Model = "qwen_image_2.1_bf16.safetensors", TextEncoder = "qwen3vl_8b_bf16.safetensors", Vae = "qwen_image_2.1_vae_bf16.safetensors",
+        }, 42),
+        ["t2i_21_turbo_negative.json"] = (new GenerationRequest
+        {
+            Mode = Mode.T2I, Prompt = "A living room, photo.", NegativePrompt = Unwanted, Steps = 8, Width = 1024, Height = 1024, Runtime = QwenRuntime.Qwen21,
+            Model = "qwen_image_2.1_turbo_bf16.safetensors", TextEncoder = "qwen3vl_8b_bf16.safetensors", Vae = "qwen_image_2.1_vae_bf16.safetensors",
+        }, 42),
     };
+
+    const string Unwanted = "plants, lamp";
+
+    /// <summary>Every kind of model, for both tabs: (mode, runtime, checkpoint, model, LoRA, steps, CFG without a negative, with one).</summary>
+    public static TheoryData<Mode, QwenRuntime, bool, string, string, int, double, double> CfgCases => new()
+    {
+        { Mode.Edit, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "", 20, 1, WorkflowBuilder.NegativeCfg21 },
+        { Mode.T2I, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "", 20, 1, WorkflowBuilder.NegativeCfg21 },
+        { Mode.Edit, QwenRuntime.Qwen21, true, "qwen-image-2.1-merged-aio.safetensors", "", 20, 1, WorkflowBuilder.NegativeCfg21 },
+        { Mode.Edit, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "", 19, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.T2I, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "", 12, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.T2I, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "", 11, 1, WorkflowBuilder.NegativeCfgLeast21 },
+        { Mode.Edit, QwenRuntime.Qwen21, true, "qwen-image-2.1-merged-aio.safetensors", "", 8, 1, WorkflowBuilder.NegativeCfgLeast21 },
+        { Mode.T2I, QwenRuntime.Qwen21, false, "qwen_image_2.1_turbo_bf16.safetensors", "", 25, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.T2I, QwenRuntime.Qwen21, false, "qwen_image_2.1_turbo_bf16.safetensors", "", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.Edit, QwenRuntime.Qwen21, false, "qwen_image_2.1_bf16.safetensors", "Qwen-2.1-Turbo-8steps.safetensors", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.Edit, QwenRuntime.Qwen25xx, true, "Qwen-Rapid-AIO-example.safetensors", "", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.Edit, QwenRuntime.Qwen25xx, true, "Qwen-Rapid-AIO-example-v23.safetensors", "", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.Edit, QwenRuntime.Qwen25xx, false, "qwen_image_edit_2511_bf16.safetensors", "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.T2I, QwenRuntime.Qwen25xx, false, "qwen_image_2512_fp8_e4m3fn.safetensors", "Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors", 8, 1, WorkflowBuilder.NegativeCfgFewSteps },
+        { Mode.Edit, QwenRuntime.Qwen25xx, false, "qwen_image_edit_2511_bf16.safetensors", "", 20, 4, 4 },
+        { Mode.T2I, QwenRuntime.Qwen25xx, false, "qwen_image_2512_fp8_e4m3fn.safetensors", "", 20, 4, 4 },
+    };
+
+    /// <summary>What is written reaches the sampler at a CFG that uses it; an empty box (or blanks) leaves the workflow as it is
+    /// without the field. The fast mode and the precision stay options of their own.</summary>
+    [Theory]
+    [MemberData(nameof(CfgCases))]
+    public void NegativePromptIsUsedOnlyWhenWritten(Mode mode, QwenRuntime runtime, bool checkpoint, string model, string lora, int steps, double plain, double withNegative)
+    {
+        GenerationRequest R(string negative, bool fast = false, string precision = "16bit") => new()
+        {
+            Mode = mode, Runtime = runtime, ModelIsCheckpoint = checkpoint, Model = model, Prompt = "a room", NegativePrompt = negative,
+            Loras = lora.Length > 0 ? [new LoraChoice(lora, 1)] : [], Steps = steps, Width = 1024, Height = 1024, TextEncoder = "t", Vae = "v",
+            SourceImage = mode == Mode.Edit ? Png : null, Fast = fast, Precision = precision,
+        };
+        (string Text, JsonObject? Node, double Cfg) Negative(GenerationRequest r)
+        {
+            var w = WorkflowBuilder.Build(r, 3);
+            var sampler = w.Select(p => p.Value!["inputs"]!.AsObject()).Single(i => i.ContainsKey("cfg"));
+            var id = sampler["negative"]![0]!.ToString();
+            while (w[id]!["inputs"]!["conditioning"] is { } next)
+                id = next[0]!.ToString();
+            var i = w[id]!["inputs"]!.AsObject();
+            return ((i["negative_prompt"] ?? i["prompt"] ?? i["text"])!.ToString(), w[id]!.AsObject(), (double)sampler["cfg"]!);
+        }
+        var empty = WorkflowBuilder.RequestBody(R(""), 3).ToJsonString();
+        Assert.Equal(empty, WorkflowBuilder.RequestBody(R(" \r\n "), 3).ToJsonString());
+        Assert.Equal(plain, Negative(R("")).Cfg);
+        var (text, node, cfg) = Negative(R(Unwanted));
+        Assert.Equal((Unwanted, withNegative), (text, cfg));
+        Assert.True(cfg > 1);
+        Assert.Equal(plain == 1, WorkflowBuilder.NegativeRaisesCfg(R("")));
+        Assert.Equal(withNegative, WorkflowBuilder.NegativeCfg(R("")));
+        Assert.Equal(plain == 1 && withNegative < WorkflowBuilder.NegativeCfg21, WorkflowBuilder.NegativeIsWeak(R("")));
+        // an edit: the source image is on both sides
+        if (mode == Mode.Edit && runtime == QwenRuntime.Qwen25xx)
+        {
+            Assert.Equal("TextEncodeQwenImageEditPlus", node!["class_type"]!.ToString());
+            Assert.Equal("6", node["inputs"]!["image1"]![0]!.ToString());
+            Assert.NotNull(node["inputs"]!["vae"]);
+        }
+        var both = WorkflowBuilder.RequestBody(R(Unwanted, fast: true, precision: "4bit"), 3);
+        Assert.Equal((true, "4bit"), ((bool)both["options"]!["fast"]!, both["options"]!["precision"]!.ToString()));
+        Assert.Equal(WorkflowBuilder.Build(R(Unwanted), 3).ToJsonString(), both["workflow"]!.ToJsonString());
+    }
 
     [Fact]
     public void GoldenWorkflows()
@@ -243,6 +342,34 @@ public class WorkflowBuilderTests
         var (r, _) = Cases["t2i_21_gguf.json"];
         var preload = WorkflowBuilder.PreloadBody(WorkflowBuilder.PreloadRequest(Mode.T2I, r.Model, false, r.TextEncoder, r.Vae, r.Runtime, fast: true));
         Assert.Equal("""{"fast":true}""", preload["options"]!.ToJsonString());
+    }
+
+    /// <summary>The precision of the weights: an option of its own, with or without the fast mode; for 16bit nothing is sent.</summary>
+    [Theory]
+    [InlineData("auto")]
+    [InlineData("8bit")]
+    [InlineData("5bit")]
+    [InlineData("4bit")]
+    public void PrecisionIsOnlyAnOption(string precision)
+    {
+        static GenerationRequest T2I(bool fast, string precision) => new()
+        {
+            Mode = Mode.T2I, Prompt = "a cat", Steps = 25, Width = 1024, Height = 1024, Runtime = QwenRuntime.Qwen21, Fast = fast, Precision = precision,
+            Model = "qwen_image_2.1_bf16.safetensors", TextEncoder = "qwen3vl_8b_bf16.safetensors", Vae = "qwen_image_2.1_vae_bf16.safetensors",
+        };
+        Assert.Equal("16bit", new GenerationRequest { Mode = Mode.T2I, Prompt = "", Model = "", TextEncoder = "", Vae = "" }.Precision);
+        Assert.Null(WorkflowBuilder.RequestBody(T2I(false, "16bit"), 3)["options"]);
+        foreach (var fast in new[] { false, true })
+        {
+            var want = $$"""{{{(fast ? "\"fast\":true," : "")}}"precision":"{{precision}}"}""";
+            var r = T2I(fast, precision);
+            var on = WorkflowBuilder.RequestBody(r, 3);
+            Assert.Equal(want, on["options"]!.ToJsonString());
+            // the preload reads the weights the way the job will
+            Assert.Equal(want, WorkflowBuilder.PreloadBody(WorkflowBuilder.PreloadRequest(Mode.T2I, r.Model, false, r.TextEncoder, r.Vae, r.Runtime, fast, precision))["options"]!.ToJsonString());
+            on.Remove("options");
+            Assert.Equal(WorkflowBuilder.RequestBody(T2I(false, "16bit"), 3).ToJsonString(), on.ToJsonString());
+        }
     }
 
     /// <summary>A 25xx edit has its reference area in the options too.</summary>

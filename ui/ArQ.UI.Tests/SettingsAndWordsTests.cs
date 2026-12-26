@@ -16,6 +16,7 @@ public class SettingsTests
         Assert.StartsWith("arq_", s.ApiKey);
         Assert.False(s.ApiEnabled);
         Assert.False(s.Fast); // off until the user turns it on
+        Assert.Equal("16bit", s.Precision);
         Assert.Equal(8, s.Edit.Steps);
         s.Language = "en";
         s.ModelFolder = @"C:\path\to\StabilityMatrix\Data\Models";
@@ -26,7 +27,10 @@ public class SettingsTests
         s.Tab = "edit";
         s.ApiEnabled = true;
         s.ApiPort = 7999;
+        Assert.Equal(("", ""), (s.Edit.NegativePrompt, s.T2I.NegativePrompt));
+        s.Edit.NegativePrompt = "plants, lamp";
         s.Fast = true;
+        s.Precision = "4bit";
         s.Save(path);
         var back = AppSettings.Load(path);
         Assert.Equal("en", back.Language);
@@ -37,8 +41,29 @@ public class SettingsTests
         Assert.Equal("edit", back.Tab);
         Assert.True(back.ApiEnabled);
         Assert.Equal(7999, back.ApiPort);
+        Assert.Equal(("plants, lamp", ""), (back.Edit.NegativePrompt, back.T2I.NegativePrompt));
         Assert.True(back.Fast);
+        Assert.Equal("4bit", back.Precision);
         Assert.Equal(s.ApiKey, back.ApiKey);
+    }
+
+    /// <summary>The check box of v1.7.0 becomes "auto" when it was on, and is not written again.</summary>
+    [Theory]
+    [InlineData("{}", "16bit")]
+    [InlineData("""{"auto8Bit": false}""", "16bit")]
+    [InlineData("""{"auto8Bit": true}""", "auto")]
+    [InlineData("""{"auto8Bit": true, "precision": "8bit"}""", "8bit")]
+    [InlineData("""{"precision": "3bit"}""", "16bit")]
+    public void TheOldCheckBoxBecomesThePrecision(string json, string expected)
+    {
+        using var t = new TempDir();
+        var path = Path.Combine(t.Path, "settings.json");
+        File.WriteAllText(path, json);
+        var s = AppSettings.Load(path);
+        Assert.Equal(expected, s.Precision);
+        s.Save(path);
+        Assert.DoesNotContain("auto8Bit", File.ReadAllText(path));
+        Assert.Equal(expected, AppSettings.Load(path).Precision);
     }
 
     /// <summary>LoRAs, steps, text encoder and VAE are kept apart for the two runtimes; a file from before 2.1 gets the defaults.</summary>
@@ -133,6 +158,9 @@ public class WordsTests
             keys.Add("kind" + k);
         foreach (var stage in new[] { "queued", "waiting", "preparing", "conditioning", "sampling", "vae_encode", "vae_decode", "encoding" })
             keys.Add("stage." + stage);
+        foreach (var problem in Enum.GetNames<UpdateProblem>())
+            keys.Add("updateProblem" + problem);
+        keys.UnionWith(["updateCheckFailed", "updateFailed"]);
         Assert.True(keys.Count > 80, $"only {keys.Count} keys found");
         var missing = keys.Where(k => !En.ContainsKey(k)).ToList();
         Assert.True(missing.Count == 0, "missing: " + string.Join(", ", missing));

@@ -150,6 +150,16 @@ public class MemoryPlanTests
     public void NeededRamLeavesWindowsAndTheOutsidePart(double weights, int gb) =>
         Assert.Equal(gb, MemoryPlan.NeededRamGB(weights));
 
+    /// <summary>The same limits as sd-server: 2.1 keeps 2 GiB of --max-ram for reading, and little to win changes nothing.</summary>
+    [Theory]
+    [InlineData(25.4, 13.5, 26, QwenRuntime.Qwen25xx, false)]
+    [InlineData(25.4, 13.5, 25, QwenRuntime.Qwen25xx, true)]
+    [InlineData(13.3, 7.1, 16, QwenRuntime.Qwen21, false)]
+    [InlineData(13.3, 7.1, 15, QwenRuntime.Qwen21, true)]
+    [InlineData(20.0, 19.0, 8, QwenRuntime.Qwen25xx, false)]
+    public void EightBitWeightsOnlyWhenAStepDoesNotFit(double step, double packed, int limit, QwenRuntime runtime, bool held) =>
+        Assert.Equal(held, MemoryPlan.Holds8Bit(G(step), G(packed), limit, runtime));
+
     [Fact]
     public void TiersAreTheMeasuredOnes()
     {
