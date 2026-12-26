@@ -245,6 +245,8 @@ the average difference of the image from the 16-bit one with the same seed (of 2
 | `qwen_edit.py` | `--precision 4bit`, or `EditParams(precision="4bit")` / `Edit21Params(precision="4bit")` |
 
 `auto_8bit`, the option of v1.7.0, still works: `true` is the same as `"precision": "auto"`.
+You can change the precision or the model at any time. The next job releases the weights that are no longer used before it reads the
+new ones, so two copies of a model never fill the memory together (since v1.12.1). Going back reads the file again.
 The engine log has a line that starts with `ArQ weights:`. "Main memory" here is `--max-ram`, or the free memory when that is less.
 
 ## Use the engine only

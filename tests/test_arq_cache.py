@@ -2,7 +2,8 @@
 
 Takes the headers that need no GPU out of the patches and builds them with the tests in tests/cpp/ by clang++:
 arq_cache.hpp and arq_mod_file.hpp of the first runtime, arq_prefix_store.hpp of the one for Qwen-Image 2.1,
-arq_weights.hpp, arq_pack.hpp and arq-unpack.hpp (the precision of the weights) of both.
+arq_weights.hpp, arq_pack.hpp and arq-unpack.hpp (the precision of the weights) and arq_replaced.hpp (the models a job
+replaces) of both.
 Skipped without clang++.
 """
 
@@ -61,7 +62,27 @@ def test_weights(tmp_path, patch):
     build_and_run(tmp_path, "arq_weights_test.cpp", ("src/core/arq_weights.hpp", "src/core/arq_pack.hpp"), patch)
 
 
-@pytest.mark.parametrize("header", ["arq_cache.hpp", "arq_weights.hpp", "arq_pack.hpp"])
+@pytest.mark.skipif(not CXX, reason="no clang++")
+@pytest.mark.parametrize("patch", [workflow_dgl.PATCH, workflow_dgl.PATCH21], ids=["25xx", "21"])
+def test_replaced_models(tmp_path, patch):
+    build_and_run(tmp_path, "arq_replaced_test.cpp", ("src/core/arq_replaced.hpp",), patch)
+
+
+@pytest.mark.parametrize("patch", [workflow_dgl.PATCH, workflow_dgl.PATCH21], ids=["25xx", "21"])
+def test_replaced_models_go_before_the_new_weights_are_read(patch):
+    """The release stands after the models of the job are known and before the memory is planned for their weights."""
+    added = [line[1:] for line in patch.read_text(encoding="utf-8").split("diff --git a/src/dgl/run_plan.cpp ")[1]
+             .split("\ndiff --git ")[0].splitlines() if line[:1] in "+ " and line[:3] != "+++"]
+    text = "\n".join(added)
+    release = text.index("arq_release_replaced(job, unknown)")
+    assert text.index("job.push_back") < release < text.index("update_budgets();")
+    context = patch.read_text(encoding="utf-8").split("diff --git a/src/dgl/context.cpp ")[1].split("\ndiff --git ")[0]
+    release = context[context.index("void Context::arq_release_replaced"):]
+    # the device has finished before anything goes
+    assert release.index("ggml_backend_synchronize(") < release.index("resources.erase(") < release.index("LOG_INFO(")
+
+
+@pytest.mark.parametrize("header", ["arq_cache.hpp", "arq_weights.hpp", "arq_pack.hpp", "arq_replaced.hpp"])
 def test_both_runtimes_have_the_same_header(header):
     one, other = (workflow_dgl.header_from_patch(patch, f"src/core/{header}")
                   for patch in (workflow_dgl.PATCH, workflow_dgl.PATCH21))

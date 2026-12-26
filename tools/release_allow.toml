@@ -114,7 +114,7 @@ others = [
 ]
 # Projects, and files of stable-diffusion.cpp and ggml
 upstream = [
-    "sd.cpp", "stable-diffusion.cpp", "context.h", "convert.hpp", "diffusion_model.h", "element_wise.hpp",
+    "sd.cpp", "stable-diffusion.cpp", "convert.hpp", "diffusion_model.h", "element_wise.hpp",
     "executor.h", "fattn.hpp",
     "ggml-ext.h", "ggml_compat.h", "ggml_extend_backend.h", "memory_budget.h", "model_value.h",
 ]

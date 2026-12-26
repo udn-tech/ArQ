@@ -1489,7 +1489,7 @@ index de91696..493025e 100644
          apg.insert(apg.end(),
                     {number("eta", -sigma_limit, sigma_limit, 1), number("momentum", -sigma_limit, sigma_limit, 0),
 diff --git a/src/dgl/context.cpp b/src/dgl/context.cpp
-index 4a91316..4a250d4 100644
+index 4a91316..2fd620b 100644
 --- a/src/dgl/context.cpp
 +++ b/src/dgl/context.cpp
 @@ -7,11 +7,14 @@
@@ -1515,7 +1515,48 @@ index 4a91316..4a250d4 100644
          const auto cached = resources.size();
          for (auto it = resources.begin(); it != resources.end();) {
              if (is_model_kind(it->second.value.type().kind))
-@@ -203,9 +207,107 @@ namespace sd::dgl {
+@@ -62,6 +66,40 @@ namespace sd::dgl {
+             LOG_VERBOSE("DGL unloaded %zu cached model components", unloaded);
+     }
+ 
++    void Context::arq_release_replaced(const std::vector<arq::weights::ModelUse>& job, const std::set<int>& unknown) {
++        std::vector<ResourceKey> keys;
++        std::vector<arq::weights::ModelUse> kept;
++        for (const auto& [key, resource] : resources) {
++            const auto kind = resource.value.type().kind;
++            if (is_model_kind(kind)) {
++                keys.push_back(key);
++                kept.push_back({int(kind), key.first});
++            }
++        }
++        const auto old = arq::weights::replaced(kept, job, unknown);
++        if (old.empty())
++            return;
++        // A cancelled or failed job may have left work on the device that still reads these weights.
++        for (const auto& [_, backend] : *backends)
++            ggml_backend_synchronize(backend.get());
++        const auto held = [&] {
++            arq::weights::Held bytes;
++            bytes.ram = models->arq_residency().arq_host_weight_bytes();
++            std::set<ggml_backend_dev_t> devices;
++            for (const auto& [_, backend] : *backends)
++                if (devices.insert(ggml_backend_get_device(backend.get())).second)
++                    bytes.vram += models->arq_residency().arq_device_weight_bytes(backend.get());
++            return bytes;
++        };
++        const auto before = held();
++        for (const auto index : old)
++            resources.erase(keys[index]);
++        for (const auto& [_, backend] : *backends)
++            sd_backend_clear_buffer_cache(backend.get());
++        models->arq_residency().arq_follow_ram_hold();
++        LOG_INFO("ArQ weights: %s", arq::weights::describe_release(old.size(), before, held()).c_str());
++    }
++
+     static size_t parse_max_ram(const std::string& value) {
+         constexpr long double gib_bytes = 1024.0L * 1024 * 1024;
+         size_t end                      = 0;
+@@ -203,9 +241,107 @@ namespace sd::dgl {
          return value;
      }
  
@@ -1623,7 +1664,7 @@ index 4a91316..4a250d4 100644
          nlohmann::json key            = {{"operation", name}};
          if (operation.backend_module) {
              const auto mode = linear_type_.get(*operation.backend_module);
-@@ -233,6 +335,8 @@ namespace sd::dgl {
+@@ -233,6 +369,8 @@ namespace sd::dgl {
              revision[dependency.path] = {dependency.exists, dependency.modified.time_since_epoch().count(), dependency.size};
          if (model)
              value.model_source = std::make_shared<ModelSource>(ModelSource{identity.first, revision.dump()});
@@ -1632,7 +1673,7 @@ index 4a91316..4a250d4 100644
          if (!prepare_only)
              finish_resource_loading(value);
          return cache_resource(std::move(identity), std::move(argument_revision), {}, std::move(dependencies), std::move(value), last_use);
-@@ -270,6 +374,8 @@ namespace sd::dgl {
+@@ -270,6 +408,8 @@ namespace sd::dgl {
          auto value         = build_model_variant(*this, base, loras);
          value.model_source = base.model_source;
          value.loras        = std::move(loras);
@@ -2927,7 +2968,7 @@ index 5bc9d59..11ac468 100644
              auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> AllocStatus {
                  if (chunk.empty() || chunk_size == 0) {
 diff --git a/src/weights/residency.h b/src/weights/residency.h
-index 22a5213..b0481ee 100644
+index 22a5213..67c01c5 100644
 --- a/src/weights/residency.h
 +++ b/src/weights/residency.h
 @@ -107,6 +107,7 @@ namespace sd::weights {
@@ -2938,7 +2979,7 @@ index 22a5213..b0481ee 100644
          void release_all();
          void check_residency() const { store_.check_residency(); }
  
-@@ -128,6 +129,17 @@ namespace sd::weights {
+@@ -128,6 +129,21 @@ namespace sd::weights {
          size_t max_vram_bytes(ggml_backend_t backend) const { return max_vram_.bytes_for_backend(backend); }
          bool set_max_ram(size_t bytes);
          size_t max_ram() const { return max_ram_bytes_; }
@@ -2951,16 +2992,21 @@ index 22a5213..b0481ee 100644
 +        size_t arq_ram_held_bytes() const;
 +        void arq_release_ram_hold();
 +        void arq_restore_ram_hold();
++        // Models were replaced: what the preload read is gone, so the target becomes what the models of the next runs hold.
++        void arq_follow_ram_hold();
 +        // Host bytes of weights and their RAM copies, as max_ram counts them.
 +        size_t arq_host_weight_bytes() const { return host_weight_bytes(); }
++        // Device bytes of weights, staged copies and uploads under way.
++        size_t arq_device_weight_bytes(ggml_backend_t backend) const { return compute_backend_resident_bytes(backend); }
          void set_idle_resource_eviction(std::function<bool()> evict) { evict_idle_resource_ = std::move(evict); }
          const std::string& host_memory_error() const { return host_memory_error_; }
          void clear_host_memory_error() { host_memory_error_.clear(); }
-@@ -302,6 +314,9 @@ namespace sd::weights {
+@@ -302,6 +318,10 @@ namespace sd::weights {
          std::map<std::string, size_t> planned_next_use_;
          mutable MaxVramAssignment max_vram_;
          size_t max_ram_bytes_ = 0;
 +        size_t arq_hold_target_ = 0;
++        bool arq_hold_follows_  = false;
 +        bool arq_session_end_   = false;
 +        std::vector<std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>> arq_hold_chunks_;
          std::string host_memory_error_;
@@ -2968,10 +3014,10 @@ index 22a5213..b0481ee 100644
  
 diff --git a/src/weights/residency_arq_hold.cpp b/src/weights/residency_arq_hold.cpp
 new file mode 100644
-index 0000000..e4f5e15
+index 0000000..2e39933
 --- /dev/null
 +++ b/src/weights/residency_arq_hold.cpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,107 @@
 +#include "weights/residency.h"
 +
 +#include <chrono>
@@ -3004,7 +3050,8 @@ index 0000000..e4f5e15
 +    }
 +
 +    void Residency::arq_set_ram_hold(size_t bytes) {
-+        arq_hold_target_ = max_ram_bytes_ ? std::min(bytes, max_ram_bytes_) : bytes;
++        arq_hold_target_  = max_ram_bytes_ ? std::min(bytes, max_ram_bytes_) : bytes;
++        arq_hold_follows_ = false;
 +        if (arq_hold_target_ == 0)
 +            arq_release_ram_hold();
 +    }
@@ -3017,7 +3064,19 @@ index 0000000..e4f5e15
 +        LOG_DEBUG("ArQ RAM hold: released %.0f MiB for the run", mib(held));
 +    }
 +
++    void Residency::arq_follow_ram_hold() {
++        if (arq_hold_target_ == 0 && !arq_hold_follows_)
++            return;  // no preload asked for a hold
++        arq_hold_target_  = 0;
++        arq_hold_follows_ = true;
++    }
++
 +    void Residency::arq_restore_ram_hold() {
++        if (arq_hold_follows_) {
++            // Merged LoRA copies come and go with the jobs; the hold is for the weights of the models.
++            const auto models = host_weight_bytes() - cached_lora_bytes();
++            arq_hold_target_  = std::max(arq_hold_target_, max_ram_bytes_ ? std::min(models, max_ram_bytes_) : models);
++        }
 +        if (arq_hold_target_ == 0) {
 +            arq_release_ram_hold();
 +            return;
@@ -6945,3 +7004,109 @@ index 0000000..20c5ffa
 +        }
 +    }
 +}  // namespace arq
+diff --git a/src/core/arq_replaced.hpp b/src/core/arq_replaced.hpp
+new file mode 100644
+index 0000000..29f324a
+--- /dev/null
++++ b/src/core/arq_replaced.hpp
+@@ -0,0 +1,59 @@
++#ifndef __SD_CORE_ARQ_REPLACED_HPP__
++#define __SD_CORE_ARQ_REPLACED_HPP__
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <set>
++#include <string>
++#include <vector>
++
++// ArQ: which models a job replaces. The server keeps the models of the jobs before; with another precision or another model
++// file the old weights would stay in memory beside the new ones until a limit is hit. A job that loads a model of the same
++// kind (diffusion model, text encoder, VAE) under another key lets the old one go before the new weights are read.
++// Standard library only, so the tests build it without ggml.
++
++namespace arq::weights {
++    // A model by its kind and the key of the cache: the file, the precision it is held in, the devices...
++    // The LoRA variants of a model have the key of the model itself.
++    struct ModelUse {
++        int kind = 0;
++        std::string key;
++    };
++
++    // The places in `kept` of the models that `job` replaces. A kind the job does not load stays, and so does every model
++    // the job uses, with all its LoRA variants. `unknown` are kinds the job loads later, under keys not known yet.
++    inline std::vector<size_t> replaced(const std::vector<ModelUse>& kept, const std::vector<ModelUse>& job,
++                                        const std::set<int>& unknown = {}) {
++        std::vector<size_t> old;
++        for (size_t i = 0; i < kept.size(); ++i) {
++            bool same_kind = false;
++            bool used      = false;
++            for (const auto& use : job) {
++                same_kind = same_kind || use.kind == kept[i].kind;
++                used      = used || (use.kind == kept[i].kind && use.key == kept[i].key);
++            }
++            if (same_kind && !used && unknown.count(kept[i].kind) == 0)
++                old.push_back(i);
++        }
++        return old;
++    }
++
++    // What a release gave back, as bytes counted before and after it.
++    struct Held {
++        uint64_t ram  = 0;
++        uint64_t vram = 0;
++    };
++
++    inline std::string describe_release(size_t models, const Held& before, const Held& after) {
++        const auto mib = [](uint64_t from, uint64_t to) { return from > to ? double(from - to) / (1024.0 * 1024.0) : 0.0; };
++        char text[256];
++        std::snprintf(text, sizeof(text),
++                      "released %zu replaced model%s before reading the new weights: %.0f MiB of main memory, %.0f MiB of VRAM "
++                      "(%.0f MiB of weights stay in main memory)",
++                      models, models == 1 ? "" : "s", mib(before.ram, after.ram), mib(before.vram, after.vram), mib(after.ram, 0));
++        return text;
++    }
++}  // namespace arq::weights
++
++#endif  // __SD_CORE_ARQ_REPLACED_HPP__
+diff --git a/src/dgl/context.h b/src/dgl/context.h
+index 2087e22..6365bf6 100644
+--- a/src/dgl/context.h
++++ b/src/dgl/context.h
+@@ -3,6 +3,7 @@
+ 
+ #include <mutex>
+ 
++#include "core/arq_replaced.hpp"
+ #include "core/file_access.h"
+ #include "core/ggml_extend_backend.h"
+ #include "dgl/models/model_base.h"
+@@ -54,6 +55,8 @@ namespace sd::dgl {
+         bool evict_idle_resource();
+         void prune_expired_resources();
+         void unload_models();
++        // ArQ: lets the models go that the running job replaces (arq_replaced.hpp). Call it before the job reads weights.
++        void arq_release_replaced(const std::vector<arq::weights::ModelUse>& job, const std::set<int>& unknown);
+ 
+         sd::ParallelExecutor* tensor_executor() const { return model_execution_.tensor_executor.get(); }
+         bool auto_fit() const { return auto_fit_; }
+diff --git a/src/dgl/run_plan.cpp b/src/dgl/run_plan.cpp
+index 65ec054..872bfa7 100644
+--- a/src/dgl/run_plan.cpp
++++ b/src/dgl/run_plan.cpp
+@@ -71,6 +71,15 @@ namespace sd::dgl {
+                                                        std::to_string(call.expression->column) + ": " + error.what());
+             }
+         }
++        // ArQ: every model of the job is known now, and none of its new weights is read yet.
++        std::vector<arq::weights::ModelUse> job;
++        for (const auto& model : models_)
++            job.push_back({int(model.kind), model.key});
++        std::set<int> unknown;
++        for (const auto& call : graph.resources)
++            if (call.deferred)
++                unknown.insert(int(call.operation->second.output.type.kind));
++        state.context.arq_release_replaced(job, unknown);
+         update_budgets();
+         place_models();
+         if (!models_.empty()) {
