@@ -19,7 +19,8 @@ public sealed record ApiContext(
     string TextEncoder21 = "",
     string Vae21 = "",
     bool Fast = false,
-    string Precision = Precisions.Default)
+    string Precision = Precisions.Default,
+    VideoSettings? Video = null)
 {
     public string TextEncoderFor(QwenRuntime r) => r == QwenRuntime.Qwen21 ? TextEncoder21 : TextEncoder;
 
@@ -96,14 +97,17 @@ public static class ApiRequests
     {
         "t2i" or "text2image" or "text_to_image" or "txt2img" => Mode.T2I,
         "edit" or "i2i" or "img2img" => Mode.Edit,
-        null or "" => throw new ApiException("mode is needed (t2i or edit)"),
-        _ => throw new ApiException($"unknown mode {mode} (t2i or edit)"),
+        "video" or "t2v" or "i2v" => Mode.Video,
+        null or "" => throw new ApiException("mode is needed (t2i, edit or video)"),
+        _ => throw new ApiException($"unknown mode {mode} (t2i, edit or video)"),
     };
 
     /// <summary>turn makes a photo with an EXIF orientation upright before it is sent (IArqBackend.Turn); null sends
     /// the bytes as they are.</summary>
     public static GenerationRequest Parse(JsonObject o, Mode mode, ApiContext c, Func<byte[], int, byte[]>? turn = null)
     {
+        if (mode == Mode.Video)
+            return ParseVideo(o, c, turn);
         var known = new HashSet<string> { "mode", "prompt", "negative_prompt", "loras", "steps", "count", "seed", "size", "aspect", "image", "long_side", "model", "fast", "precision", "auto_8bit" };
         foreach (var k in o.Select(p => p.Key))
             if (!known.Contains(k))
@@ -192,23 +196,8 @@ public static class ApiRequests
             var b64 = Str(o, "image");
             if (string.IsNullOrEmpty(b64))
                 throw new ApiException("image (base64) is needed for edit");
-            var comma = b64.IndexOf(',');
-            if (b64.StartsWith("data:", StringComparison.Ordinal) && comma > 0)
-                b64 = b64[(comma + 1)..];
-            try
-            {
-                source = Convert.FromBase64String(b64);
-            }
-            catch (FormatException)
-            {
-                throw new ApiException("image must be base64");
-            }
-            if (ImageInfo.Size(source) == null)
-                throw new ApiException("image must be a PNG, JPEG, WebP or BMP");
-            // a phone photo is stored on its side with an EXIF orientation that sd.cpp does not read: send it upright
-            ImageSize? upright;
-            (source, upright) = ExifOrientation.Upright(source, turn);
-            var dims = upright ?? throw new ApiException("image must be a PNG, JPEG, WebP or BMP");
+            ImageSize dims;
+            (source, dims) = ReadImage(b64, turn);
             var longSide = (int)(Long(o, "long_side") ?? Sizes.RecommendedLongSide(c.MaxPixels));
             if (!Sizes.LongSides.Contains(longSide))
                 throw new ApiException($"long_side must be one of {string.Join(", ", Sizes.LongSides)}");
@@ -235,6 +224,74 @@ public static class ApiRequests
             Fast = Bool(o, "fast") ?? c.Fast,
             Precision = PrecisionOf(o) ?? c.Precision,
         };
+    }
+
+    static (byte[] Bytes, ImageSize Size) ReadImage(string b64, Func<byte[], int, byte[]>? turn)
+    {
+        var comma = b64.IndexOf(',');
+        if (b64.StartsWith("data:", StringComparison.Ordinal) && comma > 0)
+            b64 = b64[(comma + 1)..];
+        byte[] source;
+        try
+        {
+            source = Convert.FromBase64String(b64);
+        }
+        catch (FormatException)
+        {
+            throw new ApiException("image must be base64");
+        }
+        if (ImageInfo.Size(source) == null)
+            throw new ApiException("image must be a PNG, JPEG, WebP or BMP");
+        // a phone photo is stored on its side with an EXIF orientation that sd.cpp does not read: send it upright
+        var (bytes, upright) = ExifOrientation.Upright(source, turn);
+        return (bytes, upright ?? throw new ApiException("image must be a PNG, JPEG, WebP or BMP"));
+    }
+
+    static readonly string[] VideoFields = ["mode", "prompt", "negative_prompt", "image", "model", "aspect", "size", "seconds", "steps", "count", "seed"];
+
+    /// <summary>A video: with an image it starts from it, without one it is made from the prompt alone. What is left out is
+    /// what the video tab has.</summary>
+    static GenerationRequest ParseVideo(JsonObject o, ApiContext c, Func<byte[], int, byte[]>? turn)
+    {
+        foreach (var k in o.Select(p => p.Key))
+            if (!VideoFields.Contains(k))
+                throw new ApiException($"unknown field {k} for a video (known: {string.Join(", ", VideoFields)})");
+        var set = c.Video ?? new VideoSettings();
+        string? Word(string k) => o[k] == null ? null : Str(o, k) ?? throw new ApiException($"{k} must be a string");
+        var negative = Word("negative_prompt")?.Trim() ?? "";
+        var way = Videos.ParseWay(Word("model") is { Length: > 0 } m ? m : set.Way) ??
+                  throw new ApiException($"model must be one of {string.Join(", ", Videos.Ways.Select(Videos.Key))}");
+        if (negative.Length > 0 && !Videos.UsesNegative(way))
+            throw new ApiException($"negative_prompt has no effect with {Videos.Key(way)} (CFG 1): leave it out, or use another model");
+        byte[]? source = null;
+        ImageSize? image = null;
+        if (Word("image") is { Length: > 0 } b64)
+            (source, image) = ReadImage(b64, turn);
+        var prompt = Word("prompt")?.Trim() ?? "";
+        if (prompt.Length == 0)
+            prompt = source != null ? Videos.ImagePrompt : throw new ApiException("prompt or image is needed");
+        var files = c.Scan.Video.Find(way, fromImage: source != null) ??
+                    throw new ApiException($"files for {Videos.Key(way)} {(source != null ? "from an image" : "from text")} are missing in the model folder: " +
+                                           string.Join(", ", c.Scan.Video.Needs(way, source != null).Where(f => f.Found == null).Select(f => f.ExampleFile)));
+        var level = Videos.ParseSize(Word("size") is { Length: > 0 } s ? s : set.Size) ?? throw new ApiException("size must be small or standard for a video");
+        if (o["aspect"] != null && source != null)
+            throw new ApiException("aspect is for a video from text; one from an image has the shape of the image");
+        var shape = Videos.ParseShape(Word("aspect") is { Length: > 0 } a ? a : set.Shape) ??
+                    throw new ApiException($"aspect must be one of {string.Join(", ", Enum.GetValues<VideoShape>().Select(Videos.Key))} for a video");
+        var seconds = (int)(Long(o, "seconds") ?? set.Seconds);
+        if (!Videos.Seconds.Contains(seconds))
+            throw new ApiException($"seconds must be one of {string.Join(", ", Videos.Seconds)}");
+        var steps = (int)(Long(o, "steps") ?? Videos.Steps(way));
+        if (steps is < 2 or > MaxSteps)
+            throw new ApiException($"steps must be 2 to {MaxSteps} for a video");
+        var count = (int)(Long(o, "count") ?? 1);
+        if (count is < 1 or > MaxCount)
+            throw new ApiException($"count must be 1 to {MaxCount}");
+        var seed = Long(o, "seed");
+        if (seed is < 0)
+            throw new ApiException("seed must be 0 or more");
+        var size = image == null ? Videos.Size(way, level, shape) : Videos.SizeFor(way, level, image);
+        return Videos.Request(files, prompt, negative, size, seconds, source, "", seed, count, steps);
     }
 
     /// <summary>precision, or auto_8bit, the name of v1.7.0 (true: auto, false: 16bit). Null when the request has neither.</summary>
@@ -289,8 +346,48 @@ public static class ApiRequests
             ["default_precision"] = c.Precision,
             ["precisions"] = new JsonArray(Precisions.All.Select(p => (JsonNode)JsonValue.Create(p)).ToArray()),
             ["default_auto_8bit"] = c.Precision == Precisions.Auto,
+            ["video"] = VideoCatalog(c),
         };
     }
+
+    /// <summary>What generate_video takes: the models with what they can start from, the sizes and the lengths.</summary>
+    static JsonObject VideoCatalog(ApiContext c)
+    {
+        var set = c.Video ?? new VideoSettings();
+        static JsonArray Words(IEnumerable<string> all) => new(all.Select(w => (JsonNode)JsonValue.Create(w)).ToArray());
+        return new JsonObject
+        {
+            ["models"] = new JsonArray(Videos.Ways.Select(w => (JsonNode)new JsonObject
+            {
+                ["name"] = Videos.Key(w),
+                ["from_text"] = c.Scan.Video.Has(w, fromImage: false),
+                ["from_image"] = c.Scan.Video.Has(w, fromImage: true),
+                ["missing_files"] = Words(new[] { false, true }.SelectMany(i => c.Scan.Video.Needs(w, i)).Where(f => f.Found == null).Select(f => f.ExampleFile).Distinct()),
+                ["steps"] = Videos.Steps(w),
+                ["fps"] = Videos.Fps(w),
+                ["sizes"] = new JsonObject(Enum.GetValues<VideoSize>().Select(s => new KeyValuePair<string, JsonNode?>(Videos.Key(s),
+                    new JsonObject(Enum.GetValues<VideoShape>().Select(a => new KeyValuePair<string, JsonNode?>(Videos.Key(a),
+                        JsonValue.Create($"{Videos.Size(w, s, a).Width}x{Videos.Size(w, s, a).Height}"))))))),
+            }).ToArray()),
+            ["seconds"] = new JsonArray(Videos.Seconds.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()),
+            ["default_model"] = set.Way,
+            ["default_size"] = set.Size,
+            ["default_aspect"] = set.Shape,
+            ["default_seconds"] = set.Seconds,
+        };
+    }
+
+    /// <summary>The answer for videos: the files on the PC, and the videos themselves in base64.</summary>
+    public static JsonObject VideoResult(IEnumerable<GeneratedImage> videos) => new()
+    {
+        ["videos"] = new JsonArray(videos.Select(v => (JsonNode)new JsonObject
+        {
+            ["file"] = v.Path, ["seed"] = v.Seed, ["width"] = v.Width, ["height"] = v.Height, ["steps"] = v.Steps,
+            ["frames"] = v.Video?.Frames, ["fps"] = v.Video?.Fps, ["model"] = v.Video == null ? null : Videos.Key(v.Video.Way),
+            ["mime_type"] = Path.GetExtension(v.Path) == ".avi" ? "video/x-msvideo" : "video/mp4",
+            ["video_base64"] = Convert.ToBase64String(File.ReadAllBytes(v.Path)),
+        }).ToArray()),
+    };
 
     public static JsonObject Result(IEnumerable<GeneratedImage> images, bool withPng) => new()
     {

@@ -1,11 +1,11 @@
 # ArQ
 
-Intel Arc engine for Qwen-Image image generation and editing (25xx and 2.1), with a Windows app.
+Intel Arc engine for Qwen-Image image generation and editing (25xx and 2.1) and Wan 2.2 videos, with a Windows app.
 
 ArQ runs the Qwen-Image models on an Intel Arc GPU through SYCL (oneAPI). It is built from
 [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and ggml with ArQ's own patches.
 It makes pictures from text (Qwen-Image-2512, Qwen-Image 2.1) and edits pictures (Qwen-Image-Edit-2509 / 2511,
-Qwen-Image 2.1).
+Qwen-Image 2.1). Since v1.14.0 it also makes short [videos](#videos) from text or from a picture (Wan 2.2).
 The weights are used as they are, in the same files and the same precision as the ComfyUI templates
 (FP8 stays FP8; ArQ adds no quantization).
 
@@ -14,7 +14,7 @@ Since v1.0.0 ArQ has two engines side by side, because Qwen-Image 2.1 is built d
 | Engine | Models | Built from |
 |---|---|---|
 | `sd-server.exe` | Qwen-Image-2512, Qwen-Image-Edit-2509 / 2511 and the Qwen-Rapid-AIO checkpoints | stable-diffusion.cpp `571e42f` |
-| `sd-server-qwen21.exe` | Qwen-Image 2.1 and models with the same structure: fine-tunes, turbo versions, all-in-one files, LoRAs | stable-diffusion.cpp `43c763e` |
+| `sd-server-qwen21.exe` | Qwen-Image 2.1 and models with the same structure: fine-tunes, turbo versions, all-in-one files, LoRAs. Wan 2.2 videos | stable-diffusion.cpp `43c763e` |
 
 ArQ UI and `qwen_edit.py` choose the engine from the model. `RUNTIMES.json` in the zips records the exact commits and patches.
 
@@ -51,6 +51,7 @@ The hash must match the one in the `.sha256` file.
   and keeps that memory.
   Less RAM also works: weights that do not fit are read from disk again, which is slower. The BF16 edit model
   (`qwen_image_edit_2511_bf16.safetensors`, 47 GB with its text encoder and VAE) runs its steps at full speed with about 28 GB free.
+  A video with Wan 2.2 14B needs about 30 GB free: the two models take turns, 14 GB each.
 - You do not need Python, oneAPI, Visual Studio or .NET. The zips contain the runtimes they need.
 
 ## Speed
@@ -86,6 +87,7 @@ file name: after v11 (up to the current v23) it uses the settings the author giv
 4 steps. v11 and older, and files without a version in the name, keep the earlier settings. So keep the version in the name.
 Models derived from Qwen-Image 2.1 work when their structure is unchanged; ArQ tells them apart by the file itself, not by its name.
 GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux, Z-Image) are not supported.
+The files for videos are listed under [Videos](#videos).
 
 ## Install and use ArQ UI
 
@@ -98,7 +100,9 @@ GGUF files work for the 2.1 main model only. Other model families (SD 1.5, Flux,
 3. Choose a tab:
    - **Text to image**: write a prompt and pick a size.
    - **Edit**: choose a source picture, write what to change, and pick the long side (512–1536).
-   Both tabs list Qwen-Image 2.1. When you change between 25xx and 2.1, the app stops its engine and starts the other one
+   - **Video**: write a prompt, or choose a picture that should start to move, or both. See [Videos](#videos).
+
+   The tabs for pictures both list Qwen-Image 2.1. When you change between 25xx and 2.1, the app stops its engine and starts the other one
    (one engine at a time).
    Below the prompt there is a box for a **negative prompt**: what should not be in the picture. See [Negative prompt](#negative-prompt).
 4. Add LoRAs, set the steps, the number of images and the seed (empty for random), then click "Generate".
@@ -150,6 +154,59 @@ ArQ UI can update itself. The version is shown under "This PC", next to **Check 
   (From v1.13.0 on, copy the folder `data` too when you unzip a version by hand into another folder.)
   Since v1.12.2 the folder in the zip is `ArQ-UI`, without the version. The **Update** button of v1.10.0 to v1.12.1 does not know that name:
   it says that the zip could not be read and leaves your version as it is. Versions before v1.10.0 do not have the button.
+
+## Videos
+
+Since v1.14.0. ArQ makes videos of 2 to 5 seconds, without sound, with Wan 2.2: from a prompt, or from a
+picture that starts to move.
+
+In ArQ UI, open the **Video** tab, write a prompt or choose a start image, and click "Generate". One of the two is enough. The tab shows
+the model, the length (2, 3 or 5 seconds), the shape, the size and about how many minutes the video takes. With a start image the video has the shape of the image.
+A negative prompt, the number of videos and the seed are under "More settings". The finished video is saved as an MP4 (H.264) in the output
+folder and stands in the column at the right side; click it to play it in the app.
+
+The steps, CFG, shift and frames a second are those of ComfyUI's official Wan 2.2 workflows:
+
+| Model | Steps | CFG | Frames a second | Size "standard" (wide) | Size "small" (wide) |
+|---|---|---|---|---|---|
+| 14B with the 4-step LoRAs (at first) | 4 | 1 | 16 | 832 x 480 | 640 x 368 |
+| 14B | 20 | 3.5 | 16 | 832 x 480 | 640 x 368 |
+| 5B | 20 | 5 | 24 | 1280 x 704 | 832 x 480 |
+
+Time for one video on an Arc Pro B50 with 64 GB of RAM, with loading:
+
+| Model | Video | One step | Whole video |
+|---|---|---|---|
+| 14B, 4 steps, from an image | 640 x 640, 81 frames (5 s) | 67 s | 5.7 min |
+| 14B, 20 steps, from an image | 640 x 640, 81 frames (5 s) | 121 s | about 42 min (calculated from 4 steps) |
+| 5B, 20 steps, from an image | 1280 x 704, 121 frames (5 s) | 40 s | 15.6 min |
+| 5B, 20 steps, from text | 640 x 352, 33 frames (1.4 s) | 1.8 s | 1.2 min |
+
+A video from text takes about as long as one from an image. Shorter and smaller videos are much faster: 2 seconds at the size "small" take about a minute and a half with 14B in 4 steps.
+
+Download the files yourself, from [Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged)
+(in the folder `split_files`). The Video tab lists the ones that are missing. You need only those of the model you use:
+
+| For | Files | StabilityMatrix folder | ComfyUI folder |
+|---|---|---|---|
+| All | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | `TextEncoders` | `text_encoders` |
+| 14B from text | `wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors`, `wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors` | `DiffusionModels` | `diffusion_models` |
+| 14B from an image | `wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors`, `wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors` | `DiffusionModels` | `diffusion_models` |
+| 14B in 4 steps, from text | `wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors`, `wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors` | `Lora` | `loras` |
+| 14B in 4 steps, from an image | `wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors`, `wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors` | `Lora` | `loras` |
+| 14B | `wan_2.1_vae.safetensors` | `VAE` | `vae` |
+| 5B, from text or an image | `wan2.2_ti2v_5B_fp16.safetensors` | `DiffusionModels` | `diffusion_models` |
+| 5B | `wan2.2_vae.safetensors` | `VAE` | `vae` |
+
+ArQ tells the high noise from the low noise model by the file name, so keep the words in the names.
+The weights are used in the precision of the files. [Fast mode](#fast-mode) and [weight precision](#weight-precision) are for pictures only.
+
+| Where | How to make a video |
+|---|---|
+| HTTP API of ArQ UI | `POST /api/v1/generate` with `"mode": "video"` and `"prompt"`, `"image"` (base64) or both. Optional: `model` (`14b-4steps`, `14b-20steps`, `5b`), `size` (`small`, `standard`), `aspect` (`16:9`, `9:16`, `1:1`), `seconds` (2, 3, 5), `steps`, `count`, `seed`, `negative_prompt` |
+| MCP of ArQ UI | the tool `generate_video` with the same fields |
+| `POST /arq/v1/workflow` of `sd-server-qwen21` | ComfyUI's official Wan 2.2 workflows in API format. `values` also takes `width`, `height`, `frames` and `fps` |
+| `qwen_edit.py` | `python qwen_edit.py --workflow official_wan22_5b_t2v.json --prompt "..." --out out.mp4` (add `--image` for a workflow with a start image) |
 
 ## Negative prompt
 
@@ -401,10 +458,13 @@ ArQ UI's tests open ports on `127.0.0.1`. The tests of its windows run on Window
 
 ArQ is released under the MIT License ([LICENSE](LICENSE)).
 
+The workflows `tests/workflows/official_wan22_*.json` and `official_qwen_image_*.json` are ComfyUI's templates in API format, from
+[Comfy-Org/workflow_templates](https://github.com/Comfy-Org/workflow_templates) (MIT License, Copyright (c) 2023-present Comfy Org).
+
 The zips also contain third-party software: stable-diffusion.cpp and ggml (MIT), libraries compiled into them
 (MIT, BSD), the Intel oneAPI runtime libraries (Intel redistributable licenses, Apache-2.0),
 the Microsoft Visual C++ runtime and the .NET runtime (MIT). `THIRD_PARTY_NOTICES.txt` and the `licenses`
 folder inside each zip list every file and its license. None of them requires the release of source code.
 
 Intel, Arc and oneAPI are trademarks of Intel Corporation or its subsidiaries.
-ArQ is not affiliated with or endorsed by Intel or by the Qwen team.
+ArQ is not affiliated with or endorsed by Intel, the Qwen team or the Wan team.

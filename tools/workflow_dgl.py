@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PATCH = ROOT / "patches" / "0001-sdcpp-qwen-edit-sycl.patch"
 PATCH21 = ROOT / "patches" / "qwen21" / "0001-sdcpp-qwen21-sycl.patch"  # the Qwen-Image 2.1 runtime
 HEADER_PATH = "examples/server/arq_workflow.hpp"
+WAN_HEADER_PATH = "examples/server/arq_wan_workflow.hpp"  # Wan 2.2 videos, included by the 2.1 runtime's reader
 JSON_DIR = ROOT / "tools" / "third_party"
 
 
@@ -63,23 +65,29 @@ def header_from_patch(patch: Path = PATCH, path: str = HEADER_PATH) -> str:
 
 def compile_cli(header: str | None = None, runtime: str = "25xx") -> Path:
     """Build the C++ (kept by content hash, so only when it changed). runtime is 25xx or 21."""
-    header = header_from_patch(PATCH21 if runtime == "21" else PATCH) if header is None else header
+    if header is None:
+        header = header_from_patch(PATCH21 if runtime == "21" else PATCH)
+    included = {Path(WAN_HEADER_PATH).name: header_from_patch(PATCH21, WAN_HEADER_PATH)} if runtime == "21" else {}
     compiler = shutil.which("clang++") or shutil.which("c++")
     if not compiler:
         raise RuntimeError("clang++ is missing")
-    digest = hashlib.sha256((header + compiler).encode()).hexdigest()[:16]
-    work = Path(tempfile.gettempdir()) / "arq-workflow"
-    exe = work / f"arq_workflow_{digest}"
+    digest = hashlib.sha256((header + "".join(included.values()) + compiler).encode()).hexdigest()[:16]
+    work = Path(tempfile.gettempdir()) / "arq-workflow" / digest
+    exe = work / "arq_workflow"
     if exe.exists():
         return exe
     work.mkdir(parents=True, exist_ok=True)
-    src = work / f"arq_workflow_{digest}.cpp"
+    src = work / Path(HEADER_PATH).name  # the headers include each other by name
     src.write_text(header, encoding="utf-8")
+    for name, text in included.items():
+        (work / name).write_text(text, encoding="utf-8")
+    made = exe.with_name(f"{exe.name}_{os.getpid()}")  # two test runs may build it at the same time
     cmd = [compiler, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-DARQ_WORKFLOW_CLI",
-           "-isystem", str(JSON_DIR), str(src), "-o", str(exe)]
+           "-isystem", str(JSON_DIR), "-x", "c++", str(src), "-o", str(made)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"build failed:\n{r.stderr[-4000:]}")
+    os.replace(made, exe)
     return exe
 
 
@@ -201,6 +209,27 @@ def _vae21(prefix: str = "") -> dict[str, list[int]]:
     return {f"{prefix}conv1.weight": [128, 128, 1, 1, 1], f"{prefix}decoder.head.2.weight": [4, 144, 1, 3, 3]}
 
 
+def _wan(dim: int, channels: int) -> dict[str, list[int]]:
+    return {"patch_embedding.weight": [dim, channels, 1, 2, 2], "blocks.0.self_attn.q.weight": [dim, dim]}
+
+
+def _wan_files() -> dict[str, dict[str, list[int]]]:
+    """The files of the official Wan 2.2 workflows."""
+    files = {
+        "DiffusionModels/wan2.2_ti2v_5B_fp16.safetensors": _wan(3072, 48),
+        "TextEncoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors": {"shared.weight": [256384, 4096]},
+        "VAE/wan_2.1_vae.safetensors": _vae(),
+        "VAE/wan2.2_vae.safetensors": {"conv1.weight": [96, 96, 1, 1, 1], "decoder.head.2.weight": [12, 256, 3, 3, 3]},
+    }
+    for part in ("high", "low"):
+        files[f"DiffusionModels/wan2.2_t2v_{part}_noise_14B_fp8_scaled.safetensors"] = _wan(5120, 16)
+        files[f"DiffusionModels/wan2.2_i2v_{part}_noise_14B_fp8_scaled.safetensors"] = _wan(5120, 36)
+        for lora in ("t2v_lightx2v_4steps_lora_v1.1", "i2v_lightx2v_4steps_lora_v1"):
+            files[f"Lora/wan2.2_{lora}_{part}_noise.safetensors"] = {
+                "diffusion_model.blocks.0.self_attn.q.lora_down.weight": [64, 5120]}
+    return files
+
+
 def _gguf(path: Path, tensors: dict[str, list[int]]) -> None:
     """A GGUF (v3) with only a header. Shapes are written in GGUF order (reversed)."""
     def text(v: str) -> bytes:
@@ -265,7 +294,7 @@ def write_fake_models(root: Path) -> Path:
                  "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
                  "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"]:
         files[f"Lora/{name}"] = {"transformer_blocks.0.attn.add_k_proj.lora_down.weight": [64, 3072]}
-    for rel, tensors in files.items():
+    for rel, tensors in {**files, **_wan_files()}.items():
         _safetensors(root / rel, tensors)
     _gguf(root / "DiffusionModels/qwen-image-2.1-custom-Q8_0.gguf", _dit21())
     _gguf(root / "DiffusionModels/qwen_image_2512-Q8_0.gguf", _dit())

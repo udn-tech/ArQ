@@ -27,6 +27,9 @@ Send a workflow as it is (sd-server's POST /arq/v1/workflow; the server reads it
   python qwen_edit.py --workflow wf.json --dry-run      # only show the DGL it builds (nothing runs)
   Give the images by LoadImage node id, file name or input name (image, image2, image3, mask):
   --input KEY=PATH.
+  A Wan 2.2 workflow (it saves a video) goes to the 2.1 runtime too. Change its length with
+  --values '{"width": 640, "height": 352, "frames": 33}'; --out gets the type of the video (.mp4):
+  python qwen_edit.py --workflow official_wan22_5b_t2v.json --prompt "..." --out out.mp4
 
 Qwen-Image 2.1 (and turbo, derived and merged models that keep the 2.1 structure) runs on another runtime
 (sd-server-qwen21), by default on port 7862 (--server21).
@@ -397,11 +400,11 @@ def is_21_name(name: str) -> bool:
 
 
 def workflow_is_21(workflow: dict) -> bool:
-    """Whether a workflow is a 2.1 one (it has a 2.1-only node or a 2.1 model name)."""
+    """Whether a workflow runs on the 2.1 runtime (a 2.1-only node, a 2.1 model name, or a video: Wan 2.2)."""
     for node in workflow.values():
         if not isinstance(node, dict):
             continue
-        if node.get("class_type") in ("TextEncodeQwenImage21", "QwenImage21Cache"):
+        if node.get("class_type") in ("TextEncodeQwenImage21", "QwenImage21Cache", "SaveVideo"):
             return True
         inputs = node.get("inputs") or {}
         if any(isinstance(inputs.get(k), str) and is_21_name(inputs[k]) for k in ("unet_name", "ckpt_name")):
@@ -621,7 +624,7 @@ class WorkflowRejected(RuntimeError):
 def run_workflow(server: str, workflow: dict, images: dict[str, bytes] | None = None, values: dict | None = None,
                  options: dict | None = None, dry_run: bool = False, poll: float = 1.0,
                  log=print) -> tuple[bytes | None, dict]:
-    """Send a workflow. Returns (None, what was built) with dry_run, else (PNG, job status)."""
+    """Send a workflow. Returns (None, what was built) with dry_run, else (PNG or video, job status)."""
     body = workflow_request(workflow, images, values, options, dry_run)
     res = _post_json(server.rstrip("/") + "/arq/v1/workflow", body)
     if dry_run:
@@ -633,7 +636,7 @@ def run_workflow(server: str, workflow: dict, images: dict[str, bytes] | None = 
 
 
 def wait_job(server: str, job: dict, poll: float = 1.0, log=print) -> tuple[bytes, dict]:
-    """Wait for the job and return the PNG bytes and the job status."""
+    """Wait for the job and return the bytes of the PNG (or of the video) and the job status."""
     poll_url = job.get("poll_url") or f"/sdcpp/v1/jobs/{job['id']}"
     if poll_url.startswith("/"):
         poll_url = server.rstrip("/") + poll_url
@@ -650,10 +653,25 @@ def wait_job(server: str, job: dict, poll: float = 1.0, log=print) -> tuple[byte
         time.sleep(poll)
     if status != "completed":
         raise RuntimeError(f"job {status}: {json.dumps(st.get('error'), ensure_ascii=False)}")
-    media = (st.get("result") or {}).get("media") or []
-    if not media or "b64_json" not in media[0]:
+    media = result_media(st)
+    if "b64_json" not in media:
         raise RuntimeError(f"no image came back: {json.dumps(st.get('result'), ensure_ascii=False)[:500]}")
-    return base64.b64decode(media[0]["b64_json"]), st
+    return base64.b64decode(media["b64_json"]), st
+
+
+def result_media(st: dict) -> dict:
+    """What a job made: the video if there is one (its first frame comes along as a PNG), else the image."""
+    media = (st.get("result") or {}).get("media") or [{}]
+    return next((m for m in media if str(m.get("mime_type", "")).startswith("video/")), media[0])
+
+
+def out_path(out: str, st: dict) -> str:
+    """--out with the ending of the video: the server picks the container (MP4, or AVI where it cannot encode one)."""
+    kind = str(result_media(st).get("mime_type", ""))
+    if not kind.startswith("video/"):
+        return out
+    ending = {"video/mp4": ".mp4", "video/webm": ".webm"}.get(kind, ".avi")
+    return out if out.lower().endswith(ending) else os.path.splitext(out)[0] + ending
 
 
 def _pick_server(a: argparse.Namespace, runtime: str) -> str:
@@ -701,9 +719,8 @@ def _workflow_main(a: argparse.Namespace) -> int:
         else:
             print(json.dumps(st, ensure_ascii=False, indent=1))
         return 0
-    with open(a.out, "wb") as f:
-        f.write(png)
-    _report(a, st, t0)
+    a.out = out_path(a.out, st)
+    _finish(a, png, st, t0)
     return 0
 
 
@@ -816,7 +833,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input", action="append", default=[],
                     help="image for --workflow: KEY=PATH (KEY is a LoadImage id or file name)")
     ap.add_argument("--values", default="",
-                    help="JSON of values to override with --workflow (prompt, negative, seed, steps, cfg, denoise)")
+                    help="JSON of values to override with --workflow (prompt, negative, seed, steps, cfg, denoise; "
+                         "for a video also width, height, frames, fps)")
     ap.add_argument("--dry-run", action="store_true",
                     help="do not run --workflow, print what was built (with --print-script only the DGL)")
     a = ap.parse_args(argv)

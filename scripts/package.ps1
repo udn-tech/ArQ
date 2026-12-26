@@ -30,7 +30,7 @@ $Runtimes = @(
   [ordered]@{ Key = 'qwen25xx'; Models = @('Qwen-Image-Edit-2509', 'Qwen-Image-Edit-2511', 'Qwen-Image-2512')
     Sd = $Sd; Patches = 'patches'; Build = 'build.bat'; Diff = @('sdcpp-tree.diff', 'ggml-tree.diff')
     Exes = [ordered]@{ 'sd-server.exe' = 'sd-server.exe'; 'sd-cli.exe' = 'sd-cli.exe' } },
-  [ordered]@{ Key = 'qwen21'; Models = @('Qwen-Image-2.1')
+  [ordered]@{ Key = 'qwen21'; Models = @('Qwen-Image-2.1', 'Wan-2.2')
     Sd = (Join-Path $Root 'sdcpp21'); Patches = 'patches\qwen21'; Build = 'build21.bat'; Diff = @('sdcpp21-tree.diff', 'ggml21-tree.diff')
     Exes = [ordered]@{ 'sd-server.exe' = 'sd-server-qwen21.exe'; 'sd-cli.exe' = 'sd-cli-qwen21.exe' } }
 )
@@ -282,7 +282,8 @@ A SYCL (Intel GPU) engine for Qwen image editing.
 sd-server and sd-cli, built with SYCL from patched stable-diffusion.cpp and ggml.
 There are two runtimes, one for each model generation (RUNTIMES.json has their commits):
   sd-server.exe         Qwen-Image-Edit-2509 / 2511, Qwen-Image-2512
-  sd-server-qwen21.exe  Qwen-Image 2.1 and models that keep its structure (turbo, fine-tuned, merged, LoRA)
+  sd-server-qwen21.exe  Qwen-Image 2.1 and models that keep its structure (turbo, fine-tuned, merged, LoRA),
+                        and Wan 2.2 videos (5B, and 14B with its two models)
 The DLLs they need are in bin\, so oneAPI does not have to be installed.
 
 [Requirements]

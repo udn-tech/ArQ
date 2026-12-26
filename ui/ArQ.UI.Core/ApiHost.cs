@@ -109,7 +109,7 @@ public sealed class ApiHost : IAsyncDisposable
                 var mode = ApiRequests.ParseMode(body["mode"]?.ToString());
                 var request = ApiRequests.Parse(body, mode, backend.Context(), backend.Turn);
                 var images = await backend.GenerateAsync(request, ctx.RequestAborted);
-                return Json(ApiRequests.Result(images, withPng: true));
+                return Json(mode == Mode.Video ? ApiRequests.VideoResult(images) : ApiRequests.Result(images, withPng: true));
             }
             catch (ApiException e)
             {

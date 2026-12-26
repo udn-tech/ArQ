@@ -79,7 +79,9 @@ def models(tmp_path_factory):
 
 
 def test_every_file_is_listed():
-    assert sorted(p.name for p in ARQUI.glob("*.json")) == sorted([*EXPECTED, *EXPECTED_21])
+    # the videos (video_*.json) are in test_wan_workflow.py
+    found = [p.name for p in ARQUI.glob("*.json") if not p.name.startswith("video_")]
+    assert sorted(found) == sorted([*EXPECTED, *EXPECTED_21])
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))

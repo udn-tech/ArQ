@@ -88,6 +88,36 @@ static class FakeModels
         return data;
     }
 
+    static (string, long[])[] Wan(long dim, long channels, string prefix = "") =>
+        [(prefix + "patch_embedding.weight", [dim, channels, 1, 2, 2]), (prefix + "blocks.0.self_attn.q.weight", [dim, dim])];
+
+    /// <summary>Adds the files of the official Wan 2.2 workflows (and look-alikes) to a models folder of StabilityMatrix.</summary>
+    public static string WithWan(string data, bool textPair = true)
+    {
+        var models = Path.Combine(data, "Models");
+        void File(string folder, string name, params (string, long[])[] tensors) => Shaped(Path.Combine(models, folder, name + ".safetensors"), tensors);
+        (string, long[])[] lora = [("diffusion_model.blocks.0.self_attn.q.lora_down.weight", [64, 5120])];
+        File("DiffusionModels", "wan2.2_ti2v_5B_fp16", Wan(3072, 48));
+        foreach (var noise in new[] { "high", "low" })
+        {
+            if (textPair)
+            {
+                File("DiffusionModels", $"wan2.2_t2v_{noise}_noise_14B_fp8_scaled", Wan(5120, 16));
+                File("Lora", $"wan2.2_t2v_lightx2v_4steps_lora_v1.1_{noise}_noise", lora);
+            }
+            File("DiffusionModels", $"wan2.2_i2v_{noise}_noise_14B_fp8_scaled", Wan(5120, 36));
+            File("Lora", $"wan2.2_i2v_lightx2v_4steps_lora_v1_{noise}_noise", lora);
+        }
+        // Wan 2.1 has one model, and an image encoder for images
+        File("DiffusionModels", "wan2.1_t2v_14B_fp8_scaled", Wan(5120, 16));
+        File("DiffusionModels", "wan2.1_i2v_480p_14B_high_fp8_scaled", [.. Wan(5120, 36), ("img_emb.proj.0.weight", [1280])]);
+        File("Lora", "wan2.2_style_high_noise", lora);
+        File("TextEncoders", "umt5_xxl_fp8_e4m3fn_scaled", ("shared.weight", [256384, 4096]));
+        File("VAE", "wan_2.1_vae", ("conv1.weight", [32, 32, 1, 1, 1]), ("decoder.head.2.weight", [3, 96, 3, 3, 3]));
+        File("VAE", "wan2.2_vae", ("conv1.weight", [96, 96, 1, 1, 1]), ("decoder.head.2.weight", [12, 256, 3, 3, 3]));
+        return data;
+    }
+
     public static void Bytes(string path, long size)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);

@@ -274,5 +274,24 @@ def test_21_workflows_are_told_apart():
     wf = Path(__file__).resolve().parent / "workflows"
     for path in wf.glob("*.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
-        # the i2i one has no 2.1-only node, but the model name tells
-        assert qwen_edit.workflow_is_21(data) is ("qwen_image_21_" in path.name), path.name
+        # the i2i one has no 2.1-only node, but the model name tells; the Wan 2.2 videos run on the same runtime
+        assert qwen_edit.workflow_is_21(data) is ("qwen_image_21_" in path.name or "_wan22_" in path.name), path.name
+
+
+@pytest.mark.parametrize("kind, ending", [("video/mp4", ".mp4"), ("video/x-msvideo", ".avi")])
+def test_a_video_is_saved_with_its_ending(monkeypatch, tmp_path, kind, ending):
+    asked = []
+
+    def fake_post(url, body, timeout=120):
+        asked.append(url)
+        return {"id": "j", "warnings": []}
+
+    media = [{"name": "poster", "mime_type": "image/png", "b64_json": "UE5H"},
+             {"name": "video", "mime_type": kind, "b64_json": "VklERU8="}]
+    monkeypatch.setattr(qwen_edit, "_post_json", fake_post)
+    monkeypatch.setattr(qwen_edit, "_request", lambda url: {"status": "completed", "result": {"media": media}})
+    wf = Path(__file__).resolve().parent / "workflows" / "official_wan22_5b_t2v.json"
+    assert qwen_edit.main(["--workflow", str(wf), "--out", str(tmp_path / "o.png")]) == 0
+    assert asked == [qwen_edit.SERVER21_DEFAULT + "/arq/v1/workflow"]
+    assert (tmp_path / f"o{ending}").read_bytes() == b"VIDEO"
+    assert not (tmp_path / "o.png").exists()

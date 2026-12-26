@@ -8,7 +8,27 @@ using System.Text.Json.Nodes;
 namespace ArQ.UI.Core;
 
 /// <summary>Where a job is: the stage and, while sampling, the step.</summary>
-public sealed record JobProgress(string Status, string Stage, int? Completed, int? Total, string? Unit, long StageElapsedMs = 0);
+/// <param name="Pass">Which of the job's samplings it is, from 0 (a 14B video has two: high noise and low noise).</param>
+public sealed record JobProgress(string Status, string Stage, int? Completed, int? Total, string? Unit, long StageElapsedMs = 0, int Pass = 0);
+
+/// <summary>What a job made: an image, or a video with its first frame as a PNG.</summary>
+public sealed record JobMedia(byte[] Data, string MimeType, byte[]? Poster, WeightsPick? Weights)
+{
+    public void Deconstruct(out byte[] data, out WeightsPick? weights) => (data, weights) = (Data, Weights);
+
+    /// <summary>"media" in the result of a job; null when there is none.</summary>
+    public static JobMedia? Read(JsonNode? result)
+    {
+        var all = (result?["media"] as JsonArray)?.OfType<JsonObject>().Where(m => !string.IsNullOrEmpty(m["b64_json"]?.ToString())).ToList() ?? [];
+        static string Mime(JsonObject m) => m["mime_type"]?.ToString() ?? "image/png";
+        static byte[] Bytes(JsonObject m) => Convert.FromBase64String(m["b64_json"]!.ToString());
+        if (all.Count == 0)
+            return null;
+        var main = all.FirstOrDefault(m => Mime(m).StartsWith("video/", StringComparison.Ordinal)) ?? all[0];
+        var poster = all.FirstOrDefault(m => m != main && Mime(m).StartsWith("image/", StringComparison.Ordinal));
+        return new JobMedia(Bytes(main), Mime(main), poster == null ? null : Bytes(poster), WeightsPick.Read(result));
+    }
+}
 
 /// <summary>The precision sd-server held the weights of a job in, and why.</summary>
 /// <param name="Asked">What the request asked for, one of <see cref="Precisions.All"/>.</param>
@@ -133,12 +153,12 @@ public sealed class SdServerClient(HttpClient http, Uri baseUri)
         var p = job["progress"] as JsonObject;
         int? Int(string k) => p?[k] is JsonValue v && v.TryGetValue<int>(out var i) ? i : null;
         long elapsed = p?["stage_elapsed_ms"] is JsonValue e && e.TryGetValue<long>(out var ms) ? ms : 0;
-        return new JobProgress(job["status"]?.ToString() ?? "", p?["stage"]?.ToString() ?? "", Int("completed"), Int("total"), p?["unit"]?.ToString(), elapsed);
+        return new JobProgress(job["status"]?.ToString() ?? "", p?["stage"]?.ToString() ?? "", Int("completed"), Int("total"), p?["unit"]?.ToString(), elapsed, Int("sample_pass") ?? 0);
     }
 
-    /// <summary>Runs one workflow to the end and returns the PNG, and how the weights were held when the request left that
+    /// <summary>Runs one workflow to the end and returns the PNG (or the video), and how the weights were held when the request left that
     /// to sd-server. Cancelling the token cancels the job on the server.</summary>
-    public async Task<(byte[] Png, WeightsPick? Weights)> RunAsync(JsonObject body, IProgress<JobProgress>? progress, CancellationToken ct, TimeSpan? poll = null)
+    public async Task<JobMedia> RunAsync(JsonObject body, IProgress<JobProgress>? progress, CancellationToken ct, TimeSpan? poll = null)
     {
         var job = await SubmitAsync(body, ct);
         var id = job["id"]?.ToString() ?? throw new EngineException("sd-server: no job id");
@@ -170,11 +190,7 @@ public sealed class SdServerClient(HttpClient http, Uri baseUri)
             switch (pr.Status)
             {
                 case "completed":
-                    var media = st["result"]?["media"] as JsonArray;
-                    var b64 = media?.OfType<JsonObject>().Select(m => m["b64_json"]?.ToString()).FirstOrDefault(s => !string.IsNullOrEmpty(s));
-                    if (b64 == null)
-                        throw new EngineException("sd-server returned no image");
-                    return (Convert.FromBase64String(b64), WeightsPick.Read(st["result"]));
+                    return JobMedia.Read(st["result"]) ?? throw new EngineException("sd-server returned no image");
                 case "cancelled":
                     throw new OperationCanceledException(ct.IsCancellationRequested ? ct : CancellationToken.None);
                 case "failed":

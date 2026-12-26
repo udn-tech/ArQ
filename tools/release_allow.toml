@@ -22,11 +22,25 @@
 "tests/arqui/t2i_2512.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
 "tests/arqui/preload_t2i_2512.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
 # The fixed Chinese negative prompt of the official workflows, and the prompt of an official one
-"ui/ArQ.UI.Core/WorkflowBuilder.cs" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+"ui/ArQ.UI.Core/WorkflowBuilder.cs" = [
+    "\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578",
+    "\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD",
+]
 "tests/workflows/arq_qwen_image_2512_i2i.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
 "tests/workflows/official_qwen_image_2512_t2i.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
 "tests/workflows/official_qwen_image_t2i.json" = ["\u9D3B\u904B\u8336\u9910\u5EF3"]
 "tests/workflows/reject_official_qwen_image_2512_controlnet.json" = ["\u4F4E\u5206\u8FA8\u7387\uFF0C\u4F4E\u753B\u8D28\uFF0C\u80A2\u4F53\u7578"]
+# The same of the official Wan 2.2 workflows
+"tests/arqui/video_14b_20steps_i2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/arqui/video_14b_4steps_i2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/arqui/video_14b_4steps_t2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/arqui/video_5b_t2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_14b_i2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_14b_i2v_4steps.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_14b_t2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_14b_t2v_4steps.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_5b_i2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
+"tests/workflows/official_wan22_5b_t2v.json" = ["\u8272\u8C03\u8273\u4E3D\uFF0C\u8FC7\u66DD"]
 # The name of the language, the notice in two languages, and the tests of ja.json
 "ui/ArQ.UI.Core/Localizer.cs" = ["\u65E5\u672C\u8A9E"]
 "ui/ArQ.UI/Program.cs" = ["\u306F\u3082\u3046\u958B\u3044\u3066\u3044\u307E\u3059\u3002"]
@@ -57,6 +71,16 @@ names = [
     "qwen_image_fp8_e4m3fn.safetensors", "qwen_image_vae.safetensors", "sd_xl_base_1.0.safetensors",
     "sd_xl_base_1.0_0.9vae.safetensors", "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
     "wan2.1_vace_1.3B_fp16.safetensors", "wan_2.1_vae.safetensors", "z_image_turbo_bf16.safetensors",
+    # Public files of the official Wan 2.2 workflows (Comfy-Org/Wan_2.2_ComfyUI_Repackaged)
+    "wan2.2_ti2v_5B_fp16.safetensors", "wan2.2_vae.safetensors",
+    "wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+    "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors", "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+    "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+    "wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+    "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+    "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+    "wan2.2_t2v_*_noise_14B_fp8_scaled.safetensors", "wan2.2_i2v_*_noise_14B_fp8_scaled.safetensors",
+    "wan2.2_*_*_noise.safetensors",
     # Made-up example names
     "Qwen-2.1-Turbo-8steps.safetensors", "Qwen-Image-2.1-Turbo.safetensors", "Qwen-Rapid-AIO-example.safetensors",
     "Qwen-Rapid-AIO-example-v11.4.safetensors", "Qwen-Rapid-AIO-example-v12.safetensors",
@@ -77,12 +101,12 @@ names = [
 # File names that are not in the source (* and ? as in a shell).
 # Example names, and names that tests make up
 examples = [
-    "?.*", "a_2.png", "in.png", "out.png", "wf.json", "script.dgl", "arq_workflow_*.cpp", "image.png", "source.png",
+    "?.*", "a_2.png", "in.png", "out.png", "wf.json", "script.dgl", "image.png", "source.png",
     "photo.png", "mask.png", "person.png", "hat.png", "background.png", "notes.txt", "ArQ_2026*_seed42_*.png",
 ]
 # Made by the build, the packing, the programs or the user
 generated = [
-    "[*]_[*].png", "_seed*_steps*_*x*.png", "ArQ-*windows-x64*.zip", "ArQ.zip", "ArQ-UI.zip", "ArQ-UI.exe", "ArQ.UI.Lang.*.json",
+    "_seed*_steps*_*x*.png", "ArQ-*windows-x64*.zip", "ArQ.zip", "ArQ-UI.zip", "ArQ-UI.exe", "ArQ.UI.Lang.*.json",
     "ArQ-engine-README.txt", "README.txt", "RUNTIMES.json", "SHA256SUMS.txt", "sd-server*.exe", "sd-cli*.exe",
     "-qwen21.exe", "sd-server.log", "arq-ui-error.log", "server.log", "mem.csv", "CMakeCache.txt", "ggml*-tree.diff",
     "sdcpp*-tree.diff", "local.bat", "settings.json", "plan.json", "download.zip",
@@ -97,6 +121,7 @@ left_out = [
 official = [
     "image1.png", "image2.png", "image_qwen_image_edit_input_image.png",
     "image_qwen_image_edit_2509_input_image.png", "leather_sofa.png", "texture_fur.png", "low_angle_shot.png",
+    "video_wan2_2_14B_i2v_input_image.jpg", "example.png",
 ]
 # License texts of others
 licenses = [
@@ -110,16 +135,19 @@ others = [
     "vc_redist.x64.exe", "kernel32.dll", "windows.h", "emmintrin.h", "sycl.hpp", "esimd.hpp", "grf_size_properties.hpp",
     "dxgi1_4.h", "dxgi.dll", "MSVCP140*.dll", "VCRUNTIME140*.dll", "dnnl.dll", "libhwloc-15.dll", "libmmd.dll",
     "mkl_*.dll",
+    "client.h", "codecapi.h", "initguid.h", "mfapi.h", "mfidl.h", "mfplay.h", "mfreadwrite.h", "objbase.h", "shlwapi.h",
+    "mfplat.dll", "mfplay.dll", "mfreadwrite.dll",
     "svml_dispmd.dll", "sycl9.dll", "tbb12.dll", "tbbmalloc.dll", "tcm.dll", "umf.dll", "ur_*.dll", "ze_loader.dll",
 ]
 # Projects, and files of stable-diffusion.cpp and ggml
 upstream = [
     "sd.cpp", "stable-diffusion.cpp", "convert.hpp", "diffusion_model.h", "element_wise.hpp",
     "executor.h", "fattn.hpp",
-    "ggml-ext.h", "ggml_compat.h", "ggml_extend_backend.h", "memory_budget.h", "model_value.h",
+    "ggml-ext.h", "ggml_compat.h", "ggml_extend_backend.h", "media_input.h", "memory_budget.h", "model_value.h",
+    "run_events.h", "video.h",
 ]
 # Only in the README.txt of the zips: DLLs of Windows that the programs load
-zip = ["ADVAPI32.dll", "SHELL32.dll", "SHLWAPI.dll", "WINTRUST.dll", "WS2_32.dll", "dbghelp.dll"]
+zip = ["ADVAPI32.dll", "ole32.dll", "SHELL32.dll", "SHLWAPI.dll", "WINTRUST.dll", "WS2_32.dll", "dbghelp.dll"]
 
 [urls]
 # localhost, 127.0.0.1, 0.0.0.0, the documentation addresses (RFC 5737) and *.example are always allowed.
@@ -127,6 +155,8 @@ prefixes = [
     "https://github.com/udn-tech/ArQ", "https://github.com/{GITHUB_REPO}",
     "https://api.github.com/repos/udn-tech/ArQ/releases/latest",
     "https://github.com/leejet/stable-diffusion.cpp", "https://www.intel.com/", "https://pypi.org/simple",
+    # where the Wan 2.2 files are, and where the official workflows in tests/workflows come from (their license)
+    "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "https://github.com/Comfy-Org/workflow_templates",
     "https://files.pythonhosted.org/packages/", "http://h:1",
     "http://www.w3.org/2000/svg",  # the XML namespace that every SVG file declares
 ]

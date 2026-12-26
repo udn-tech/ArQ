@@ -49,6 +49,9 @@ public sealed class GenerationRequest
 
     /// <summary>The sd-server option precision, one of <see cref="Precisions.All"/>.</summary>
     public string Precision { get; init; } = Precisions.Default;
+
+    /// <summary>What a video has more (Mode.Video), else null.</summary>
+    public VideoPlan? Video { get; init; }
 }
 
 /// <summary>Builds the ComfyUI workflow (API format) that sd-server reads at POST /arq/v1/workflow (arq_workflow.hpp).
@@ -156,6 +159,8 @@ public static class WorkflowBuilder
     /// <summary>preload: the workflow only names the models (the edit's source image is not needed).</summary>
     static JsonObject Build(GenerationRequest r, long seed, bool preload)
     {
+        if (r.Mode == Mode.Video)
+            return BuildVideo(r, seed);
         var step = Sizes.StepOf(r.Runtime);
         if (r.Width % step != 0 || r.Height % step != 0 || r.Width < 256 || r.Height < 256)
             throw new ArgumentException($"the size must be multiples of {step} and at least 256: {r.Width}×{r.Height}");
@@ -387,6 +392,97 @@ public static class WorkflowBuilder
         return w;
     }
 
+    /// <summary>The negative prompt of the official Wan workflows.</summary>
+    public const string VideoNegative = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走";
+
+    /// <summary>A Wan 2.2 video, read by sd-server-qwen21 (patches/qwen21, arq_wan_workflow.hpp). The nodes and the values are
+    /// those of the official workflows (official_wan22_*.json in tests/workflows).</summary>
+    static JsonObject BuildVideo(GenerationRequest r, long seed)
+    {
+        var v = r.Video ?? throw new ArgumentException("no video settings");
+        var step = Videos.Step(v.Way);
+        if (r.Width % step != 0 || r.Height % step != 0 || r.Width < 256 || r.Height < 256)
+            throw new ArgumentException($"the size must be multiples of {step} and at least 256: {r.Width}×{r.Height}");
+        if (v.Frames < 5 || v.Frames % 4 != 1)
+            throw new ArgumentException($"the frames must be 4n + 1: {v.Frames}");
+        if (r.Steps < 2 || r.Steps > 200)
+            throw new ArgumentException("steps must be 2 to 200");
+        if (seed < 0)
+            throw new ArgumentException("the seed must be 0 or more");
+        var pair = Videos.Is14B(v.Way);
+        if (string.IsNullOrEmpty(r.Model) || (pair && string.IsNullOrEmpty(v.LowModel)))
+            throw new ArgumentException("no model is chosen");
+        if (string.IsNullOrEmpty(r.TextEncoder) || string.IsNullOrEmpty(r.Vae))
+            throw new ArgumentException("the text encoder and the VAE are needed");
+        var fromImage = r.SourceImage is { Length: > 0 };
+
+        var w = new JsonObject
+        {
+            ["2"] = Node("CLIPLoader", new JsonObject { ["clip_name"] = r.TextEncoder, ["type"] = "wan", ["device"] = "default" }),
+            ["3"] = Node("VAELoader", new JsonObject { ["vae_name"] = r.Vae }),
+            ["10"] = Node("CLIPTextEncode", new JsonObject { ["text"] = r.Prompt, ["clip"] = Link("2") }, "positive"),
+            ["11"] = Node("CLIPTextEncode", new JsonObject { ["text"] = HasNegative(r) ? r.NegativePrompt : VideoNegative, ["clip"] = Link("2") }, "negative"),
+        };
+        if (fromImage)
+            w["6"] = Node("LoadImage", new JsonObject { ["image"] = "source.png" });
+        Out Model(string id, string file, string lora)
+        {
+            w[id] = Node("UNETLoader", new JsonObject { ["unet_name"] = file, ["weight_dtype"] = "default" });
+            var model = Link(id);
+            if (lora.Length > 0)
+            {
+                w["2" + id] = Node("LoraLoaderModelOnly", new JsonObject { ["lora_name"] = lora, ["strength_model"] = 1.0, ["model"] = model });
+                model = Link("2" + id);
+            }
+            w["4" + id] = Node("ModelSamplingSD3", new JsonObject { ["shift"] = Videos.Shift(v.Way), ["model"] = model });
+            return Link("4" + id);
+        }
+        var size = new JsonObject { ["width"] = r.Width, ["height"] = r.Height, ["length"] = v.Frames, ["batch_size"] = 1 };
+        if (pair)
+        {
+            Out high = Model("0", r.Model, v.Lora), low = Model("1", v.LowModel, v.LowLora);
+            Out positive = Link("10"), negative = Link("11"), latent = Link("7");
+            if (fromImage)
+            {
+                size["positive"] = positive;
+                size["negative"] = negative;
+                size["vae"] = Link("3");
+                size["start_image"] = Link("6");
+                w["7"] = Node("WanImageToVideo", size);
+                (positive, negative, latent) = (Link("7"), Link("7", 1), Link("7", 2));
+            }
+            else
+                w["7"] = Node("EmptyHunyuanLatentVideo", size);
+            var change = r.Steps / 2;
+            JsonObject Pass(bool first, Out model, Out from) => Node("KSamplerAdvanced", new JsonObject
+            {
+                ["add_noise"] = first ? "enable" : "disable", ["noise_seed"] = first ? seed : 0, ["steps"] = r.Steps, ["cfg"] = Videos.Cfg(v.Way),
+                ["sampler_name"] = "euler", ["scheduler"] = "simple", ["start_at_step"] = first ? 0 : change, ["end_at_step"] = first ? change : r.Steps,
+                ["return_with_leftover_noise"] = first ? "enable" : "disable", ["model"] = model, ["positive"] = positive, ["negative"] = negative,
+                ["latent_image"] = from,
+            }, first ? "high noise" : "low noise");
+            w["5"] = Pass(true, high, latent);
+            w["8"] = Pass(false, low, Link("5"));
+        }
+        else
+        {
+            var model = Model("0", r.Model, "");
+            size["vae"] = Link("3");
+            if (fromImage)
+                size["start_image"] = Link("6");
+            w["7"] = Node("Wan22ImageToVideoLatent", size);
+            w["8"] = Node("KSampler", new JsonObject
+            {
+                ["seed"] = seed, ["steps"] = r.Steps, ["cfg"] = Videos.Cfg(v.Way), ["sampler_name"] = "uni_pc", ["scheduler"] = "simple",
+                ["denoise"] = 1.0, ["model"] = model, ["positive"] = Link("10"), ["negative"] = Link("11"), ["latent_image"] = Link("7"),
+            });
+        }
+        w["9"] = Node("VAEDecode", new JsonObject { ["samples"] = Link("8"), ["vae"] = Link("3") });
+        w["12"] = Node("CreateVideo", new JsonObject { ["fps"] = v.Fps, ["images"] = Link("9") });
+        w["30"] = Node("SaveVideo", new JsonObject { ["filename_prefix"] = "ArQ-UI", ["format"] = "auto", ["codec"] = "auto", ["video"] = Link("12") });
+        return w;
+    }
+
     /// <summary>The area of an edit, for both the output (ImageScaleToTotalPixels) and the reference latent (the sd-server
     /// option ref_megapixels): the area of Width × Height, the size chosen by the long side.
     /// TextEncodeQwenImageEditPlus scales the reference to about 1 MP (ref_megapixels 1.0 by default). Qwen-Image lays the
@@ -399,9 +495,11 @@ public static class WorkflowBuilder
     {
         var body = new JsonObject { ["workflow"] = Build(r, seed) };
         var images = new JsonObject();
-        if (r.Mode == Mode.Edit && r.SourceImage != null)
+        if (r.Mode != Mode.T2I && r.SourceImage != null)
             images[ImageKey] = Convert.ToBase64String(r.SourceImage);
         body["images"] = images;
+        if (r.Mode == Mode.Video)
+            return body; // fast mode and the precision are for images
         // Qwen-Image 2.1: the reference is the scaled source itself, so it has the output's size already
         var options = new JsonObject();
         if (r.Mode == Mode.Edit && r.Runtime == QwenRuntime.Qwen25xx)

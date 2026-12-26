@@ -74,6 +74,41 @@ public class WindowLayoutTests
         Assert.Equal((height, tabsHeight), (prompt.Height, tabs.Height));
     });
 
+    [Theory]
+    [InlineData("ja", "t2i")]
+    [InlineData("en", "t2i")]
+    [InlineData("ja", "video")] // the tab open last
+    [InlineData("en", "video")]
+    public void TheListsOfAVideoShowTheirWholeWords(string language, string tab) => WithWindow(language, 1600, 1000, main =>
+    {
+        Find<TabControl>(main, "tabs").SelectedTab = Find<TabPage>(main, "videoTab");
+        Application.DoEvents();
+        foreach (var name in new[] { "videoWay", "videoSeconds", "videoSize", "videoShape" })
+        {
+            var list = Find<ComboBox>(main, name);
+            var words = list.Items.Cast<object>().Max(i => TextRenderer.MeasureText(list.GetItemText(i), list.Font).Width);
+            var room = list.Width - SystemInformation.GetVerticalScrollBarWidthForDpi(list.DeviceDpi);
+            Assert.True(words <= room, $"{name}: {words} in {room}");
+        }
+    }, tab);
+
+    [Theory]
+    [InlineData("ja")]
+    [InlineData("en")]
+    public void TheDetailsOfAVideoUnfoldInsideTheTab(string language) => WithWindow(language, 1600, 1000, main =>
+    {
+        var tabs = Find<TabControl>(main, "tabs");
+        tabs.SelectedTab = Find<TabPage>(main, "videoTab");
+        var page = tabs.SelectedTab!;
+        foreach (var open in new[] { true, false })
+        {
+            Find<CheckBox>(main, "videoDetails").Checked = open;
+            Application.DoEvents();
+            Assert.True(Find<VideoTab>(main, "videoRows").Bottom <= page.ClientSize.Height, $"{open}: {Find<VideoTab>(main, "videoRows").Bounds} in {page.ClientSize}");
+            AssertRowsFit(main);
+        }
+    });
+
     [Fact]
     public void TheLoraListShowsThreeWholeRows() => WithWindow("en", 1600, 1000, main =>
     {
@@ -144,6 +179,11 @@ public class WindowLayoutTests
             Whole(Find<ComboBox>(main, tab + "Model"));
             Whole(Find<LoraEditor>(main, tab + "Loras").Controls.Find("loraRemove", true).Single());
         }
+        Find<TabControl>(main, "tabs").SelectedTab = Find<TabPage>(main, "videoTab");
+        Application.DoEvents();
+        foreach (var name in new[] { "videoWay", "videoImageBrowse", "videoImageClear", "videoSeconds", "videoSize", "videoShape", "videoOutcome", "videoDetails", "videoPrompt" })
+            Whole(main.Controls.Find(name, true).Single());
+        AssertRowsFit(main);
     }
 
     static void AssertLines(TextBox box, int lines)
@@ -182,14 +222,14 @@ public class WindowLayoutTests
     static T Find<T>(MainForm main, string name) where T : Control => (T)main.Controls.Find(name, true).Single();
 
     /// <summary>The window as it opens on a screen of this size (at 96 DPI; larger with a higher DPI).</summary>
-    static void WithWindow(string language, int width, int height, Action<MainForm> test) => ImageViewerTests.OnWindowThread(() =>
+    static void WithWindow(string language, int width, int height, Action<MainForm> test, string tab = "t2i") => ImageViewerTests.OnWindowThread(() =>
     {
         Application.EnableVisualStyles(); // as in Program: the lists and the boxes are drawn a little differently without
         var dir = Directory.CreateTempSubdirectory("arqui-layout-");
         try
         {
             var file = Path.Combine(dir.FullName, "settings.json");
-            File.WriteAllText(file, JsonSerializer.Serialize(new { language, modelFolder = dir.FullName, outputFolder = dir.FullName }));
+            File.WriteAllText(file, JsonSerializer.Serialize(new { language, tab, modelFolder = dir.FullName, outputFolder = dir.FullName }));
             using var main = new MainForm(new DataFolder(Path.GetDirectoryName(file)!));
             _ = main.Handle; // without it nothing is fitted later on
             _ = Find<TabControl>(main, "tabs").Handle;

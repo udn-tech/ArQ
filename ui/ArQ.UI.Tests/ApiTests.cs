@@ -156,7 +156,7 @@ public class ApiRequestTests
         var catalog = ApiRequests.Catalog(c);
         Assert.Equal((window, window == "auto"), (catalog["default_precision"]!.ToString(), (bool)catalog["default_auto_8bit"]!));
         Assert.Equal(["auto", "16bit", "8bit", "5bit", "4bit"], catalog["precisions"]!.AsArray().Select(p => p!.ToString()));
-        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() != McpHandler.ToolList))
+        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() is not (McpHandler.ToolList or McpHandler.ToolVideo)))
         {
             var props = tool!["inputSchema"]!["properties"]!;
             Assert.Equal(Precisions.All, props["precision"]!["enum"]!.AsArray().Select(p => p!.ToString()));
@@ -204,7 +204,7 @@ public class ApiRequestTests
     {
         using var t = new TempDir();
         Assert.Contains("fast", Assert.Throws<ApiException>(() => ApiRequests.Parse(J("""{"prompt": "a cat", "fast": "yes"}"""), Mode.T2I, Context(t))).Message);
-        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() != McpHandler.ToolList))
+        foreach (var tool in McpHandler.Tools().Where(x => x!["name"]!.ToString() is not (McpHandler.ToolList or McpHandler.ToolVideo)))
             Assert.Equal("boolean", tool!["inputSchema"]!["properties"]!["fast"]!["type"]!.ToString());
     }
 
@@ -310,7 +310,7 @@ public class ApiRequestTests
         Assert.Contains("PNG", Assert.Throws<ApiException>(() => ApiRequests.Parse(J("""{"prompt": "x", "image": "AAAA"}"""), Mode.Edit, Context(t))).Message);
         var b64 = Convert.ToBase64String(Png4x3);
         Assert.Contains("long_side", Assert.Throws<ApiException>(() => ApiRequests.Parse(J($$"""{"prompt": "x", "image": "{{b64}}", "long_side": 1000}"""), Mode.Edit, Context(t))).Message);
-        Assert.Throws<ApiException>(() => ApiRequests.ParseMode("video"));
+        Assert.Throws<ApiException>(() => ApiRequests.ParseMode("audio"));
         Assert.Equal(Mode.Edit, ApiRequests.ParseMode("i2i"));
     }
 
@@ -382,7 +382,7 @@ public class McpTests
         Assert.Null(await h.HandleAsync(JsonNode.Parse("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""), default));
         var tools = await h.HandleAsync(JsonNode.Parse("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}"""), default);
         var names = tools!["result"]!["tools"]!.AsArray().Select(x => x!["name"]!.ToString()).ToList();
-        Assert.Equal(["generate_image", "edit_image", "list_models"], names);
+        Assert.Equal(["generate_image", "edit_image", "generate_video", "list_models"], names);
         foreach (var tool in tools["result"]!["tools"]!.AsArray())
         {
             Assert.Equal("object", tool!["inputSchema"]!["type"]!.ToString());
@@ -502,6 +502,11 @@ sealed class FakeSdServer : IAsyncDisposable
     public string? FailWith { get; set; }
     int next;
     readonly Dictionary<string, int> polls = [];
+    readonly HashSet<string> videos = [];
+
+    /// <summary>What a video job gives; set the type to one that is not a video to act like an older sd-server.</summary>
+    public string VideoType { get; set; } = "video/mp4";
+    public static readonly byte[] Mp4 = [0, 0, 0, 24, (byte)'f', (byte)'t', (byte)'y', (byte)'p'];
 
     public static readonly byte[] Png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEklEQVR4nGP8z4AATEhsPBwAM9EBBRbIa6wAAAAASUVORK5CYII=");
 
@@ -521,6 +526,9 @@ sealed class FakeSdServer : IAsyncDisposable
             if (body["workflow"]!["10"]!["inputs"]!["text"]!.ToString() == "REJECT")
                 return Results.Text("""{"error":"bad workflow","problems":[{"node":"1","class_type":"UNETLoader","title":"","reason":"file not found"}]}""", "application/json", null, 400);
             var id = "job_" + Interlocked.Increment(ref next);
+            if (body["workflow"]!["30"]?["class_type"]?.ToString() == "SaveVideo")
+                lock (polls)
+                    videos.Add(id);
             return Results.Text($$"""{"id":"{{id}}","status":"queued","poll_url":"/sdcpp/v1/jobs/{{id}}"}""", "application/json", null, 202);
         });
         app.MapGet("/sdcpp/v1/jobs/{id}", (string id) =>
@@ -535,6 +543,8 @@ sealed class FakeSdServer : IAsyncDisposable
             if (Hang || n < 3)
                 return Results.Text($$$"""{"id":"{{{id}}}","status":"generating","progress":{"stage":"sampling","completed":{{{Math.Min(n, 7)}}},"total":8,"unit":"steps"}}""", "application/json");
             var b64 = Convert.ToBase64String(Png);
+            if (videos.Contains(id))
+                return Results.Text($$$"""{"id":"{{{id}}}","status":"completed","progress":{"stage":"encoding"},"result":{"media":[{"name":"poster","mime_type":"image/png","b64_json":"{{{b64}}}"},{"name":"video","mime_type":"{{{VideoType}}}","b64_json":"{{{Convert.ToBase64String(Mp4)}}}"}]}}""", "application/json");
             return Results.Text($$$"""{"id":"{{{id}}}","status":"completed","progress":{"stage":"encoding"},"result":{"media":[{"b64_json":"{{{b64}}}"}]}}""", "application/json");
         });
         app.MapPost("/sdcpp/v1/jobs/{id}/cancel", (string id) =>

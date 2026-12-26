@@ -4,7 +4,7 @@ using ArQ.UI.Core;
 
 namespace ArQ.UI;
 
-/// <summary>The ArQ UI window: model folder, text-to-image (T2I), edit (I2I) and API / MCP tabs (in this order) and
+/// <summary>The ArQ UI window: model folder, text-to-image (T2I), edit (I2I), video and API / MCP tabs (in this order) and
 /// output at the left, the made images in a column at the right.</summary>
 public sealed class MainForm : Form, IArqBackend, IUpdateHost
 {
@@ -76,6 +76,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly TabControl tabs = new() { Dock = DockStyle.Fill };
     readonly TabPage editTab = new();
     readonly TabPage t2iTab = new();
+    readonly TabPage videoPage = new();
     readonly TabPage apiTab = new();
     TableLayoutPanel? root;
     int tabsRow = -1;
@@ -94,6 +95,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     Size opened;
     // the last of the T2I / edit tabs (the API tab keeps it, so Generate follows the work tab)
     bool editMode;
+    // the video tab is the work tab open last (editMode is then the one of the other two)
+    bool videoMode;
 
     // edit tab
     readonly ComboBox editModel = new() { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right };
@@ -120,10 +123,13 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     readonly NumericUpDown t2iCount = new() { Minimum = 1, Maximum = 100, Width = 70 };
     readonly TextBox t2iSeed = new() { Width = 180 };
 
-    // for both tabs: fast mode (the image changes a little)
+    // video tab
+    readonly VideoTab videoTab;
+
+    // for the tabs of images: fast mode (the image changes a little)
     readonly CheckBox fast = new() { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 3, 24, 3) };
 
-    // for both tabs: the precision of the weights, and what the last image was made with
+    // for the tabs of images: the precision of the weights, and what the last image was made with
     readonly ComboBox precision = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130 };
     readonly Label weightsNote = new() { AutoSize = true, MaximumSize = new Size(940, 0), Visible = false };
     WeightsPick? lastPick;
@@ -174,6 +180,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         if (string.IsNullOrEmpty(s.OutputFolder))
             s.OutputFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "ArQ-UI");
         L = new Localizer(s.Language);
+        videoTab = new VideoTab((key, args) => T(key, args));
         engine = new EngineManager(AppContext.BaseDirectory, data);
         updates = new UpdateSession(releases ?? new UpdateClient(), updateFolder, runs, this);
         updateBar = new UpdateBar(L, updates);
@@ -390,11 +397,12 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         }
     }
 
-    /// <summary>The boxes of both tabs: as high as their lines and rows are.</summary>
+    /// <summary>The boxes of the tabs: as high as their lines and rows are.</summary>
     void FitBoxes()
     {
         editPromptBox.Fit();
         t2iPromptBox.Fit();
+        videoTab.Fit(tabs.DisplayRectangle.Width);
         foreach (var n in new[] { editNegative, t2iNegative })
             n.Height = PromptBox.HeightOf(n, WindowPlan.NegativeLines);
         // a tab that has not been opened has no list to measure: the two look the same
@@ -497,7 +505,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             foreach (Control c in p.Controls)
                 pages.Add(new WindowPlan.Page(
                     c.GetPreferredSize(new Size(Math.Max(1, inner.Width - p.Padding.Horizontal), 0)).Height + c.Margin.Vertical + p.Padding.Vertical,
-                    p == editTab ? editPromptBox.Dragged : p == t2iTab ? t2iPromptBox.Dragged : 0));
+                    p == editTab ? editPromptBox.Dragged : p == t2iTab ? t2iPromptBox.Dragged : p == videoPage ? videoTab.Dragged : 0));
         var (need, dragged) = WindowPlan.Tabs(pages);
         tabsDragged = dragged;
         var height = need + Math.Max(0, tabs.Height - inner.Height) + LogicalToDeviceUnits(2);
@@ -629,6 +637,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         AddRow(t, "lora", t2iLoras);
         AddRow(t, "steps", Row(t2iSteps, Bind(Caption(), "count"), t2iCount, Bind(Caption(), "seed"), t2iSeed));
         t2iTab.Controls.Add(t);
+        videoPage.Controls.Add(videoTab);
 
         // api / mcp
         var a = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(6) };
@@ -640,8 +649,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         a.Controls.Add(apiState);
         apiTab.Controls.Add(a);
 
-        // the tabs from the left: text to image, edit, API / MCP (pages are found by object, not by index)
-        foreach (var p in new[] { t2iTab, editTab, apiTab })
+        // the tabs from the left: text to image, edit, video, API / MCP (pages are found by object, not by index)
+        foreach (var p in new[] { t2iTab, editTab, videoPage, apiTab })
         {
             p.AutoScroll = false;
             p.UseVisualStyleBackColor = true;
@@ -721,6 +730,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         tabs.Name = "tabs";
         editTab.Name = "editTab";
         t2iTab.Name = "t2iTab";
+        videoPage.Name = "videoTab";
         apiTab.Name = "apiTab";
         editModel.Name = "editModel";
         sourcePath.Name = "sourcePath";
@@ -819,11 +829,16 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         {
             if (tabs.SelectedTab == apiTab)
                 return;
-            editMode = tabs.SelectedTab != t2iTab;
-            s.Tab = editMode ? "edit" : "t2i";
+            videoMode = tabs.SelectedTab == videoPage;
+            if (!videoMode)
+                editMode = tabs.SelectedTab == editTab;
+            s.Tab = WorkTab;
             FillShared();
             UpdateModelEnablement();
         };
+        videoTab.Changed += SaveSettings;
+        videoTab.Grew += FitTabs;
+        videoTab.BadImage += path => SetError("errImage", path);
         editModel.SelectedIndexChanged += (_, _) => ModelChanged(edit: true);
         t2iModel.SelectedIndexChanged += (_, _) => ModelChanged(edit: false);
         foreach (var c in new[] { textEncoder, vae })
@@ -917,8 +932,10 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         foreach (var p in Precisions.All)
             precision.Items.Add(new Choice<string>(p, () => T(Precisions.WordKey(p))));
         precision.SelectedIndex = Array.IndexOf(Precisions.All, s.Precision);
+        videoTab.Load(s.Video);
+        videoMode = s.Tab == "video";
         editMode = s.Tab == "edit";
-        tabs.SelectedTab = editMode ? editTab : t2iTab;
+        tabs.SelectedTab = videoMode ? videoPage : editMode ? editTab : t2iTab;
         apiPort.Value = s.ApiPort;
         apiOn.Checked = s.ApiEnabled;
         apiKey.Text = s.ApiKey;
@@ -927,6 +944,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         FillLongSides();
         FillT2ISizes(keep: true);
     }
+
+    string WorkTab => videoMode ? "video" : editMode ? "edit" : "t2i";
 
     void SaveSettings()
     {
@@ -950,7 +969,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         s.T2I.Aspect = aspect.SelectedItem as string ?? "1:1";
         if (t2iSize.SelectedItem is Choice<ImageSize> sz)
             s.T2I.Size = $"{sz.Value.Width}x{sz.Value.Height}";
-        s.Tab = editMode ? "edit" : "t2i";
+        videoTab.Keep(s.Video);
+        s.Tab = WorkTab;
         s.Fast = fast.Checked;
         s.Precision = ChosenPrecision;
         s.ApiEnabled = apiOn.Checked;
@@ -1079,6 +1099,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             c.Text = T(key);
         editTab.Text = T("tabEdit");
         t2iTab.Text = T("tabT2I");
+        videoPage.Text = T("tabVideo");
+        videoTab.ApplyTexts();
         apiTab.Text = T("tabApi");
         editLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
         t2iLoras.SetTexts(T("loraName"), T("loraWeight"), T("loraAdd"), T("loraRemove"));
@@ -1214,6 +1236,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             return;
         scan = result;
         FillModelCombos();
+        videoTab.SetFiles(scan);
         UpdateFolderInfo();
         GrowToContent();
         if (restartEngine && engine.Owns && !string.Equals(engine.ModelRoot, scan.Root, StringComparison.OrdinalIgnoreCase))
@@ -1350,9 +1373,12 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
 
     void UpdateModelEnablement()
     {
-        var aio = ModelOf(editMode) is { IsCheckpoint: true };
-        textEncoder.Enabled = !aio;
-        vae.Enabled = !aio;
+        // a video takes its own files as they are
+        var own = videoMode || ModelOf(editMode) is { IsCheckpoint: true };
+        textEncoder.Enabled = !own;
+        vae.Enabled = !own;
+        fast.Enabled = !videoMode;
+        precision.Enabled = !videoMode;
     }
 
     /// <summary>The precision sd-server held the weights of the last image in, and why.</summary>
@@ -1438,7 +1464,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         await RestartEngineAsync();
     }
 
-    /// <summary>The same for the models of a request (sd-server is started for it).</summary>
+    /// <summary>The preload for the models of an image request (sd-server is started for it).</summary>
     static GenerationRequest PreloadRequest(GenerationRequest r) =>
         WorkflowBuilder.PreloadRequest(r.Mode, r.Model, r.ModelIsCheckpoint, r.TextEncoder, r.Vae, r.Runtime, r.Fast, r.Precision);
 
@@ -1454,7 +1480,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     GenerationRequest? PreloadRequest()
     {
         var edit = editMode;
-        if (string.IsNullOrEmpty(scan.Root) || (edit ? editModel : t2iModel).SelectedItem is not ModelFile model)
+        // the models of a video take turns in the memory: there is nothing to read ahead
+        if (videoMode || string.IsNullOrEmpty(scan.Root) || (edit ? editModel : t2iModel).SelectedItem is not ModelFile model)
             return null;
         var (te, v) = SharedFor(model.Runtime);
         var checkpoint = model.IsCheckpoint;
@@ -1485,12 +1512,12 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         }
     }
 
-    /// <summary>Stops the sd-server this app started and starts the one for the models of preload (left out: the open
-    /// tab's). The one sd-server at a time is the runtime of those models.</summary>
-    async Task RestartEngineAsync(GenerationRequest? preload = null)
+    /// <summary>Stops the sd-server this app started and starts the one for a request (left out: for the open tab). The one
+    /// sd-server at a time is the runtime of its models; the 2.1 one also makes the videos.</summary>
+    async Task RestartEngineAsync(GenerationRequest? request = null)
     {
-        preload ??= PreloadRequest();
-        var runtime = preload?.Runtime ?? RuntimeOf(editMode);
+        var preload = request == null ? PreloadRequest() : request.Mode == Mode.Video ? null : PreloadRequest(request);
+        var runtime = request?.Runtime ?? preload?.Runtime ?? (videoMode ? QwenRuntime.Qwen21 : RuntimeOf(editMode));
         restartPending = false;
         var stopped = engine.Stop();
         engineDetail = "";
@@ -1546,7 +1573,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         {
             try
             {
-                await RestartEngineAsync(PreloadRequest(r));
+                await RestartEngineAsync(r);
             }
             finally
             {
@@ -1558,8 +1585,6 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     }
 
     // ================================================================ generate
-
-    sealed class UserError(string message) : Exception(message);
 
     long? ParseSeed(TextBox box)
     {
@@ -1576,6 +1601,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         var edit = editMode;
         if (string.IsNullOrEmpty(scan.Root))
             throw new UserError(T("errNoFolder"));
+        if (videoMode)
+            return videoTab.BuildRequest(ParseSeed);
         var model = (edit ? editModel : t2iModel).SelectedItem as ModelFile ?? throw new UserError(T("errNoModel", KindName(edit ? ModelKind.EditModel : ModelKind.T2IModel)));
         var (te, v) = SharedFor(model.Runtime);
         var checkpoint = model.IsCheckpoint;
@@ -1641,7 +1668,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         {
             var images = await RunGeneratorAsync(r, "", runCts.Token);
             progressText = "";
-            SetStatus("statusDone", images.Count, s.OutputFolder);
+            SetStatus(r.Mode == Mode.Video ? "videoDone" : "statusDone", images.Count, s.OutputFolder);
         }
         catch (OperationCanceledException)
         {
@@ -1697,12 +1724,31 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     async Task<List<GeneratedImage>> RunGeneratorAsync(GenerationRequest r, string prefix, CancellationToken ct)
     {
         using var run = runs.Enter();
-        var p = new SyncProgress<GenerationProgress>(g => SafeInvoke(() => ShowProgress(g, prefix)));
+        var clock = Stopwatch.StartNew();
+        var index = -1;
+        var p = new SyncProgress<GenerationProgress>(g =>
+        {
+            if (g.Waiting || g.Index != index)
+                clock.Restart(); // each video has its own time
+            index = g.Index;
+            var elapsed = clock.Elapsed;
+            SafeInvoke(() => ShowProgress(g, prefix, r, elapsed));
+        });
         return await generator.RunAsync(r, s.OutputFolder, p, img => SafeInvoke(() => AddThumb(img)), ct);
     }
 
-    void ShowProgress(GenerationProgress g, string prefix)
+    void ShowProgress(GenerationProgress g, string prefix, GenerationRequest r, TimeSpan elapsed)
     {
+        if (r.Video is { } v)
+        {
+            var job = g.Job;
+            // the steps of the two models of a pair are counted on; the other stages say only what they do
+            if (job.Unit == "steps" && job.Total > 0)
+                g = g with { Job = job with { Completed = VideoTime.StepsDone(v.Way, r.Steps, job.Pass, job.Completed ?? 0), Total = r.Steps } };
+            var about = VideoTime.Estimate(v.Way, new ImageSize(r.Width, r.Height), v.Frames, r.Steps) * s.Video.Pace;
+            if (!g.Waiting)
+                prefix += T("videoClock", Clock(elapsed), Clock(about)) + " · ";
+        }
         var stage = g.Job.Stage;
         var stageText = L.T("stage." + stage);
         if (stageText == "stage." + stage)
@@ -1711,7 +1757,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         // a long stage without counts (reading the weights from the disk) should not look stuck
         if (step.Length == 0 && g.Job.StageElapsedMs >= 5000)
             step = " " + T("progressSeconds", g.Job.StageElapsedMs / 1000);
-        progressText = prefix + (g.Waiting ? T("progressWaiting") : T("progressImage", Math.Max(1, g.Index), g.Count) + " · " + stageText + step);
+        progressText = prefix + (g.Waiting ? T("progressWaiting") : T(r.Video != null ? "progressVideo" : "progressImage", Math.Max(1, g.Index), g.Count) + " · " + stageText + step);
         if (g.Job.Unit == "steps" && g.Job.Total > 0)
         {
             var total = g.Count * 100;
@@ -1724,9 +1770,17 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         RenderStatus();
     }
 
+    static string Clock(TimeSpan t) => string.Create(CultureInfo.InvariantCulture, $"{(int)t.TotalMinutes}:{t.Seconds:00}");
+
     void AddThumb(GeneratedImage img)
     {
-        if (img.Weights != null)
+        if (img.Video is { } v)
+        {
+            s.Video.Pace = VideoTime.Learn(s.Video.Pace, VideoTime.Estimate(v.Way, new ImageSize(img.Width, img.Height), v.Frames, img.Steps), img.Elapsed);
+            videoTab.SetPace(s.Video.Pace);
+            SaveSettings();
+        }
+        if (img.Weights != null && img.Video == null)
         {
             lastPick = img.Weights;
             UpdateWeightsNote();
@@ -1735,7 +1789,15 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         SetThumbImage(pic, img, ThumbColumn.ImagePixels(thumbSize));
         pic.Tag = img;
         tips.SetToolTip(pic, ThumbTip(img));
-        pic.Click += (_, _) => ShowImage(img);
+        if (img.Video != null)
+            pic.Paint += PaintPlayMark;
+        pic.Click += (_, _) =>
+        {
+            if (img.Video == null)
+                ShowImage(img);
+            else
+                ShowVideo(img);
+        };
         // the first image takes the place of the hint
         thumbsEmpty.Visible = false;
         thumbs.Visible = true;
@@ -1759,6 +1821,28 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
         thumbs.AutoScrollPosition = new Point(0, thumbs.DisplayRectangle.Height);
     }
 
+    /// <summary>A triangle in a circle on the first frame of a video.</summary>
+    void PaintPlayMark(object? sender, PaintEventArgs e)
+    {
+        var box = ((Control)sender!).ClientSize;
+        var r = Math.Max(10, Math.Min(box.Width, box.Height) / 8);
+        var (x, y) = (box.Width / 2, box.Height / 2);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using var ground = new SolidBrush(Color.FromArgb(150, Color.Black));
+        e.Graphics.FillEllipse(ground, x - r, y - r, 2 * r, 2 * r);
+        e.Graphics.FillPolygon(Brushes.White, new Point[] { new(x - r * 2 / 5, y - r / 2), new(x - r * 2 / 5, y + r / 2), new(x + r * 3 / 5, y) });
+    }
+
+    void ShowVideo(GeneratedImage v)
+    {
+        var words = T("viewerPrompt", v.Prompt) + (v.NegativePrompt.Length > 0 ? Environment.NewLine + T("viewerNegative", v.NegativePrompt) : "");
+        var player = new VideoPlayer(v, new VideoPlayer.Texts(T("videoTitle"), words,
+            T("videoInfo", Duration(v.Elapsed), v.Width, v.Height, v.Video!.Frames, v.Video.Fps, v.Steps, v.Seed),
+            T("videoPlay"), T("videoPause"), T("videoOpen"), T("viewerClose"), T("videoCannotPlay")));
+        player.FormClosed += (_, _) => player.Dispose();
+        player.ShowOver(this);
+    }
+
     /// <summary>The tooltip of a thumbnail: the file name and how long it took.</summary>
     string ThumbTip(GeneratedImage img) => T("thumbTip", Path.GetFileName(img.Path), Duration(img.Elapsed));
 
@@ -1773,8 +1857,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
                 tips.SetToolTip(c, ThumbTip(img));
     }
 
-    /// <summary>The made images as the thumbnails show them: the oldest first.</summary>
-    List<GeneratedImage> MadeImages() => thumbs.Controls.Cast<Control>().Select(c => c.Tag).OfType<GeneratedImage>().ToList();
+    /// <summary>The made images as the thumbnails show them: the oldest first (a video has its own window).</summary>
+    List<GeneratedImage> MadeImages() => thumbs.Controls.Cast<Control>().Select(c => c.Tag).OfType<GeneratedImage>().Where(i => i.Video == null).ToList();
 
     /// <summary>The window over this one (a see-through ground, the pictures and words not see-through): for an edit
     /// the result alone, the source and the result side by side, or both under a sliding divider (the way picked last
@@ -1849,6 +1933,12 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     ApiContext IArqBackend.Context()
     {
         ApiContext? c = null;
+        VideoSettings Video()
+        {
+            var v = new VideoSettings();
+            videoTab.Keep(v);
+            return v;
+        }
         void Read() => c = new ApiContext(scan,
             (editModel.SelectedItem as ModelFile)?.Name ?? "",
             (t2iModel.SelectedItem as ModelFile)?.Name ?? "",
@@ -1860,7 +1950,8 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             SharedFor(QwenRuntime.Qwen21).TextEncoder?.Name ?? "",
             SharedFor(QwenRuntime.Qwen21).Vae?.Name ?? "",
             fast.Checked,
-            ChosenPrecision);
+            ChosenPrecision,
+            Video());
         if (InvokeRequired)
             Invoke(Read);
         else

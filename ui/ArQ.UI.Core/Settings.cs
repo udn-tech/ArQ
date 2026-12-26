@@ -66,6 +66,40 @@ public sealed class TabSettings
     }
 }
 
+/// <summary>The video tab. The choices are kept by their names in the API (Videos.Key).</summary>
+public sealed class VideoSettings
+{
+    public string Prompt { get; set; } = "";
+    public string NegativePrompt { get; set; } = "";
+
+    /// <summary>The last start image. Empty: from text.</summary>
+    public string SourceImage { get; set; } = "";
+
+    public string Way { get; set; } = Videos.Key(Videos.DefaultWay);
+    public string Shape { get; set; } = Videos.Key(VideoShape.Wide);
+    public string Size { get; set; } = Videos.Key(Videos.DefaultSize);
+    public int Seconds { get; set; } = Videos.DefaultSeconds;
+    public string Seed { get; set; } = "";
+    public int Count { get; set; } = 1;
+
+    /// <summary>The detailed settings are open.</summary>
+    public bool Details { get; set; }
+
+    /// <summary>How long videos take on this PC, as a share of the time measured on an Arc Pro B50 (VideoTime).</summary>
+    public double Pace { get; set; } = 1;
+
+    public void Normalize()
+    {
+        Way = Videos.Key(Videos.ParseWay(Way) ?? Videos.DefaultWay);
+        Shape = Videos.Key(Videos.ParseShape(Shape) ?? VideoShape.Wide);
+        Size = Videos.Key(Videos.ParseSize(Size) ?? Videos.DefaultSize);
+        if (!Videos.Seconds.Contains(Seconds))
+            Seconds = Videos.DefaultSeconds;
+        Count = Math.Clamp(Count, 1, 100);
+        Pace = double.IsFinite(Pace) && Pace > 0 ? Math.Clamp(Pace, VideoTime.MinPace, VideoTime.MaxPace) : 1;
+    }
+}
+
 /// <summary>What ArQ UI remembers between runs (settings.json in the data folder).</summary>
 public sealed class AppSettings
 {
@@ -78,10 +112,11 @@ public sealed class AppSettings
     public string TextEncoder21 { get; set; } = "";
     public string Vae21 { get; set; } = "";
     public string OutputFolder { get; set; } = "";
-    /// <summary>The work tab open last: "t2i" (the first tab, the default) or "edit".</summary>
+    /// <summary>The work tab open last: "t2i" (the first tab, the default), "edit" or "video".</summary>
     public string Tab { get; set; } = "t2i";
     public TabSettings Edit { get; set; } = new() { Steps = 8 };
     public TabSettings T2I { get; set; } = new() { Steps = 20 };
+    public VideoSettings Video { get; set; } = new();
     public bool ApiEnabled { get; set; }
     public int ApiPort { get; set; } = DefaultApiPort;
     public string ApiKey { get; set; } = "";
@@ -150,6 +185,8 @@ public sealed class AppSettings
     {
         Edit ??= new TabSettings();
         T2I ??= new TabSettings();
+        Video ??= new VideoSettings();
+        Video.Normalize();
         Edit.Loras ??= [];
         T2I.Loras ??= [];
         foreach (var (tab, mode) in new[] { (Edit, Mode.Edit), (T2I, Mode.T2I) })
@@ -167,7 +204,7 @@ public sealed class AppSettings
             EnginePort = EngineLaunch.DefaultPort;
         if (string.IsNullOrEmpty(ApiKey))
             ApiKey = NewKey();
-        if (Tab != "edit" && Tab != "t2i")
+        if (Tab is not ("edit" or "t2i" or "video"))
             Tab = "t2i";
         if (!Precisions.IsKnown(Precision))
             Precision = Auto8Bit == true ? Precisions.Auto : Precisions.Default;

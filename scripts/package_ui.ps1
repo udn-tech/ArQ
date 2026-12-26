@@ -123,8 +123,10 @@ $('=' * 44)
      Qwen-Image 2.1 (text to image and edit) and models derived from it, told apart by the file itself:
        DiffusionModels\qwen_image_2.1*.safetensors (or .gguf)
        TextEncoders\qwen3vl_8b_*.safetensors   VAE\qwen_image_2.1_vae*.safetensors
+     Wan 2.2 (videos): the files of ComfyUI's Wan 2.2 workflows. The Video tab lists the ones that are missing.
    ArQ UI starts the engine that fits the chosen model and restarts it when the generation changes.
 3. Write a prompt, pick LoRAs, steps, images and size, and press Generate.
+   On the Video tab, a prompt or an image to start from is enough. It says about how many minutes the video takes.
 - Needs: Windows 11 x64, an Intel Arc GPU with its driver (Level Zero), 64 GB of RAM is comfortable.
 - The API and MCP (for agent apps) work only while ArQ UI is open. See README.md of ArQ for details.
 - "Check for updates" looks for a newer release on GitHub, and "Update" replaces the files of this folder with it.
@@ -140,7 +142,9 @@ $('=' * 44)
    StabilityMatrix でダウンロードしてきてね。
    Qwen-Image 2.1 とその派生は、ファイルの中を見て見分ける。選んだモデルに合うエンジンを自動で立て、
    25xx と 2.1 を替えたときは立て直す（少し待つ）。
+   動画（Wan 2.2）は、ComfyUI の Wan 2.2 のワークフローと同じファイルを使う。足りないものは「動画」のタブに出る。
 3. プロンプト・LoRA・ステップ数・枚数・大きさを選んで「生成」を押す。
+   「動画」のタブでは、プロンプトか、はじめの絵だけで作れる。かかる時間の目安も出る。
 - 動く環境: Windows 11 x64・Intel Arc の GPU とドライバー（Level Zero）。メインメモリは 64GB あると楽。
 - API と MCP（エージェントのアプリから）は、ArQ UI を開いている間だけ使える。くわしくは ArQ の README.md。
 - 「更新を確認」で GitHub の新しい版を確かめ、「更新する」でこのフォルダの中身を入れ替える。押したときだけ通信する。
@@ -157,7 +161,7 @@ $('=' * 44)
 [Contents]
   ArQ-UI.exe        the window
   engine\           sd-server.exe (Qwen-Image-Edit-2509/2511, Qwen-Image-2512), sd-server-qwen21.exe
-                    (Qwen-Image 2.1) and the DLLs they need (oneAPI / SYCL / VC runtime).
+                    (Qwen-Image 2.1, Wan 2.2 videos) and the DLLs they need (oneAPI / SYCL / VC runtime).
                     RUNTIMES.json: the sd.cpp / ggml commits and patches of each
   licenses\         license texts: ArQ, stable-diffusion.cpp, ggml, bundled libraries, Intel oneAPI, .NET
   THIRD_PARTY_NOTICES.txt  where each file comes from and its license

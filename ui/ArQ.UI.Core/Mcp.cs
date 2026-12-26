@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 namespace ArQ.UI.Core;
 
 /// <summary>The MCP server (Streamable HTTP, answering with application/json; no sessions). Tools: generate_image,
-/// edit_image, list_models. Speaks the 2025-11-25 handshake (and the older revisions clients may ask for).</summary>
+/// edit_image, generate_video, list_models. Speaks the 2025-11-25 handshake (and the older revisions clients may ask for).</summary>
 public sealed class McpHandler(IArqBackend backend)
 {
     public const string LatestProtocol = "2025-11-25";
@@ -12,6 +12,7 @@ public sealed class McpHandler(IArqBackend backend)
 
     public const string ToolGenerate = "generate_image";
     public const string ToolEdit = "edit_image";
+    public const string ToolVideo = "generate_video";
     public const string ToolList = "list_models";
 
     static JsonObject LoraSchema() => new()
@@ -95,12 +96,42 @@ public sealed class McpHandler(IArqBackend backend)
         },
         new JsonObject
         {
+            ["name"] = ToolVideo,
+            ["title"] = "Generate a video",
+            ["description"] = "Make a short video (2 to 5 seconds, no sound) with Wan 2.2 on the Intel GPU of the PC running ArQ UI: from a text prompt alone, or from an image that then starts to move. " +
+                              "Takes minutes (the 20-step models up to an hour or more). Returns the first frame of each video and the path where the MP4 was saved on that PC.",
+            ["inputSchema"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["prompt"] = new JsonObject { ["type"] = "string", ["description"] = "What happens in the video: the subject, its movement and the camera. English or Chinese works best. Needed without an image." },
+                    ["image"] = new JsonObject { ["type"] = "string", ["description"] = "The first frame as base64 (PNG, JPEG, WebP or BMP). Leave out to make the video from the prompt alone." },
+                    ["model"] = new JsonObject
+                    {
+                        ["type"] = "string", ["enum"] = Words(Videos.Ways.Select(Videos.Key)),
+                        ["description"] = "14b-4steps: the fastest, good quality. 14b-20steps: the full steps, many times slower. 5b: 24 frames a second. Leave out to use ArQ UI's setting; list_models shows which have their files.",
+                    },
+                    ["seconds"] = new JsonObject { ["type"] = "integer", ["enum"] = new JsonArray(Videos.Seconds.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()), ["description"] = "Length. Shorter is faster. Leave out to use ArQ UI's setting." },
+                    ["size"] = new JsonObject { ["type"] = "string", ["enum"] = Words(Enum.GetValues<VideoSize>().Select(Videos.Key)), ["description"] = "small is about twice as fast as standard. Leave out to use ArQ UI's setting." },
+                    ["aspect"] = new JsonObject { ["type"] = "string", ["enum"] = Words(Enum.GetValues<VideoShape>().Select(Videos.Key)), ["description"] = "Shape of a video from text. With an image, the video has the shape of the image." },
+                    ["negative_prompt"] = new JsonObject { ["type"] = "string", ["description"] = "What should not be in the video. Not for 14b-4steps, where it has no effect." },
+                    ["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of videos (each with the next seed). Default 1." },
+                    ["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first video. Leave out for a random one." },
+                    ["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 2, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out for the model's own (4 or 20)." },
+                },
+            },
+        },
+        new JsonObject
+        {
             ["name"] = ToolList,
             ["title"] = "List models and LoRAs",
-            ["description"] = "List the Qwen-Image models, LoRAs and output sizes ArQ UI can use, with the recommended sizes for this GPU.",
+            ["description"] = "List the Qwen-Image models, LoRAs and output sizes ArQ UI can use, with the recommended sizes for this GPU, and the choices for videos (\"video\").",
             ["inputSchema"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() },
         },
     ];
+
+    static JsonArray Words(IEnumerable<string> all) => new(all.Select(w => (JsonNode)JsonValue.Create(w)).ToArray());
 
     static JsonObject Error(JsonNode? id, int code, string message) => new()
     {
@@ -140,7 +171,7 @@ public sealed class McpHandler(IArqBackend backend)
                     ["protocolVersion"] = version,
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
                     ["serverInfo"] = new JsonObject { ["name"] = "arq-ui", ["title"] = "ArQ UI", ["version"] = AppVersion.Version },
-                    ["instructions"] = "ArQ UI makes and edits images with Qwen-Image on an Intel GPU. Call list_models first to see models, LoRAs and sizes. " +
+                    ["instructions"] = "ArQ UI makes and edits images with Qwen-Image and makes short videos with Wan 2.2 on an Intel GPU. Call list_models first to see models, LoRAs and sizes. " +
                                        "Generation is slow (minutes); request one image at a time unless more are needed.",
                 });
             }
@@ -168,16 +199,18 @@ public sealed class McpHandler(IArqBackend backend)
                     return ToolText(ApiRequests.Catalog(context).ToJsonString(WorkflowBuilder.Pretty), false);
                 case ToolGenerate:
                 case ToolEdit:
+                case ToolVideo:
                 {
-                    var request = ApiRequests.Parse((JsonObject)args.DeepClone(), name == ToolEdit ? Mode.Edit : Mode.T2I, context, backend.Turn);
+                    var mode = name == ToolEdit ? Mode.Edit : name == ToolVideo ? Mode.Video : Mode.T2I;
+                    var request = ApiRequests.Parse((JsonObject)args.DeepClone(), mode, context, backend.Turn);
                     var images = await backend.GenerateAsync(request, ct);
                     var content = new JsonArray();
-                    foreach (var image in images)
+                    foreach (var image in images.Where(i => i.Png.Length > 0))
                     {
                         var (bytes, mime) = backend.Preview(image.Png);
                         content.Add(new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(bytes), ["mimeType"] = mime });
                     }
-                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, seed {i.Seed}, {i.Steps} steps{(i.Fast ? ", fast mode" : "")}{(i.Weights is { } w ? $", {w.Bits}-bit weights{(w.Reason == "memory_short" ? ": memory was short" : "")}" : "")})");
+                    var lines = images.Select(i => $"saved {i.Path} ({i.Width}x{i.Height}, {(i.Video is { } v ? $"{v.Frames} frames at {v.Fps} fps, " : "")}seed {i.Seed}, {i.Steps} steps{(i.Fast ? ", fast mode" : "")}{(i.Weights is { } w ? $", {w.Bits}-bit weights{(w.Reason == "memory_short" ? ": memory was short" : "")}" : "")})");
                     content.Add(new JsonObject { ["type"] = "text", ["text"] = string.Join("\n", lines) });
                     return new JsonObject { ["content"] = content, ["isError"] = false };
                 }

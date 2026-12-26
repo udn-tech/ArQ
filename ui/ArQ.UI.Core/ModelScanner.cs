@@ -18,6 +18,12 @@ public enum ModelKind
     TextEncoder,
     Vae,
     Lora,
+
+    // Wan 2.2 videos (Videos.cs): apart from the kinds above, whose lists are for images
+    VideoModel,
+    VideoTextEncoder,
+    VideoVae,
+    VideoLora,
 }
 
 /// <summary>A model file. Name is relative to its folder with / (what the workflow's loader node takes).</summary>
@@ -51,6 +57,9 @@ public sealed class ScanResult
     public List<ModelFile> Vaes { get; } = [];
     public List<ModelFile> Loras { get; } = [];
     public List<MissingModel> Missing { get; } = [];
+
+    /// <summary>The Wan 2.2 files for videos. What is missing there is not in Missing: images work without it.</summary>
+    public VideoFiles Video { get; } = new();
 
     public IEnumerable<ModelFile> All => T2IModels.Concat(EditModels).Concat(TextEncoders).Concat(Vaes).Concat(Loras);
 
@@ -162,13 +171,13 @@ public static class ModelScanner
 
     static string[] Folders(FolderLayout layout, ModelKind kind) => (layout, kind) switch
     {
-        (FolderLayout.ComfyUI, ModelKind.T2IModel or ModelKind.EditModel) => ComfyDiffusion,
-        (FolderLayout.ComfyUI, ModelKind.TextEncoder) => ComfyText,
-        (FolderLayout.ComfyUI, ModelKind.Vae) => ComfyVae,
-        (FolderLayout.ComfyUI, ModelKind.Lora) => ComfyLora,
-        (_, ModelKind.T2IModel or ModelKind.EditModel) => SmDiffusion,
-        (_, ModelKind.TextEncoder) => SmText,
-        (_, ModelKind.Vae) => SmVae,
+        (FolderLayout.ComfyUI, ModelKind.T2IModel or ModelKind.EditModel or ModelKind.VideoModel) => ComfyDiffusion,
+        (FolderLayout.ComfyUI, ModelKind.TextEncoder or ModelKind.VideoTextEncoder) => ComfyText,
+        (FolderLayout.ComfyUI, ModelKind.Vae or ModelKind.VideoVae) => ComfyVae,
+        (FolderLayout.ComfyUI, ModelKind.Lora or ModelKind.VideoLora) => ComfyLora,
+        (_, ModelKind.T2IModel or ModelKind.EditModel or ModelKind.VideoModel) => SmDiffusion,
+        (_, ModelKind.TextEncoder or ModelKind.VideoTextEncoder) => SmText,
+        (_, ModelKind.Vae or ModelKind.VideoVae) => SmVae,
         _ => SmLora,
     };
 
@@ -260,11 +269,18 @@ public static class ModelScanner
             Add(result.T2IModels, ModelKind.T2IModel, folder, f, QwenRuntime.Qwen21);
             Add(result.EditModels, ModelKind.EditModel, folder, f, QwenRuntime.Qwen21);
         }
+        void AddVideo(string? part, ModelKind kind, string folder, (string Rel, string Full, long Bytes) f)
+        {
+            if (part != null && seen.Add(kind + "|" + f.Full))
+                result.Video.Add(part, new ModelFile(kind, f.Rel, folder, f.Full, f.Bytes) { Runtime = QwenRuntime.Qwen21 });
+        }
         foreach (var folder in Folders(layout, ModelKind.T2IModel))
             foreach (var f in Files(root, folder, gguf: true))
             {
                 var file = Path.GetFileName(f.Rel);
-                if (IsGguf(file) ? GgufIs21Model(f.Full) : !IsT2IName(file) && !IsEditName(file) && Is21Model(ReadHeader(f.Full)))
+                var header = IsGguf(file) || IsT2IName(file) || IsEditName(file) ? null : ReadHeader(f.Full);
+                AddVideo(VideoFiles.ModelPart(file, header), ModelKind.VideoModel, folder, f);
+                if (IsGguf(file) ? GgufIs21Model(f.Full) : Is21Model(header))
                     Add21(folder, f);
                 else if (IsGguf(file))
                     continue;
@@ -283,17 +299,26 @@ public static class ModelScanner
             foreach (var f in Files(root, folder))
                 if (IsTextEncoderName(Path.GetFileName(f.Rel)))
                     Add(result.TextEncoders, ModelKind.TextEncoder, folder, f);
-                else if (Is21TextEncoder(ReadHeader(f.Full)))
-                    Add(result.TextEncoders, ModelKind.TextEncoder, folder, f, QwenRuntime.Qwen21);
+                else if (ReadHeader(f.Full) is { } header)
+                {
+                    if (Is21TextEncoder(header))
+                        Add(result.TextEncoders, ModelKind.TextEncoder, folder, f, QwenRuntime.Qwen21);
+                    AddVideo(VideoFiles.IsTextEncoder(header) ? "text" : null, ModelKind.VideoTextEncoder, folder, f);
+                }
         foreach (var folder in Folders(layout, ModelKind.Vae))
             foreach (var f in Files(root, folder))
                 if (IsVaeName(Path.GetFileName(f.Rel)))
                     Add(result.Vaes, ModelKind.Vae, folder, f);
-                else if (Is21Vae(ReadHeader(f.Full)))
-                    Add(result.Vaes, ModelKind.Vae, folder, f, QwenRuntime.Qwen21);
+                else if (ReadHeader(f.Full) is { } header)
+                {
+                    if (Is21Vae(header))
+                        Add(result.Vaes, ModelKind.Vae, folder, f, QwenRuntime.Qwen21);
+                    AddVideo(VideoFiles.VaePart(Path.GetFileName(f.Rel), header), ModelKind.VideoVae, folder, f);
+                }
         foreach (var folder in Folders(layout, ModelKind.Lora))
             foreach (var f in Files(root, folder))
             {
+                AddVideo(VideoFiles.LoraPart(Path.GetFileName(f.Rel)), ModelKind.VideoLora, folder, f);
                 var (qwen, runtime) = LoraTarget(ReadHeader(f.Full));
                 if (qwen)
                     Add(result.Loras, ModelKind.Lora, folder, f, runtime ?? QwenRuntime.Qwen25xx, any: runtime == null);

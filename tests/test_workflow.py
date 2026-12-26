@@ -76,8 +76,9 @@ EXPECTED = {
 
 
 def test_every_workflow_file_is_listed():
-    # the Qwen-Image 2.1 ones are in test_workflow21.py (the reader of the other runtime)
-    assert sorted(p.name for p in WF.glob("*.json") if "qwen_image_21_" not in p.name) == sorted(EXPECTED)
+    # the Qwen-Image 2.1 ones are in test_workflow21.py and the Wan 2.2 ones in test_wan_workflow.py (the other runtime)
+    others = ("qwen_image_21_", "_wan22_")
+    assert sorted(p.name for p in WF.glob("*.json") if not any(o in p.name for o in others)) == sorted(EXPECTED)
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))

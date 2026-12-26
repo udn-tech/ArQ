@@ -1,9 +1,9 @@
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..92ec4e7
+index 0000000..67b9620
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1956 @@
+@@ -0,0 +1,1974 @@
 +// ArQ: turn a ComfyUI workflow (API format) for Qwen-Image 2.1 into a DGL program.
 +//
 +// The Qwen-Image 2.1 runtime's counterpart of the reader in ArQ's 25xx runtime (same request, same
@@ -12,6 +12,8 @@ index 0000000..92ec4e7
 +// the values and fills ArQ's DGL template with them. Anything else is rejected before it runs, with
 +// the node id, class_type and title of every node that caused it. Models of the 25xx family are
 +// rejected too: they belong to the other sd-server.
++//
++// Workflows that save a video (Wan 2.2) are read by arq_wan_workflow.hpp, which build() hands them to.
 +//
 +// The template produces the same DGL calls as qwen_edit.py (render_script_21) for the same values.
 +// This file depends only on nlohmann::json and the C++17 standard library, so tools/workflow_dgl.py
@@ -101,7 +103,7 @@ index 0000000..92ec4e7
 +    };
 +
 +    struct Result {
-+        std::string kind;  // edit, t2i, inpaint, i2i
++        std::string kind;  // edit, t2i, inpaint, i2i, and t2v, i2v for a video
 +        std::string source;
 +        std::vector<std::pair<std::string, std::string>> strings;  // DGL string inputs
 +        std::vector<ImageInput> images;                             // DGL byte inputs
@@ -381,6 +383,10 @@ index 0000000..92ec4e7
 +
 +        // ---- values -------------------------------------------------------------------------------
 +
++        class Reader;
++        // The value of a ComfyMathExpression (arq_wan_workflow.hpp). Only workflows of a video get past check_known with one.
++        inline json math_value(const Reader& r, const Link& link, int depth);
++
 +        class Reader {
 +        public:
 +            explicit Reader(const Graph& graph) : g(graph) {}
@@ -404,6 +410,8 @@ index 0000000..92ec4e7
 +                const auto cls = g.cls(link.node);
 +                if (cls == "ComfySwitchNode")
 +                    return value_of(branch(link.node, depth), user, input, depth + 1);
++                if (cls == "ComfyMathExpression")
++                    return math_value(*this, link, depth + 1);
 +                const auto& nodes = value_nodes();
 +                const auto it     = nodes.find(cls);
 +                if (it == nodes.end())
@@ -466,7 +474,8 @@ index 0000000..92ec4e7
 +        };
 +
 +        // Every node reachable from `start` (through the chosen switch branches) must be known.
-+        inline void check_known(const Reader& r, const Link& start) {
++        inline void check_known(const Reader& r, const Link& start, const std::set<std::string>& known = known_nodes(),
++                                std::string (*reason)(const std::string&) = unknown_reason) {
 +            const auto& g = r.g;
 +            std::vector<Problem> problems;
 +            std::set<std::string> seen;
@@ -477,8 +486,8 @@ index 0000000..92ec4e7
 +                if (!seen.insert(id).second)
 +                    continue;
 +                const auto cls = g.cls(id);
-+                if (!known_nodes().count(cls)) {
-+                    problems.push_back(g.problem(id, unknown_reason(cls)));
++                if (!known.count(cls)) {
++                    problems.push_back(g.problem(id, reason(cls)));
 +                }
 +                const auto& in = g.inputs(id);
 +                if (cls == "ComfySwitchNode") {
@@ -1646,12 +1655,19 @@ index 0000000..92ec4e7
 +        return o;
 +    }
 +
++    namespace video {
++        bool saves_video(const json& workflow);
++        Result build(const json& workflow, const json& values, const Options& options, const std::vector<std::string>& model_dirs);
++    }
++
 +    // Build the DGL for `workflow`. `values` may override prompt, negative, seed, steps, cfg and denoise.
 +    // `model_dirs` are the folders given to sd-server with --model-dir.
 +    inline Result build(const json& workflow, const json& values, const Options& options, const std::vector<std::string>& model_dirs) {
 +        using namespace detail;
 +        const Graph g(workflow);
 +        const Reader r(g);
++        if (video::saves_video(workflow))
++            return video::build(workflow, values, options, model_dirs);
 +
 +        // the save node and the image it saves
 +        std::vector<std::string> saves, previews;
@@ -1926,6 +1942,8 @@ index 0000000..92ec4e7
 +        return result;
 +    }
 +}  // namespace arq::workflow
++
++#include "arq_wan_workflow.hpp"
 +
 +#ifdef ARQ_WORKFLOW_CLI
 +#include <iostream>
@@ -3353,7 +3371,7 @@ index 0000000..e76cf58
 +
 +#endif
 diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
-index f586207..3623ccf 100644
+index f586207..544c47e 100644
 --- a/src/dgl/bindings/registration.cpp
 +++ b/src/dgl/bindings/registration.cpp
 @@ -1,5 +1,6 @@
@@ -3373,6 +3391,15 @@ index f586207..3623ccf 100644
  #include "model_definition.h"
  #include "runtime/denoiser.hpp"
  
+@@ -314,7 +318,7 @@ namespace sd::dgl {
+ 
+     static void register_video_operations(Registry& registry) {
+         registry["video::encode"] = make_operation(
+-            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi", "webp", "mp4"}, "webm"),
++            {required("video", Kind::Dict), optional("audio", Kind::Dict), choice("format", {"webm", "avi", "webp", "mp4", "auto"}, "webm"),
+              optional("trim_audio", Kind::Boolean, false), choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
+              integer("quality", 1, 100, 90), choice("audio_format", {"f32", "pcm16"}, "pcm16"), optional("metadata", Kind::String)},
+             media_signature(), execute_encode_video);
 @@ -438,6 +442,32 @@ namespace sd::dgl {
          return model_loader(module, std::move(args), {ObjectKind<T>::value}, load);
      }
@@ -4032,10 +4059,10 @@ index cae00b9..c490b64 100644
              if (result.empty() && !flash_attn_used) {
                  // Casting an F16 cache back to F32 cannot recover its original values.
 diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
-index 30690b4..b3f9e69 100644
+index 30690b4..9b90a72 100644
 --- a/src/model/vae/wan_vae.hpp
 +++ b/src/model/vae/wan_vae.hpp
-@@ -238,7 +238,14 @@ namespace WAN {
+@@ -238,7 +238,18 @@ namespace WAN {
              if (mode != "none") {
                  auto resample_1 = std::dynamic_pointer_cast<Conv2d>(blocks["resample.1"]);
  
@@ -4047,20 +4074,30 @@ index 30690b4..b3f9e69 100644
 +                    }
 +                    return ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, y, 0, 1, 3, 2));
 +                };
-+                x = swap_frames(x);  // (t, c, h, w)
++                // ArQ: a video on a backend with the convolution over time keeps its frames where they are
++                const bool frames = t > 1 && ctx->conv3d_direct_enabled && !ctx->weight_adapter && ggml_is_contiguous(x);
++                if (!frames) {
++                    x = swap_frames(x);  // (t, c, h, w)
++                }
                  if (mode == "upsample2d") {
                      x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
                  } else if (mode == "upsample3d") {
-@@ -249,7 +256,7 @@ namespace WAN {
+@@ -248,8 +259,12 @@ namespace WAN {
+                 } else if (mode == "downsample3d") {
                      x = ggml_ext_pad(ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
                  }
-                 x = resample_1->forward(ctx, x);
+-                x = resample_1->forward(ctx, x);
 -                x = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, x, 0, 1, 3, 2));  // (c, t, h, w)
-+                x = swap_frames(x);  // (c, t, h, w)
++                if (frames) {
++                    x = resample_1->forward_frames(ctx, x);
++                } else {
++                    x = resample_1->forward(ctx, x);
++                    x = swap_frames(x);  // (c, t, h, w)
++                }
              }
  
              if (mode == "downsample3d") {
-@@ -340,6 +347,36 @@ namespace WAN {
+@@ -340,6 +355,36 @@ namespace WAN {
              GGML_ASSERT(out_channels * factor % in_channels == 0);
              repeats = out_channels * factor / in_channels;
          }
@@ -4097,7 +4134,7 @@ index 30690b4..b3f9e69 100644
          ggml_tensor* forward(GGMLRunnerContext* ctx,
                               ggml_tensor* x,
                               bool first_chunk = false,
-@@ -352,6 +389,10 @@ namespace WAN {
+@@ -352,6 +397,10 @@ namespace WAN {
              int64_t H = x->ne[1];
              int64_t W = x->ne[0];
  
@@ -4108,6 +4145,35 @@ index 30690b4..b3f9e69 100644
              auto x_ = x;
              for (int64_t i = 1; i < repeats; i++) {
                  x = ggml_concat(ctx->ggml_ctx, x, x_, 2);
+@@ -1433,10 +1482,18 @@ namespace WAN {
+             return static_cast<int>(ae.z_dim);
+         }
+ 
++        // ArQ: on SYCL the convolutions over time stay one op, which arq-vae.cpp runs with oneDNN. Their im2col copy is
++        // 27 times the input and does not fit the VRAM at the usual sizes of a video. Image models are left as they are.
++        GGMLRunnerContext arq_video_context(GGMLRunnerContext context) {
++            if (sd_version_is_wan(version) && context.backend && sd_backend_is(context.backend, "SYCL"))
++                context.conv3d_direct_enabled = true;
++            return context;
++        }
++
+         ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
+             ggml_cgraph* gf = new_graph_custom(10240 * z->ne[2]);
+ 
+-            auto runner_ctx = get_context();
++            auto runner_ctx = arq_video_context(get_context());
+ 
+             ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
+ 
+@@ -1455,7 +1512,7 @@ namespace WAN {
+                 ae._feat_map[feat_idx] = feat_cache;
+             }
+ 
+-            auto runner_ctx = get_context(gf);
++            auto runner_ctx = arq_video_context(get_context(gf));
+ 
+             ggml_tensor* out = ae.decode_tiled_chunk(&runner_ctx, z, static_cast<int>(tile.start), 1,
+                                                      version == VERSION_WAN2_2_TI2V ? decode_frames : 1);
 diff --git a/src/model_manager.h b/src/model_manager.h
 index 2fd9160..2af1015 100644
 --- a/src/model_manager.h
@@ -5375,3 +5441,1377 @@ index c4f7a93..8801271 100644
          update_budgets();
          place_models();
          if (!models_.empty()) {
+diff --git a/examples/common/options.h b/examples/common/options.h
+index 3b86032..582d454 100644
+--- a/examples/common/options.h
++++ b/examples/common/options.h
+@@ -144,6 +144,7 @@ namespace example_options {
+         "dpm++2m_sde",
+         "dpm++2m_sde_bt",
+         "lms",
++        "uni_pc",
+     };
+ 
+     inline constexpr const char* schedulers[] = {
+diff --git a/examples/server/arq_wan_workflow.hpp b/examples/server/arq_wan_workflow.hpp
+new file mode 100644
+index 0000000..1bae599
+--- /dev/null
++++ b/examples/server/arq_wan_workflow.hpp
+@@ -0,0 +1,784 @@
++// ArQ: turn a ComfyUI workflow (API format) that makes a video with Wan 2.2 into a DGL program.
++//
++// The part of arq_workflow.hpp for videos (it is included at its end and shares its graph reader). It knows the shapes of
++// ComfyUI's official Wan 2.2 workflows:
++//  - 5B (TI2V): one KSampler, Wan22ImageToVideoLatent with or without a start image
++//  - 14B: two KSamplerAdvanced, the high noise model up to a step and the low noise model from there on, with
++//    EmptyHunyuanLatentVideo (text to video) or WanImageToVideo (image to video), with or without the 4-step LoRAs
++// Anything else is rejected before it runs, with every node that caused it.
++
++#ifndef ARQ_WAN_WORKFLOW_HPP
++#define ARQ_WAN_WORKFLOW_HPP
++
++#include "arq_workflow.hpp"
++
++namespace arq::workflow {
++    namespace detail {
++        // ---- ComfyMathExpression ------------------------------------------------------------------
++
++        // The arithmetic of the node: numbers, the names of its values, + - * / // % **, parentheses and a few functions.
++        class MathExpression {
++        public:
++            MathExpression(const std::string& text, std::map<std::string, double> names) : text_(text), names_(std::move(names)) {}
++
++            double evaluate() {
++                const double out = sum();
++                if (skip() != '\0')
++                    fail();
++                if (!std::isfinite(out))
++                    throw std::runtime_error("has no finite result");
++                return out;
++            }
++
++        private:
++            [[noreturn]] static void fail() { throw std::runtime_error("is not an expression ArQ can read (it knows + - * / // % **, floor, ceil, round, abs, int, float, min and max)"); }
++
++            char skip() {
++                while (at_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[at_])))
++                    ++at_;
++                return at_ < text_.size() ? text_[at_] : '\0';
++            }
++
++            bool take(const std::string& token) {
++                skip();
++                if (text_.compare(at_, token.size(), token) != 0)
++                    return false;
++                at_ += token.size();
++                return true;
++            }
++
++            double sum() {
++                if (++depth_ > 64)
++                    fail();
++                double left = product();
++                for (;;) {
++                    if (take("+"))
++                        left += product();
++                    else if (take("-"))
++                        left -= product();
++                    else
++                        break;
++                }
++                --depth_;
++                return left;
++            }
++
++            double product() {
++                double left = sign();
++                for (;;) {
++                    skip();
++                    if (text_.compare(at_, 2, "**") == 0)
++                        fail();  // sign() has taken every power it can
++                    if (take("//"))
++                        left = std::floor(left / sign());
++                    else if (take("*"))
++                        left *= sign();
++                    else if (take("/"))
++                        left /= sign();
++                    else if (take("%")) {
++                        const double right = sign();
++                        left -= std::floor(left / right) * right;  // as Python: the sign of the divisor
++                    } else {
++                        return left;
++                    }
++                }
++            }
++
++            double sign() {
++                if (++depth_ > 64)
++                    fail();
++                const double out = take("-") ? -sign() : take("+") ? sign() : power();
++                --depth_;
++                return out;
++            }
++
++            double power() {
++                const double base = atom();
++                return take("**") ? std::pow(base, sign()) : base;
++            }
++
++            double atom() {
++                const char c = skip();
++                if (take("(")) {
++                    const double out = sum();
++                    if (!take(")"))
++                        fail();
++                    return out;
++                }
++                if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
++                    size_t end = at_;
++                    while (end < text_.size() && (std::isdigit(static_cast<unsigned char>(text_[end])) || text_[end] == '.'))
++                        ++end;
++                    const auto digits = text_.substr(at_, end - at_);
++                    if (std::count(digits.begin(), digits.end(), '.') > 1 || digits == "." || digits.size() > 30)
++                        fail();
++                    at_ = end;
++                    return std::strtod(digits.c_str(), nullptr);
++                }
++                size_t end = at_;
++                while (end < text_.size() && (std::isalnum(static_cast<unsigned char>(text_[end])) || text_[end] == '_'))
++                    ++end;
++                const auto name = text_.substr(at_, end - at_);
++                if (name.empty())
++                    fail();
++                at_ = end;
++                if (!take("(")) {
++                    const auto it = names_.find(name);
++                    if (it == names_.end())
++                        throw std::runtime_error("uses '" + name + "', which has no value");
++                    return it->second;
++                }
++                std::vector<double> args{sum()};
++                while (take(","))
++                    args.push_back(sum());
++                if (!take(")"))
++                    fail();
++                if (args.size() > 1 && (name == "min" || name == "max"))
++                    return name == "min" ? *std::min_element(args.begin(), args.end()) : *std::max_element(args.begin(), args.end());
++                if (args.size() != 1)
++                    fail();
++                const double v = args[0];
++                if (name == "floor")
++                    return std::floor(v);
++                if (name == "ceil")
++                    return std::ceil(v);
++                if (name == "round")
++                    return std::nearbyint(v);  // halves to even, as Python
++                if (name == "abs")
++                    return std::fabs(v);
++                if (name == "int")
++                    return std::trunc(v);
++                if (name == "float")
++                    return v;
++                fail();
++            }
++
++            const std::string text_;
++            std::map<std::string, double> names_;
++            size_t at_ = 0;
++            int depth_ = 0;
++        };
++
++        // Output 0 is the result as FLOAT, output 1 as INT.
++        inline json math_value(const Reader& r, const Link& link, int depth) {
++            const auto& id = link.node;
++            std::map<std::string, double> names;
++            const auto& in = r.g.inputs(id);
++            for (auto it = in.begin(); it != in.end(); ++it) {
++                if (!starts_with(it.key(), "values."))
++                    continue;
++                const auto v = r.value(id, it.key(), depth);
++                if (!v.is_number())
++                    r.g.reject(id, "input '" + it.key() + "' must be a number");
++                names[it.key().substr(7)] = v.get<double>();
++            }
++            double out = 0.0;
++            try {
++                out = MathExpression(r.text(id, "expression"), names).evaluate();
++            } catch (const Rejected&) {
++                throw;
++            } catch (const std::runtime_error& error) {
++                r.g.reject(id, std::string("the expression ") + error.what());
++            }
++            if (link.slot == 0)
++                return out;
++            if (link.slot != 1 || std::fabs(out) > 9.0e15)
++                r.g.reject(id, "only the FLOAT and INT outputs of ComfyMathExpression are values");
++            return static_cast<long long>(out);
++        }
++    }  // namespace detail
++
++    namespace video {
++        using namespace detail;
++
++        inline const std::set<std::string>& known_video_nodes() {
++            static const std::set<std::string> nodes = [] {
++                std::set<std::string> out = {
++                    "SaveVideo", "CreateVideo", "VAEDecode", "KSampler", "KSamplerAdvanced", "ModelSamplingSD3", "UNETLoader",
++                    "LoraLoaderModelOnly", "CLIPLoader", "VAELoader", "CLIPTextEncode", "Wan22ImageToVideoLatent",
++                    "EmptyHunyuanLatentVideo", "WanImageToVideo", "LoadImage", "ComfySwitchNode", "ComfyMathExpression"};
++                for (const auto& [name, input] : value_nodes())
++                    out.insert(name);
++                return out;
++            }();
++            return nodes;
++        }
++
++        inline std::string unknown_video_reason(const std::string& cls) {
++            if (cls == "VAEDecodeTiled")
++                return "is not needed: use VAEDecode (ArQ decodes a video in pieces by itself)";
++            if (starts_with(cls, "Wan"))
++                return "is not supported (ArQ makes videos with Wan 2.2 from a text or a start image)";
++            const auto reason = unknown_reason(cls);
++            return starts_with(reason, "is ") ? "is not part of a Wan 2.2 workflow" : reason;
++        }
++
++        inline bool saves_video(const json& workflow) {
++            for (auto it = workflow.begin(); it != workflow.end(); ++it)
++                if (it.value().at("class_type") == "SaveVideo")
++                    return true;
++            return false;
++        }
++
++        constexpr double WAN_SHIFT        = 8.0;  // of ComfyUI's Wan models, without ModelSamplingSD3
++        constexpr long long MAX_SIDE      = 2048;
++        constexpr long long MAX_FRAMES    = 241;
++        constexpr long long MAX_PIECE     = 640 * 640;  // the area the VAE decodes at once on a GPU with 16 GB
++
++        struct Pass {  // one sampler: the steps [from, to) of `steps`
++            std::string node;
++            std::string method;
++            long long steps = 0, from = 0, to = 0;
++            double cfg = 1.0;
++            Link model;
++            LoaderRef dit;
++            double shift = WAN_SHIFT;
++            std::vector<LoraRef> loras;
++            std::string path;
++        };
++
++        struct Start {  // the node that makes the starting latent
++            std::string node, cls;
++            long long width = 0, height = 0, frames = 0;
++            std::optional<LoaderRef> vae;
++            std::string load, file;  // of the start image
++        };
++
++        struct Plan {
++            bool two_models = false;
++            bool image      = false;
++            std::vector<Pass> passes;
++            Start start;
++            std::string prompt, negative;
++            std::string positive_node, negative_node;
++            LoaderRef clip, vae;
++            std::string text_path, vae_path;
++            long long seed = 0;
++            double fps     = 0.0;
++            std::string family;
++            Options options;
++            const char* name(size_t pass) const { return !two_models ? "model" : pass == 0 ? "high" : "low"; }
++        };
++
++        inline void walk_dit(const Reader& r, Pass& p) {
++            Link link = p.model;
++            bool shifted = false;
++            for (int depth = 0;; ++depth) {
++                if (depth > 64)
++                    r.g.reject(link.node, "the model chain is too long or loops");
++                link           = r.follow(link);
++                const auto& id = link.node;
++                const auto cls = r.g.cls(id);
++                if (cls == "ModelSamplingSD3") {
++                    if (shifted)
++                        r.g.reject(id, "the model chain has more than one ModelSamplingSD3");
++                    shifted = true;
++                    p.shift = r.number(id, "shift");
++                    if (!(p.shift > 0.0) || p.shift > 100.0)
++                        r.g.reject(id, "shift must be above 0 and at most 100");
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "LoraLoaderModelOnly") {
++                    p.loras.insert(p.loras.begin(), {id, r.text(id, "lora_name"), r.number(id, "strength_model"), ""});
++                    link = r.g.need_link(id, "model");
++                } else if (cls == "UNETLoader" && link.slot == 0) {
++                    if (r.g.inputs(id).contains("weight_dtype") && r.text(id, "weight_dtype") != "default")
++                        r.g.reject(id, "weight_dtype must be default (ArQ uses the weights as stored; got " + r.text(id, "weight_dtype") + ")");
++                    p.dit = {id, "unet_name", r.text(id, "unet_name"), false};
++                    return;
++                } else {
++                    r.g.reject(id, "cannot be part of the model chain");
++                }
++            }
++        }
++
++        inline std::pair<std::string, LoaderRef> walk_text(const Reader& r, const Link& link) {
++            const auto& id = link.node;
++            if (r.g.cls(id) != "CLIPTextEncode")
++                r.g.reject(id, "cannot be part of the conditioning (expected CLIPTextEncode)");
++            const auto clip = r.follow(r.g.need_link(id, "clip"));
++            if (r.g.cls(clip.node) != "CLIPLoader")
++                r.g.reject(clip.node, "is not a text encoder loader (expected CLIPLoader)");
++            if (const auto type = r.text(clip.node, "type"); type != "wan")
++                r.g.reject(clip.node, "CLIPLoader type must be wan (got " + type + ")");
++            if (r.g.inputs(clip.node).contains("device") && r.text(clip.node, "device") != "default")
++                r.g.reject(clip.node, "CLIPLoader device must be default (got " + r.text(clip.node, "device") + ")");
++            return {r.text(id, "text"), {clip.node, "clip_name", r.text(clip.node, "clip_name"), false}};
++        }
++
++        inline Start walk_start(const Reader& r, const Link& link) {
++            Start s;
++            s.node         = link.node;
++            s.cls          = r.g.cls(s.node);
++            const auto& id = s.node;
++            if (s.cls != "Wan22ImageToVideoLatent" && s.cls != "EmptyHunyuanLatentVideo" && s.cls != "WanImageToVideo")
++                r.g.reject(id, "cannot make the starting latent (expected Wan22ImageToVideoLatent, EmptyHunyuanLatentVideo or WanImageToVideo)");
++            r.only_links(id, {"width", "height", "length", "batch_size", "vae", "start_image", "positive", "negative"});
++            s.width  = r.integer(id, "width");
++            s.height = r.integer(id, "height");
++            s.frames = r.integer(id, "length");
++            if (r.g.inputs(id).contains("batch_size") && r.integer(id, "batch_size") != 1)
++                r.g.reject(id, "batch_size must be 1");
++            if (s.cls != "EmptyHunyuanLatentVideo")
++                s.vae = walk_vae(r, r.g.need_link(id, "vae"));
++            if (auto image = r.g.link(id, "start_image")) {
++                const auto load = r.follow(*image);
++                if (r.g.cls(load.node) != "LoadImage" || load.slot != 0)
++                    r.g.reject(load.node, "cannot be the start image (expected the IMAGE of LoadImage)");
++                s.load = load.node;
++                s.file = r.text(load.node, "image");
++            }
++            return s;
++        }
++
++        inline std::vector<double> pass_sigmas(const Pass& p) {
++            // ComfyUI makes one step more for uni_pc and leaves out the last sigma before 0
++            const bool uni_pc = p.method == "uni_pc";
++            auto sigmas       = simple_sigmas(int(p.steps) + (uni_pc ? 1 : 0), p.shift);
++            if (uni_pc)
++                sigmas.erase(sigmas.end() - 2);
++            return {sigmas.begin() + p.from, sigmas.begin() + p.to + 1};
++        }
++
++        // "" for the model this pass needs; `width` is the width of its layers.
++        inline std::string check_wan(const Header& h, const Plan& p, long long& width) {
++            const std::vector<std::string> prefixes = {"", "model.diffusion_model.", "diffusion_model."};
++            const auto key                          = find_key(h, prefixes, "patch_embedding.weight");
++            if (key.empty() || h.shapes.at(key).size() != 5 || find_key(h, prefixes, "blocks.0.self_attn.q.weight").empty())
++                return "not a Wan 2.2 diffusion model";
++            if (!find_key(h, prefixes, "vace_blocks.0.self_attn.q.weight").empty())
++                return "is a VACE model, which ArQ does not support";
++            if (!find_key(h, prefixes, "img_emb.proj.1.weight").empty())
++                return "is a Wan 2.1 image-to-video model (ArQ supports Wan 2.2)";
++            const auto channels = h.shapes.at(key)[1];
++            width               = h.shapes.at(key)[0];
++            const auto wanted   = !p.two_models ? 48 : p.image ? 36 : 16;
++            if (channels == wanted)
++                return "";
++            return std::string("is ") + (channels == 48 ? "the 5B model" : channels == 36 ? "a 14B image-to-video model" : channels == 16 ? "a 14B text-to-video model" : "another Wan model") +
++                   ", but this workflow needs " + (wanted == 48 ? "the 5B model (TI2V)" : wanted == 36 ? "the 14B image-to-video models" : "the 14B text-to-video models");
++        }
++
++        inline std::string check_umt5(const Header& h) {
++            for (const auto& [key, shape] : h.shapes)
++                if (ends_with(key, "shared.weight") && shape == std::vector<long long>{256384, 4096})
++                    return "";
++            return "not the UMT5-XXL text encoder (Wan uses umt5_xxl)";
++        }
++
++        inline std::string check_wan_vae(const Header& h, bool two_models) {
++            const auto it = h.shapes.find("conv1.weight");
++            const auto z  = it == h.shapes.end() || it->second.size() != 5 ? 0 : it->second[0];
++            if (z == (two_models ? 32 : 96))
++                return "";
++            if (z == 96 || z == 32)
++                return z == 96 ? "is the VAE of the 5B model; the 14B models use wan_2.1_vae" : "is the VAE of the 14B models; the 5B model uses wan2.2_vae";
++            return "not a Wan VAE";
++        }
++
++        // Why a LoRA would change nothing, or "".
++        inline std::string check_wan_lora(const Header& h, long long width) {
++            for (const auto& [key, shape] : h.shapes) {
++                if (key.find("blocks") == std::string::npos || key.find("self_attn") == std::string::npos ||
++                    (!ends_with(key, "lora_down.weight") && !ends_with(key, "lora_A.weight")) || shape.size() != 2)
++                    continue;
++                return shape[1] == width ? "" : "is for a Wan model of another size";
++            }
++            return "has no Wan transformer blocks";
++        }
++
++        inline std::string places(const Options& o) {
++            return "backend = " + quote(o.device) + ", params_backend = " + quote(o.params_backend);
++        }
++
++        inline std::string load_dit_line(const Plan& p, const Pass& pass, const std::string& name) {
++            return "    " + name + " = load_dit(" + quote(pass.path) + ", family = " + quote(p.family) + ",\n" +
++                   "                    " + places(p.options) + ", attn_type = " + quote(p.options.attention) + ")\n";
++        }
++
++        inline std::string load_text_vae(const Plan& p) {
++            // the text encoder has its own argument: Wan's is a T5
++            return "    text = load_text_encoder(" + quote(p.text_path) + ", family = " + quote(p.family) + ", " + places(p.options) + ",\n" +
++                   "                             t5_path = " + quote(p.text_path) + ")\n" +
++                   "    vae = load_vae(" + quote(p.vae_path) + ", family = " + quote(p.family) + ", " + places(p.options) + ")\n";
++        }
++
++        // How the VAE divides a video. By itself sd.cpp goes from the whole frame to nine pieces that overlap by half,
++        // which computes everything 2.25 times. The longer side in as few pieces as fit is enough, a latent frame at a time.
++        // The VAE of the 5B model needs that step in time from 640 x 640 on.
++        inline std::string video_tiling(long long width, long long height, bool two_models) {
++            const long long along = std::max(width, height), across = std::min(width, height), overlap = 96;
++            const std::string in_time = "temporal_tiling = true, extra_args = \"temporal_tile_frames=1\"";
++            if (along * across <= MAX_PIECE)
++                return two_models ? "" : ", tiling = tiling(enabled = false, " + in_time + ")";
++            for (long long pieces = 2; pieces <= 8; ++pieces) {
++                const long long size = ((along + (pieces - 1) * overlap + pieces - 1) / pieces + 31) / 32 * 32;
++                if (size * across > MAX_PIECE)
++                    continue;
++                char shared[16];
++                std::snprintf(shared, sizeof(shared), "%.4f", 1.0 - double(along - size) / double((pieces - 1) * size));
++                return ",\n                        tiling = tiling(enabled = true, tile_size_w = " +
++                       std::to_string(width >= height ? size : across) + ", tile_size_h = " + std::to_string(width >= height ? across : size) +
++                       ",\n                                        target_overlap = " + shared + ", " + in_time + ")";
++            }
++            return "";
++        }
++
++        inline std::string render(const Plan& p) {
++            const auto w = std::to_string(p.start.width), h = std::to_string(p.start.height), n = std::to_string(p.start.frames);
++            std::string out = "# version: 0.0.0\n"
++                              "# ArQ: built from a ComfyUI workflow by arq_wan_workflow.hpp (kind: " + std::string(p.image ? "i2v" : "t2v") + ").\n"
++                              "# Based on the DGL and the Wan templates of stable-diffusion.cpp (MIT).\n\n"
++                              "var {\n    seed = " + std::to_string(p.seed) + "\n}\n\n"
++                              "fn main(" + std::string(p.image ? "image, " : "") + "prompt, negative) {\n";
++            for (size_t i = 0; i < p.passes.size(); ++i) {
++                const auto& pass = p.passes[i];
++                const std::string name = p.name(i);
++                std::string current    = pass.loras.empty() ? name : name + "_file";
++                out += load_dit_line(p, pass, current);
++                for (size_t k = 0; k < pass.loras.size(); ++k) {
++                    const auto next = k + 1 == pass.loras.size() ? name : name + "_" + std::to_string(k + 1);
++                    out += "    " + next + " = apply_lora(" + current + ", load_lora(" + quote(pass.loras[k].path) + "),\n" +
++                           "                    weight = " + py_float(pass.loras[k].weight) + ", mode = \"forward\")\n";
++                    current = next;
++                }
++            }
++            out += load_text_vae(p);
++            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
++            out += (p.image && !p.two_models ? "    blank" : "    base") + std::string(" = tensor::zeros(latent_shape(vae, width = " + w + ", height = " + h + ", frames = ") + n + "))\n";
++            if (p.image) {
++                // the start image: cut to the shape of the video around its middle, then resized
++                out += "    source = image::to_f32(image::decode(image, channels = 3), channels = 3)\n"
++                       "    size = tensor::shape(source)\n"
++                       "    cut_w = math::min(size[0], math::round(size[1] * " + w + " / " + h + "))\n"
++                       "    cut_h = math::min(size[1], math::round(size[0] * " + h + " / " + w + "))\n"
++                       "    cut = tensor::crop(source, axes = [0, 1], start = [math::floor((size[0] - cut_w) / 2), math::floor((size[1] - cut_h) / 2)], size = [cut_w, cut_h])\n"
++                       "    first = tensor::unsqueeze(tensor::interpolate(cut, size = [" + w + ", " + h + "], mode = \"bilinear\", antialias = true), axis = 2)\n"
++                       "    latent_size = tensor::shape(" + std::string(p.two_models ? "base" : "blank") + ")\n";
++                if (p.two_models)
++                    out += "    known = tensor::replace_slice(tensor::full([" + w + ", " + h + ", " + n + ", 3, 1], 0.5), first, axis = 2, start = 0)\n"
++                           "    known_latent = vae_to_dit_latents(vae, vae_encode(vae, known, rng = rng, posterior = \"mode\"))\n"
++                           "    known_mask = tensor::index_fill(tensor::zeros([latent_size[0], latent_size[1], latent_size[2], 4, 1]), axis = 2, indices = [0], value = 1)\n"
++                           "    concat = tensor::concat([known_mask, known_latent], axis = 3)\n";
++                else
++                    out += "    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first, rng = rng, posterior = \"mode\"))\n"
++                           "    base = tensor::replace_slice(blank, first_latent, axis = 2, start = 0)\n"
++                           "    mask = tensor::index_fill(tensor::full([latent_size[0], latent_size[1], latent_size[2], 1, 1], 1), axis = 2, indices = [0], value = 0)\n";
++            }
++            bool negative = false;
++            for (const auto& pass : p.passes)
++                negative = negative || pass.cfg != 1.0;
++            out += "    positive_cond = encode_prompt(text, prompt, width = " + w + ", height = " + h + ")\n";
++            if (negative)
++                out += "    negative_cond = encode_prompt(text, negative, width = " + w + ", height = " + h + ")\n";
++            const std::string concat = p.image && p.two_models ? ", concat = concat" : "";
++            const std::string masked = p.image && !p.two_models ? ",\n                    base = base, denoise_mask = mask, mask_input = true" : "";
++            std::string latent;
++            for (size_t i = 0; i < p.passes.size(); ++i) {
++                const auto& pass       = p.passes[i];
++                const std::string name = p.name(i), predict = name + "_predict", sigmas = name + "_sigmas";
++                if (pass.cfg != 1.0)
++                    out += "    " + predict + " = cfg(predictor(" + name + ", positive_cond" + concat + "), predictor(" + name + ", negative_cond" + concat + "), scale = " + py_float(pass.cfg) + ")\n";
++                else
++                    out += "    " + predict + " = predictor(" + name + ", positive_cond" + concat + ")\n";
++                out += "    " + sigmas + " = tensor::vector([" + sigma_list(pass_sigmas(pass)) + "])\n";
++                if (i == 0) {
++                    out += "    start = add_noise(" + predict + ", base, tensor::randn_like(base, rng = rng), sigma = " + sigmas + "[0])\n";
++                    latent = "start";
++                }
++                const auto next = i + 1 == p.passes.size() ? std::string("latent") : name + "_latent";
++                out += "    " + next + " = sample(" + latent + ", " + sigmas + ", predict = " + predict + ", rng = rng, method = " + quote(pass.method) + ", eta = 0.0" + masked + ")\n";
++                latent = next;
++            }
++            const bool whole     = std::floor(p.fps) == p.fps;
++            const auto fps_num   = static_cast<long long>(whole ? p.fps : std::floor(p.fps * 1000.0 + 0.5));
++            out += "    frames = vae_decode(vae, dit_to_vae_latents(vae, latent)" + video_tiling(p.start.width, p.start.height, p.two_models) + ")\n";
++            // the first frame goes along as a PNG, to show the video where it does not play
++            out += "    poster = tensor::reshape(tensor::index_select(frames, axis = 3, indices = [0]), shape = [3, " + w + ", " + h + "])\n"
++                   "    return {video = video::encode({frames = frames, fps_num = " + std::to_string(fps_num) + ", fps_den = " + (whole ? "1" : "1000") + "}, format = \"auto\"),\n"
++                   "            poster = image::encode(poster, format = \"png\")}\n}\n";
++            return out;
++        }
++
++        inline Result build(const json& workflow, const json& values, const Options& options, const std::vector<std::string>& model_dirs) {
++            const Graph g(workflow);
++            const Reader r(g);
++            const auto request = [](const std::string& reason) { return Rejected({{"", "", "", reason}}); };
++
++            std::vector<Problem> saves;
++            for (const auto& id : g.ids())
++                if (g.cls(id) == "SaveVideo" || save_nodes().count(g.cls(id)))
++                    saves.push_back(g.problem(id, "more than one save node; ArQ makes one video per workflow"));
++            if (saves.size() > 1)
++                throw Rejected(saves);
++            const auto save = saves.front().node;
++            check_known(r, {save, 0}, known_video_nodes(), unknown_video_reason);
++            for (const auto& [input, wanted] : {std::pair<std::string, std::string>{"format", "mp4"}, {"codec", "h264"}})
++                if (g.inputs(save).contains(input)) {
++                    const auto v = r.text(save, input);
++                    if (v != "auto" && v != wanted)
++                        g.reject(save, input + " must be auto or " + wanted + " (got " + v + ")");
++                }
++
++            Plan p;
++            p.options         = options;
++            const auto create = r.follow(g.need_link(save, "video")).node;
++            if (g.cls(create) != "CreateVideo")
++                g.reject(create, "cannot make the video (expected CreateVideo)");
++            if (g.link(create, "audio"))
++                g.reject(create, "the audio of a video is not supported by ArQ");
++            p.fps             = r.number(create, "fps");
++            const auto decode = r.follow(g.need_link(create, "images")).node;
++            if (g.cls(decode) != "VAEDecode")
++                g.reject(decode, "the frames must come from VAEDecode");
++            p.vae = walk_vae(r, g.need_link(decode, "vae"));
++
++            // the samplers, from the last to the first
++            Link at = r.follow(g.need_link(decode, "samples")), positive, negative;
++            for (;;) {
++                Pass pass;
++                pass.node      = at.node;
++                const auto& id = pass.node;
++                const auto cls = g.cls(id);
++                if (cls != "KSampler" && cls != "KSamplerAdvanced")
++                    g.reject(id, "is not a supported sampler (expected KSampler or KSamplerAdvanced)");
++                pass.method = r.text(id, "sampler_name");
++                if (pass.method != "euler" && pass.method != "uni_pc")
++                    g.reject(id, "unknown sampler " + pass.method + " (ArQ supports euler and uni_pc for Wan 2.2)");
++                if (const auto scheduler = r.text(id, "scheduler"); scheduler != "simple")
++                    g.reject(id, "unknown scheduler " + scheduler + " (ArQ supports simple)");
++                pass.steps = r.integer(id, "steps");
++                pass.cfg   = r.number(id, "cfg");
++                if (pass.steps < 1 || pass.steps > 200)
++                    g.reject(id, "steps must be between 1 and 200");
++                if (!(pass.cfg > 0.0) || pass.cfg > 100.0)
++                    g.reject(id, "cfg must be between 0 and 100");
++                pass.model = g.need_link(id, "model");
++                walk_dit(r, pass);
++                const auto pos = r.follow(g.need_link(id, "positive")), neg = r.follow(g.need_link(id, "negative"));
++                if (!p.passes.empty() && (pos.node != positive.node || pos.slot != positive.slot || neg.node != negative.node || neg.slot != negative.slot))
++                    g.reject(id, "both samplers must use the same prompts");
++                positive = pos;
++                negative = neg;
++                if (cls == "KSampler") {
++                    if (!p.passes.empty())
++                        g.reject(id, "two samplers must both be KSamplerAdvanced");
++                    if (g.inputs(id).contains("denoise") && r.number(id, "denoise") != 1.0)
++                        g.reject(id, "denoise must be 1");
++                    pass.to = pass.steps;
++                    p.seed  = r.integer(id, "seed");
++                    at      = r.follow(g.need_link(id, "latent_image"));
++                    p.passes.push_back(pass);
++                    break;
++                }
++                p.two_models    = true;
++                pass.from       = r.integer(id, "start_at_step");
++                pass.to         = std::min(r.integer(id, "end_at_step"), pass.steps);
++                const bool last = p.passes.empty(), noise = r.text(id, "add_noise") == "enable", leftover = r.text(id, "return_with_leftover_noise") == "enable";
++                if (last ? pass.to != pass.steps || leftover : pass.from != 0 || !noise || !leftover || pass.to != p.passes[0].from || pass.steps != p.passes[0].steps)
++                    g.reject(id, last ? "must run to the last step without leftover noise" : "must add the noise, start at step 0, end where the other sampler starts and return the leftover noise");
++                if (last && (noise || pass.from < 1 || pass.from >= pass.steps))
++                    g.reject(id, "must take over from another KSamplerAdvanced (the high noise model) without adding noise");
++                p.passes.insert(p.passes.begin(), pass);
++                if (!last)
++                    p.seed = r.integer(id, "noise_seed");
++                at = r.follow(g.need_link(id, "latent_image"));
++                if (!last)
++                    break;
++            }
++            p.start = walk_start(r, at);
++            p.image = !p.start.load.empty();
++            if (p.two_models == (p.start.cls == "Wan22ImageToVideoLatent"))
++                g.reject(p.start.node, p.two_models ? "is for the 5B model; the 14B models use EmptyHunyuanLatentVideo or WanImageToVideo"
++                                                    : "is for the 14B models, which use two KSamplerAdvanced (high and low noise)");
++            if (p.start.cls == "WanImageToVideo") {
++                if (at.slot != 2)
++                    g.reject(p.start.node, "only the latent output of WanImageToVideo is a latent");
++                if (!p.image)
++                    g.reject(p.start.node, "needs a start image (for text to video use EmptyHunyuanLatentVideo)");
++                if (positive.node != p.start.node || positive.slot != 0 || negative.node != p.start.node || negative.slot != 1)
++                    g.reject(p.start.node, "its positive and negative outputs must go to both samplers");
++                positive = r.follow(g.need_link(p.start.node, "positive"));
++                negative = r.follow(g.need_link(p.start.node, "negative"));
++            }
++            LoaderRef other;
++            std::tie(p.prompt, p.clip) = walk_text(r, positive);
++            std::tie(p.negative, other) = walk_text(r, negative);
++            if (!(other == p.clip))
++                g.reject(negative.node, "the positive and negative prompts use different text encoders");
++            if (p.start.vae && !(*p.start.vae == p.vae))
++                g.reject(p.start.node, "uses a different VAE than VAEDecode (" + p.start.vae->name + " vs " + p.vae.name + ")");
++
++            // overrides from the request
++            if (!values.is_null()) {
++                if (!values.is_object())
++                    throw request("values must be an object");
++                for (auto it = values.begin(); it != values.end(); ++it) {
++                    const auto& k = it.key();
++                    const auto& v = it.value();
++                    auto whole    = [&](long long low, long long high) {
++                        if (!v.is_number_integer() || v.get<long long>() < low || v.get<long long>() > high)
++                            throw request("values: " + k + " must be an integer from " + std::to_string(low) + " to " + std::to_string(high));
++                        return v.get<long long>();
++                    };
++                    if (k == "prompt" || k == "negative") {
++                        if (!v.is_string())
++                            throw request("values: " + k + " must be a string");
++                        (k == "prompt" ? p.prompt : p.negative) = v.get<std::string>();
++                    } else if (k == "seed") {
++                        p.seed = whole(0, INT64_MAX);
++                    } else if (k == "steps") {
++                        // the two models keep their shares of the steps
++                        const auto steps = whole(p.two_models ? 2 : 1, 200), old = p.passes[0].steps, cut = p.passes[0].to;
++                        const auto split = std::clamp((steps * cut * 2 + old) / (2 * old), 1LL, std::max(1LL, steps - 1));
++                        for (auto& pass : p.passes)
++                            pass.steps = steps;
++                        p.passes.back().to = steps;
++                        if (p.two_models)
++                            p.passes[0].to = p.passes[1].from = split;
++                    } else if (k == "cfg") {
++                        if (!v.is_number() || !(v.get<double>() > 0.0) || v.get<double>() > 100.0)
++                            throw request("values: cfg must be a number above 0 and at most 100");
++                        for (auto& pass : p.passes)
++                            pass.cfg = v.get<double>();
++                    } else if (k == "width" || k == "height") {
++                        (k == "width" ? p.start.width : p.start.height) = whole(16, MAX_SIDE);
++                    } else if (k == "frames") {
++                        p.start.frames = whole(1, MAX_FRAMES);
++                    } else if (k == "fps") {
++                        if (!v.is_number())
++                            throw request("values: fps must be a number");
++                        p.fps = v.get<double>();
++                    } else {
++                        throw request("values: " + k + " is not a known value for a video (known: prompt, negative, seed, steps, cfg, width, height, frames, fps)");
++                    }
++                }
++            }
++
++            // what a video cannot do yet
++            if (options.fast)
++                throw request("options: fast is for images; leave it out for a video");
++            if (options.precision != "16bit")
++                throw request("options: precision is for images; a video uses the weights as they are in their files (16bit)");
++            if (options.multi_gpu != "none")
++                throw request("options: multi_gpu must be none for a video");
++            if (p.seed < 0)
++                g.reject(p.passes[0].node, "seed " + std::to_string(p.seed) + " is negative; sd.cpp needs 0 or more (set it in the workflow or pass values.seed)");
++            if (!(p.fps >= 1.0) || p.fps > 120.0)
++                g.reject(create, "fps must be between 1 and 120");
++            auto& s = p.start;
++            if (s.width < 16 || s.height < 16 || s.width > MAX_SIDE || s.height > MAX_SIDE)
++                g.reject(s.node, "width and height must be between 16 and " + std::to_string(MAX_SIDE));
++            if (s.frames < 1 || s.frames > MAX_FRAMES)
++                g.reject(s.node, "length must be between 1 and " + std::to_string(MAX_FRAMES) + " frames");
++            std::vector<std::string> warnings;
++            const long long unit = p.two_models ? 16 : 32;
++            const auto fit       = [&](long long side) { return std::max(64LL, (side + unit / 2) / unit * unit); };
++            if (const auto w = fit(s.width), h = fit(s.height); w != s.width || h != s.height) {
++                warnings.push_back("node " + s.node + ": the size " + std::to_string(s.width) + "x" + std::to_string(s.height) + " is rounded to multiples of " +
++                                   std::to_string(unit) + " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
++                s.width  = w;
++                s.height = h;
++            }
++            if (const auto n = (s.frames - 1) / 4 * 4 + 1; n != s.frames) {
++                warnings.push_back("node " + s.node + ": " + std::to_string(s.frames) + " frames are cut to " + std::to_string(n) + " (Wan makes 1 frame and groups of 4)");
++                s.frames = n;
++            }
++            p.family = !p.two_models ? "wan2_2_ti2v" : p.image ? "wan2_2_i2v" : "wan2";
++
++            // models
++            std::vector<Problem> problems;
++            auto open = [&](const std::string& node, const std::string& input, const std::string& name, std::string& path) -> std::optional<Header> {
++                std::string error;
++                auto found = find_model(model_dirs, input, name, error);
++                if (found && is_gguf(*found)) {
++                    error = "GGUF files are not supported for Wan 2.2";
++                    found.reset();
++                }
++                std::optional<Header> h;
++                if (found) {
++                    path = *found;
++                    h    = read_header(path, error);
++                }
++                if (!h)
++                    problems.push_back(g.problem(node, input + " " + name + ": " + error));
++                return h;
++            };
++            auto report = [&](const LoaderRef& ref, const std::string& reason) {
++                if (!reason.empty())
++                    problems.push_back(g.problem(ref.node, ref.input + " " + ref.name + ": " + reason));
++            };
++            for (auto& pass : p.passes) {
++                long long width = 0;
++                if (auto h = open(pass.dit.node, pass.dit.input, pass.dit.name, pass.path))
++                    report(pass.dit, check_wan(*h, p, width));
++                std::vector<LoraRef> used;
++                for (auto lora : pass.loras) {
++                    if (lora.weight == 0.0)
++                        continue;
++                    auto h = open(lora.node, "lora_name", lora.name, lora.path);
++                    if (!h || !width)
++                        continue;
++                    if (const auto reason = check_wan_lora(*h, width); !reason.empty()) {
++                        warnings.push_back("node " + lora.node + ": LoRA " + lora.name + " " + reason + ", so it is skipped");
++                        continue;
++                    }
++                    used.push_back(lora);
++                }
++                pass.loras = used;
++            }
++            if (auto h = open(p.clip.node, p.clip.input, p.clip.name, p.text_path))
++                report(p.clip, check_umt5(*h));
++            if (auto h = open(p.vae.node, p.vae.input, p.vae.name, p.vae_path))
++                report(p.vae, check_wan_vae(*h, p.two_models));
++            if (!problems.empty())
++                throw Rejected(problems);
++
++            Result result;
++            result.kind   = p.image ? "i2v" : "t2v";
++            result.source = render(p);
++            // One model fits in RAM next to the text encoder; the second one of 14B is read when its steps begin.
++            result.preload = "# version: 0.0.0\n# ArQ: reads the weights of a workflow into RAM before its first job (arq_wan_workflow.hpp).\n\nfn main() {\n" +
++                             load_dit_line(p, p.passes[0], "model") + load_text_vae(p) + "    return arq::preload(model = model, vae = vae, text = text)\n}\n";
++            result.strings = {{"prompt", p.prompt}, {"negative", p.negative}};
++            if (p.image)
++                result.images.push_back({"image", s.load, s.file});
++            result.warnings = warnings;
++            json models = json::array(), loras = json::array(), images = json::array(), sigmas = json::array();
++            for (const auto& pass : p.passes) {
++                models.push_back(pass.path);
++                for (const auto& lora : pass.loras)
++                    loras.push_back({{"node", lora.node}, {"name", lora.name}, {"weight", lora.weight}, {"path", lora.path}});
++                sigmas.push_back(pass_sigmas(pass));
++            }
++            for (const auto& im : result.images)
++                images.push_back({{"input", im.name}, {"node", im.node}, {"file", im.file}});
++            const auto& first = p.passes[0];
++            result.values = {
++                {"kind", result.kind},
++                {"sampler_node", first.node},
++                {"sampler", g.cls(first.node) + " " + first.method},
++                {"scheduler", "simple"},
++                {"seed", p.seed},
++                {"steps", first.steps},
++                {"cfg", first.cfg},
++                {"shift", first.shift},
++                {"size", {s.width, s.height}},
++                {"frames", s.frames},
++                {"fps", p.fps},
++                {"precision", options.precision},
++                {"model", first.path},
++                {"models", models},
++                {"text_encoder", p.text_path},
++                {"vae", p.vae_path},
++                {"loras", loras},
++                {"images", images},
++                {"sigmas", sigmas},
++            };
++            if (p.two_models)
++                result.values["switch_step"] = first.to;
++            return result;
++        }
++    }  // namespace video
++}  // namespace arq::workflow
++
++#endif  // ARQ_WAN_WORKFLOW_HPP
+diff --git a/src/core/option_types.cpp b/src/core/option_types.cpp
+index 39294e1..867c24a 100644
+--- a/src/core/option_types.cpp
++++ b/src/core/option_types.cpp
+@@ -46,6 +46,7 @@ static constexpr const char* sample_method_to_str[] = {
+     "dpm++2m_sde",
+     "dpm++2m_sde_bt",
+     "lms",
++    "uni_pc",
+ };
+ 
+ static_assert(SAMPLE_METHOD_COUNT == sizeof(sample_method_to_str) / sizeof(sample_method_to_str[0]),
+diff --git a/src/core/option_types.h b/src/core/option_types.h
+index 0df917b..af483fa 100644
+--- a/src/core/option_types.h
++++ b/src/core/option_types.h
+@@ -32,6 +32,7 @@ enum sample_method_t {
+     DPMPP2M_SDE_SAMPLE_METHOD,
+     DPMPP2M_SDE_BT_SAMPLE_METHOD,
+     LMS_SAMPLE_METHOD,
++    UNI_PC_SAMPLE_METHOD,  // ArQ: runtime/arq_uni_pc.hpp
+     SAMPLE_METHOD_COUNT
+ };
+ 
+diff --git a/src/dgl/bindings/media.cpp b/src/dgl/bindings/media.cpp
+index 5561f94..ccf755c 100644
+--- a/src/dgl/bindings/media.cpp
++++ b/src/dgl/bindings/media.cpp
+@@ -8,6 +8,7 @@
+ #include "dgl/ops/image.h"
+ #include "dgl/ops/media_encoding.h"
+ #include "dgl/output_path.h"
++#include "dgl/run_events.h"
+ 
+ namespace sd::dgl {
+     OutputSignature media_signature() {
+@@ -30,8 +31,19 @@ namespace sd::dgl {
+     }
+ 
+     Value execute_encode_video(Values& args, RunState& state) {
+-        const auto video  = read_video_dict(args.at("video"));
+-        const auto format = get_string(args, "format");
++        const auto video = read_video_dict(args.at("video"));
++        auto format      = get_string(args, "format");
++        if (format == "auto") {
++            // ArQ: MP4 where it can be encoded, else AVI. The video took minutes, so a missing encoder must not lose it.
++            const auto options = video_save_options(args, state, video);
++            try {
++                return media_result(ops::encode_video(*video.frames, options, "mp4"), ops::media_mime_type("mp4"));
++            } catch (const std::runtime_error& error) {
++                check_run_cancelled();
++                LOG_WARN("the video is saved as AVI: %s", error.what());
++                format = "avi";
++            }
++        }
+         return media_result(ops::encode_video(*video.frames, video_save_options(args, state, video), format), ops::media_mime_type(format));
+     }
+ 
+diff --git a/src/dgl/ops/arq_mf_mp4.cpp b/src/dgl/ops/arq_mf_mp4.cpp
+new file mode 100644
+index 0000000..a9fe95f
+--- /dev/null
++++ b/src/dgl/ops/arq_mf_mp4.cpp
+@@ -0,0 +1,244 @@
++// ArQ: MP4 (H.264) with the encoder that comes with Windows. See arq_mf_mp4.h.
++#include "dgl/ops/arq_mf_mp4.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <new>
++#include <stdexcept>
++#include <string>
++
++#include "dgl/ops/media_input.h"
++#include "dgl/run_events.h"
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++// The GUIDs of this file are defined here, so no import library of Media Foundation is linked. initguid.h goes first.
++#include <windows.h>
++#include <initguid.h>
++
++#include <codecapi.h>
++#include <mfapi.h>
++#include <mfidl.h>
++#include <mfreadwrite.h>
++#include <objbase.h>
++#include <shlwapi.h>
++#include <wrl/client.h>
++
++namespace sd::dgl::ops {
++    namespace {
++        using Microsoft::WRL::ComPtr;
++
++        void check(HRESULT hr, const char* what) {
++            if (FAILED(hr)) {
++                char code[16];
++                std::snprintf(code, sizeof(code), "0x%08lx", static_cast<unsigned long>(hr));
++                throw std::runtime_error(std::string("cannot encode the MP4 (") + what + ", " + code + ")");
++            }
++        }
++
++        // Loaded when a video is made: linking the DLLs would keep sd-server from starting where Windows has no media features.
++        struct MediaFoundation {
++            decltype(&::MFStartup) startup                                            = nullptr;
++            decltype(&::MFShutdown) shutdown                                          = nullptr;
++            decltype(&::MFCreateMediaType) media_type                                 = nullptr;
++            decltype(&::MFCreateAttributes) attributes                                = nullptr;
++            decltype(&::MFCreateSample) sample                                        = nullptr;
++            decltype(&::MFCreateMemoryBuffer) memory_buffer                           = nullptr;
++            decltype(&::MFCreateMFByteStreamOnStream) byte_stream                     = nullptr;
++            decltype(&::MFCreateSinkWriterFromURL) sink_writer                        = nullptr;
++            decltype(&::SHCreateMemStream) memory_stream                              = nullptr;
++            bool ready                                                                = false;
++
++            template <class F>
++            static bool load(HMODULE module, const char* name, F& function) {
++                function = module ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(module, name))) : nullptr;
++                return function != nullptr;
++            }
++
++            MediaFoundation() {
++                const auto plat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++                const auto rw   = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++                const auto sh   = LoadLibraryExW(L"shlwapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++                ready           = load(plat, "MFStartup", startup) && load(plat, "MFShutdown", shutdown) &&
++                        load(plat, "MFCreateMediaType", media_type) && load(plat, "MFCreateAttributes", attributes) &&
++                        load(plat, "MFCreateSample", sample) && load(plat, "MFCreateMemoryBuffer", memory_buffer) &&
++                        load(plat, "MFCreateMFByteStreamOnStream", byte_stream) && load(rw, "MFCreateSinkWriterFromURL", sink_writer) &&
++                        load(sh, "SHCreateMemStream", memory_stream);
++            }
++
++            static const MediaFoundation& get() {
++                static const MediaFoundation instance;
++                return instance;
++            }
++        };
++
++        // Ends what it started, in the reverse order, also when an error is thrown.
++        struct Session {
++            const MediaFoundation& mf;
++            bool com     = false;
++            bool started = false;
++            explicit Session(const MediaFoundation& functions)
++                : mf(functions) {
++                const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++                com           = SUCCEEDED(hr);
++                if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
++                    check(hr, "COM");
++                const auto begun = mf.startup(MF_VERSION, MFSTARTUP_LITE);
++                started          = SUCCEEDED(begun);
++                if (!started) {
++                    if (com)
++                        CoUninitialize();
++                    check(begun, "MFStartup");
++                }
++            }
++            ~Session() {
++                if (started)
++                    mf.shutdown();
++                if (com)
++                    CoUninitialize();
++            }
++            Session(const Session&)            = delete;
++            Session& operator=(const Session&) = delete;
++        };
++
++        // RGB to NV12 with the BT.709 matrix in the limited range. The chroma of a pixel pair of pairs is their mean.
++        // Odd sizes lose their last row or column (H.264 with 4:2:0 needs even sides).
++        void to_nv12(const sd::Image& image, uint32_t width, uint32_t height, uint8_t* out) {
++            const uint8_t* rgb = image.data;
++            const size_t row   = size_t(image.width) * 3;
++            const auto clamp   = [](float v) { return uint8_t(v < 0.f ? 0.f : v > 255.f ? 255.f : v + 0.5f); };
++            for (uint32_t y = 0; y < height; ++y) {
++                const uint8_t* p = rgb + size_t(y) * row;
++                for (uint32_t x = 0; x < width; ++x, p += 3)
++                    *out++ = clamp(16.f + 0.182586f * p[0] + 0.614231f * p[1] + 0.062007f * p[2]);
++            }
++            for (uint32_t y = 0; y < height; y += 2) {
++                const uint8_t* p = rgb + size_t(y) * row;
++                for (uint32_t x = 0; x < width; x += 2, p += 6) {
++                    float c[3];
++                    for (int k = 0; k < 3; ++k)
++                        c[k] = (float(p[k]) + float(p[k + 3]) + float(p[k + row]) + float(p[k + row + 3])) * 0.25f;
++                    *out++ = clamp(128.f - 0.100644f * c[0] - 0.338572f * c[1] + 0.439216f * c[2]);
++                    *out++ = clamp(128.f + 0.439216f * c[0] - 0.398942f * c[1] - 0.040274f * c[2]);
++                }
++            }
++        }
++
++        void describe(IMFMediaType* type, const GUID& format, uint32_t width, uint32_t height, const VideoSaveOptions& options) {
++            check(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video), "major type");
++            check(type->SetGUID(MF_MT_SUBTYPE, format), "subtype");
++            check(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive), "interlace mode");
++            check(MFSetAttributeSize(type, MF_MT_FRAME_SIZE, width, height), "frame size");
++            check(MFSetAttributeRatio(type, MF_MT_FRAME_RATE, UINT32(options.fps_num), UINT32(options.fps_den)), "frame rate");
++            check(MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1), "pixel aspect ratio");
++            check(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709), "primaries");
++            check(type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709), "transfer function");
++            check(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709), "matrix");
++            check(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235), "range");
++        }
++    }
++
++    static bool arq_mf_mp4_available() { return MediaFoundation::get().ready; }
++
++    std::vector<uint8_t> arq_encode_mf_mp4(const sd_tensor_t& frames, const VideoSaveOptions& options) {
++        const auto& mf = MediaFoundation::get();
++        if (!mf.ready)
++            throw UnsupportedMedia("MP4 needs the media features of Windows (they are missing here; the N editions offer them as an optional feature)");
++        if (options.audio.samples && options.audio.samples->bytes)
++            throw UnsupportedMedia("MP4 audio encoding requires FFmpeg");
++        validate_video_frames(frames);
++        if (options.fps_num < 1 || options.fps_num > 1000000 || options.fps_den < 1 || options.fps_den > 1000000)
++            throw std::runtime_error("MP4 frame rate numerator and denominator must be in [1,1000000]");
++        const auto first      = video_frame_view(frames, 0);
++        const uint32_t width  = first.width & ~1u;
++        const uint32_t height = first.height & ~1u;
++        if (width < 64 || height < 64)
++            throw std::runtime_error("MP4 needs frames of at least 64x64 pixels");
++        const size_t count  = size_t(frames.shape()[3]);
++        const DWORD size    = DWORD(size_t(width) * height * 3 / 2);
++        const auto time_100 = [&](size_t frame) { return LONGLONG(double(frame) * 1.0e7 * double(options.fps_den) / double(options.fps_num) + 0.5); };
++
++        const Session session(mf);
++        // not CreateStreamOnHGlobal: its stream says that it is read only, and the MP4 writer refuses it
++        ComPtr<IStream> memory;
++        memory.Attach(mf.memory_stream(nullptr, 0));
++        if (!memory)
++            throw std::bad_alloc();
++        ComPtr<IMFByteStream> stream;
++        check(mf.byte_stream(memory.Get(), &stream), "byte stream");
++        ComPtr<IMFAttributes> settings;
++        check(mf.attributes(&settings, 2), "attributes");
++        check(settings->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4), "container");
++        check(settings->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE), "throttling");
++        ComPtr<IMFSinkWriter> writer;
++        check(mf.sink_writer(nullptr, stream.Get(), settings.Get(), &writer), "sink writer");
++
++        ComPtr<IMFMediaType> output, input;
++        check(mf.media_type(&output), "output type");
++        describe(output.Get(), MFVideoFormat_H264, width, height, options);
++        check(output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High), "profile");
++        // a bound for encoders without a quality mode: 0.25 bits for each pixel
++        const double bits = 0.25 * width * height * double(options.fps_num) / double(options.fps_den);
++        check(output->SetUINT32(MF_MT_AVG_BITRATE, UINT32(bits < 1.0e6 ? 1.0e6 : bits > 1.0e8 ? 1.0e8 : bits)), "bit rate");
++        DWORD track = 0;
++        check(writer->AddStream(output.Get(), &track), "video track");
++        check(mf.media_type(&input), "input type");
++        describe(input.Get(), MFVideoFormat_NV12, width, height, options);
++        check(input->SetUINT32(MF_MT_DEFAULT_STRIDE, width), "stride");
++        ComPtr<IMFAttributes> encoder;
++        check(mf.attributes(&encoder, 2), "encoder attributes");
++        check(encoder->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality), "rate control");
++        check(encoder->SetUINT32(CODECAPI_AVEncCommonQuality, UINT32(options.quality)), "quality");
++        check(writer->SetInputMediaType(track, input.Get(), encoder.Get()), "no H.264 encoder for these frames");
++        check(writer->BeginWriting(), "start");
++        for (size_t frame = 0; frame < count; ++frame) {
++            check_run_cancelled();
++            ComPtr<IMFMediaBuffer> buffer;
++            check(mf.memory_buffer(size, &buffer), "frame buffer");
++            BYTE* data = nullptr;
++            check(buffer->Lock(&data, nullptr, nullptr), "frame buffer");
++            to_nv12(video_frame_view(frames, frame), width, height, data);
++            check(buffer->Unlock(), "frame buffer");
++            check(buffer->SetCurrentLength(size), "frame buffer");
++            ComPtr<IMFSample> sample;
++            check(mf.sample(&sample), "sample");
++            check(sample->AddBuffer(buffer.Get()), "sample");
++            check(sample->SetSampleTime(time_100(frame)), "sample time");
++            check(sample->SetSampleDuration(time_100(frame + 1) - time_100(frame)), "sample duration");
++            check(writer->WriteSample(track, sample.Get()), "frame");
++        }
++        check(writer->Finalize(), "end");
++        writer.Reset();
++
++        STATSTG stat{};
++        check(memory->Stat(&stat, STATFLAG_NONAME), "size");
++        std::vector<uint8_t> bytes(size_t(stat.cbSize.QuadPart));
++        check(memory->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr), "read");
++        for (size_t at = 0; at < bytes.size();) {
++            ULONG got        = 0;
++            const auto chunk = ULONG(std::min<size_t>(bytes.size() - at, size_t(1) << 26));
++            check(memory->Read(bytes.data() + at, chunk, &got), "read");
++            if (!got)
++                throw std::runtime_error("cannot encode the MP4 (it is cut short)");
++            at += got;
++        }
++        return bytes;
++    }
++}
++#else
++namespace sd::dgl::ops {
++    static bool arq_mf_mp4_available() { return false; }
++
++    std::vector<uint8_t> arq_encode_mf_mp4(const sd_tensor_t&, const VideoSaveOptions&) {
++        throw UnsupportedMedia("this MP4 encoder is part of Windows");
++    }
++}
++#endif
++
++namespace sd::dgl::ops {
++    bool arq_encodes_mp4(const VideoSaveOptions& options) {
++        return !(options.audio.samples && options.audio.samples->bytes) && arq_mf_mp4_available();
++    }
++}
+diff --git a/src/dgl/ops/arq_mf_mp4.h b/src/dgl/ops/arq_mf_mp4.h
+new file mode 100644
+index 0000000..f4d3370
+--- /dev/null
++++ b/src/dgl/ops/arq_mf_mp4.h
+@@ -0,0 +1,14 @@
++// ArQ: MP4 (H.264) with the encoder that comes with Windows (Media Foundation), so no FFmpeg is needed.
++#ifndef __SD_DGL_OPS_ARQ_MF_MP4_H__
++#define __SD_DGL_OPS_ARQ_MF_MP4_H__
++
++#include "dgl/ops/video.h"
++
++namespace sd::dgl::ops {
++    // Whether this machine can encode it: a silent video, on Windows with its media features (the N editions come without them).
++    bool arq_encodes_mp4(const VideoSaveOptions& options);
++    // Frames as video::encode takes them, without sound. The result stays in memory: nothing is written to disk.
++    std::vector<uint8_t> arq_encode_mf_mp4(const sd_tensor_t& frames, const VideoSaveOptions& options);
++}
++
++#endif  // __SD_DGL_OPS_ARQ_MF_MP4_H__
+diff --git a/src/dgl/ops/media_encoding.cpp b/src/dgl/ops/media_encoding.cpp
+index dbfd0da..a351f33 100644
+--- a/src/dgl/ops/media_encoding.cpp
++++ b/src/dgl/ops/media_encoding.cpp
+@@ -7,6 +7,7 @@
+ #include <stdexcept>
+ 
+ #include "core/file_access.h"
++#include "dgl/ops/arq_mf_mp4.h"
+ #include "dgl/ops/ffmpeg.h"
+ #include "dgl/ops/ffmpeg_process.h"
+ 
+@@ -57,6 +58,9 @@ namespace sd::dgl::ops {
+                 return encode_video_with_ffmpeg(frames, options, format);
+             }
+         }
++        // ArQ: a silent video needs no FFmpeg on Windows
++        if (format == "mp4" && arq_encodes_mp4(options))
++            return arq_encode_mf_mp4(frames, options);
+         if (format == "mp4" || format == "webm")
+             return encode_video_with_ffmpeg(frames, options, format);
+         throw UnsupportedMedia("video output supports .avi, .webm, .webp and .mp4");
+diff --git a/src/dgl/ops/video.cpp b/src/dgl/ops/video.cpp
+index 2f1bf3b..2c2c54b 100644
+--- a/src/dgl/ops/video.cpp
++++ b/src/dgl/ops/video.cpp
+@@ -12,6 +12,7 @@
+ #include "core/file_access.h"
+ #include "core/temporary_output.h"
+ #include "dgl/ops/audio.h"
++#include "dgl/ops/arq_mf_mp4.h"
+ #include "dgl/ops/ffmpeg.h"
+ #include "dgl/ops/image.h"
+ #include "dgl/ops/media_encoding.h"
+@@ -548,7 +549,7 @@ namespace sd::dgl::ops {
+         const auto format = media_path_format(path);
+         if (format == "avi")
+             write_avi(frames, &path, options);
+-        else if (format == "mp4" && !active_file_access.callback) {
++        else if (format == "mp4" && !active_file_access.callback && !arq_encodes_mp4(options)) {
+             const TemporaryOutput temporary(path, ".dgl-mp4-");
+             encode_video_with_ffmpeg(frames, options, format, &temporary.path());
+             check_run_cancelled();
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index edf86eb..a876eaf 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -419,6 +419,17 @@ public:
+         return "Conv2d";
+     }
+ 
++    // ArQ: the same convolution of every frame of x, [W, H, T, C], as one op without an im2col copy
++    ggml_tensor* forward_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        ggml_tensor* w = params["weight"];
++        w              = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, in_channels * out_channels);
++        return ggml_ext_conv_3d(ctx, x, w, bias ? params["bias"] : nullptr, in_channels,
++                                stride.second, stride.first, 1,
++                                padding.second, padding.first, 0,
++                                dilation.second, dilation.first, 1,
++                                false, true, scale);
++    }
++
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+         const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
+         ggml_tensor* w    = params["weight"];
+diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
+index 185e1af..4b314e4 100644
+--- a/src/model/diffusion/wan.hpp
++++ b/src/model/diffusion/wan.hpp
+@@ -1048,6 +1048,14 @@ namespace WAN {
+ 
+             ggml_build_forward_expand(gf, out);
+ 
++            // ArQ: marks the nodes for the video paths of arq-fused.cpp (SYCL). The last op parameter of these ops is unused.
++            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++                ggml_tensor* node = ggml_graph_node(gf, i);
++                if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_NORM) {
++                    node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0x56517241;
++                }
++            }
++
+             return gf;
+         }
+ 
+diff --git a/src/runtime/arq_uni_pc.hpp b/src/runtime/arq_uni_pc.hpp
+new file mode 100644
+index 0000000..8aaea0a
+--- /dev/null
++++ b/src/runtime/arq_uni_pc.hpp
+@@ -0,0 +1,132 @@
++// ArQ: the UniPC sampler (B(h) variant "bh1", multistep, order 3), as ComfyUI's "uni_pc".
++//
++// UniPC: Zhao et al., "UniPC: A Unified Predictor-Corrector Framework for Fast Sampling of Diffusion Models" (2023).
++// ComfyUI runs it on the variance preserving form x / sqrt(1 + sigma^2); written out for x itself those factors cancel,
++// and one update from sigma_0 to sigma_t with r = sigma_t / sigma_0 and h = log(sigma_0 / sigma_t) is
++//   x_t = r x_0 - (r - 1) m_0 + h * sum(rho_i D_i)
++// where m_0 is the newest denoised prediction and D_i are the differences to the older ones (and, in the corrector, to
++// the prediction at x_t). Every step runs the model once: the corrector reuses the prediction for the next step.
++//
++// The caller gives the schedule as ComfyUI does for this sampler: the sigmas of steps + 1 steps without the last but one.
++// Only the standard library is used, so the tests can build it alone. Tensor needs + - and * float.
++#ifndef __SD_RUNTIME_ARQ_UNI_PC_HPP__
++#define __SD_RUNTIME_ARQ_UNI_PC_HPP__
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <utility>
++#include <vector>
++
++namespace arq {
++    // Solves the small dense system a x = b (Gaussian elimination with pivoting).
++    inline std::vector<double> solve_small(std::vector<std::vector<double>> a, std::vector<double> b) {
++        const size_t n = b.size();
++        for (size_t c = 0; c < n; ++c) {
++            size_t p = c;
++            for (size_t r = c + 1; r < n; ++r)
++                if (std::fabs(a[r][c]) > std::fabs(a[p][c]))
++                    p = r;
++            std::swap(a[c], a[p]);
++            std::swap(b[c], b[p]);
++            for (size_t r = c + 1; r < n; ++r) {
++                const double f = a[r][c] / a[c][c];
++                for (size_t k = c; k < n; ++k)
++                    a[r][k] -= f * a[c][k];
++                b[r] -= f * b[c];
++            }
++        }
++        for (size_t c = n; c-- > 0;) {
++            for (size_t k = c + 1; k < n; ++k)
++                b[c] -= a[c][k] * b[k];
++            b[c] /= a[c][c];
++        }
++        return b;
++    }
++
++    // The weights of the differences for one update of `order`: rk[i] are the older points ((lambda_i - lambda_0) / h),
++    // the corrector adds the point at 1.
++    inline std::vector<double> uni_pc_weights(std::vector<double> rk, double h, bool corrector) {
++        if (corrector)
++            rk.push_back(1.0);
++        const size_t n = rk.size();
++        if (n == 0)
++            return {};
++        if (n == 1)
++            return {0.5};  // the simplified first order corrector and second order predictor
++        const double hh = -h;
++        double phi      = std::expm1(hh) / hh - 1.0;
++        double factor   = 1.0;
++        std::vector<std::vector<double>> r;
++        std::vector<double> b;
++        for (size_t i = 1; i <= n; ++i) {
++            std::vector<double> row;
++            for (const double k : rk)
++                row.push_back(std::pow(k, double(i - 1)));
++            r.push_back(std::move(row));
++            b.push_back(phi * factor / hh);
++            factor *= double(i + 1);
++            phi = phi / hh - 1.0 / factor;
++        }
++        return solve_small(std::move(r), std::move(b));
++    }
++
++    // model(x, sigma, step) returns the denoised prediction (step counts from 1), or an empty tensor to stop.
++    template <class Tensor, class Model>
++    Tensor sample_uni_pc(Model&& model, Tensor x, const std::vector<float>& schedule) {
++        std::vector<double> sigmas(schedule.begin(), schedule.end());
++        const int steps = int(sigmas.size()) - 1;
++        if (steps < 1)
++            return x;
++        if (sigmas.back() == 0.0)
++            sigmas.back() = 0.001;
++        const int order = std::max(1, std::min(3, steps - 1));
++
++        struct Point {
++            Tensor denoised;
++            double sigma;
++        };
++        std::vector<Point> points;  // oldest first
++        Tensor first = model(x, float(sigmas[0]), 1);
++        if (first.empty())
++            return {};
++        points.push_back({std::move(first), sigmas[0]});
++
++        for (int k = 1; k <= steps; ++k) {
++            const double sigma   = sigmas[size_t(k)];
++            const int step_order = k < order ? k : std::min(order, steps + 1 - k);
++            const Point& newest  = points.back();
++            const double ratio   = sigma / newest.sigma;
++            const double h       = -std::log(ratio);
++            std::vector<double> rk;
++            std::vector<Tensor> differences;
++            for (int i = 1; i < step_order; ++i) {
++                const Point& old = points[points.size() - 1 - size_t(i)];
++                rk.push_back(std::log(newest.sigma / old.sigma) / h);
++                differences.push_back((old.denoised - newest.denoised) * float(1.0 / rk.back()));
++            }
++            const Tensor linear = x * float(ratio) + newest.denoised * float(1.0 - ratio);
++
++            Tensor next        = linear;
++            const auto predict = uni_pc_weights(rk, h, false);
++            for (size_t i = 0; i < predict.size(); ++i)
++                next = next + differences[i] * float(h * predict[i]);
++            if (k == steps)
++                return next;
++
++            Tensor denoised = model(next, float(sigma), k + 1);
++            if (denoised.empty())
++                return {};
++            const auto correct = uni_pc_weights(rk, h, true);
++            x                  = linear + (denoised - newest.denoised) * float(h * correct.back());
++            for (size_t i = 0; i + 1 < correct.size(); ++i)
++                x = x + differences[i] * float(h * correct[i]);
++            points.push_back({std::move(denoised), sigma});
++            if (int(points.size()) > order)
++                points.erase(points.begin());
++        }
++        return x;
++    }
++}  // namespace arq
++
++#endif  // __SD_RUNTIME_ARQ_UNI_PC_HPP__
+diff --git a/src/runtime/denoiser.hpp b/src/runtime/denoiser.hpp
+index 6b7021d..7aea1e9 100644
+--- a/src/runtime/denoiser.hpp
++++ b/src/runtime/denoiser.hpp
+@@ -20,6 +20,7 @@
+ #include "core/tensor.hpp"
+ #include "core/util.h"
+ #include "model.h"
++#include "runtime/arq_uni_pc.hpp"
+ #include "runtime/gits_noise.h"
+ #include "runtime/guidance.h"
+ 
+@@ -3170,6 +3171,9 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+             return sample_tcd(model, std::move(x), sigmas, *noise_sampler, eta);
+         case LMS_SAMPLE_METHOD:
+             return sample_lms(model, std::move(x), sigmas, extra_args);
++        case UNI_PC_SAMPLE_METHOD:
++            return arq::sample_uni_pc([&](const sd::Tensor<float>& input, float sigma, int step) { return std::move(model(input, sigma, step).pred); },
++                                      std::move(x), sigmas);
+         case EULER_CFG_PP_SAMPLE_METHOD:
+             return sample_euler_cfg_pp(model, std::move(x), sigmas);
+         case EULER_A_CFG_PP_SAMPLE_METHOD:

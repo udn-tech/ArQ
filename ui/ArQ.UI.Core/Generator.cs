@@ -21,6 +21,9 @@ public sealed record GeneratedImage(string Path, long Seed, int Width, int Heigh
     /// <summary>The precision sd-server held the weights in, and why. Null when it did not say.</summary>
     public WeightsPick? Weights { get; init; }
 
+    /// <summary>A video: its frames and its frames a second. Path is then the video and Png its first frame.</summary>
+    public VideoPlan? Video { get; init; }
+
     /// <summary>How long sd-server took for this image (from sending the job to the saved file).</summary>
     public TimeSpan Elapsed { get; init; }
 }
@@ -63,13 +66,27 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
             $"ArQ_{time:yyyyMMdd-HHmmss}_{(mode == Mode.Edit ? "edit" : "t2i")}_seed{seed}_steps{steps}{speed}_{width}x{height}.png");
     }
 
-    /// <summary>A path in dir that does not exist yet (adds _2, _3… before .png).</summary>
+    /// <summary>The same for a video: ArQ_20261227-213000_t2v_14b_seed42_steps4_832x480_81f_16fps.mp4 (i2v: from an image).</summary>
+    public static string VideoFileName(VideoPlan v, bool fromImage, long seed, int steps, int width, int height, DateTime time, string mimeType) =>
+        string.Create(CultureInfo.InvariantCulture,
+            $"ArQ_{time:yyyyMMdd-HHmmss}_{(fromImage ? "i2v" : "t2v")}_{(Videos.Is14B(v.Way) ? "14b" : "5b")}_seed{seed}_steps{steps}_{width}x{height}_{v.Frames}f_{v.Fps}fps{MediaExtension(mimeType)}");
+
+    /// <summary>The extension of what sd-server made: MP4, or AVI where Windows has no H.264 encoder.</summary>
+    public static string MediaExtension(string mimeType) => mimeType switch
+    {
+        "video/mp4" => ".mp4",
+        "video/x-msvideo" => ".avi",
+        "video/webm" => ".webm",
+        _ => ".png",
+    };
+
+    /// <summary>A path in dir that does not exist yet (adds _2, _3… before the extension).</summary>
     public static string UniquePath(string dir, string name)
     {
         var path = System.IO.Path.Combine(dir, name);
         var stem = System.IO.Path.GetFileNameWithoutExtension(name);
         for (var n = 2; File.Exists(path); n++)
-            path = System.IO.Path.Combine(dir, $"{stem}_{n}.png");
+            path = System.IO.Path.Combine(dir, $"{stem}_{n}{System.IO.Path.GetExtension(name)}");
         return path;
     }
 
@@ -90,18 +107,25 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                 var index = i;
                 var body = WorkflowBuilder.RequestBody(r, seeds[i]);
                 var watch = Stopwatch.StartNew();
-                var (png, weights) = await client.RunAsync(body, new SyncProgress<JobProgress>(p => progress?.Report(new GenerationProgress(index + 1, seeds.Length, p))), ct);
+                var made = await client.RunAsync(body, new SyncProgress<JobProgress>(p => progress?.Report(new GenerationProgress(index + 1, seeds.Length, p))), ct);
+                var (data, weights) = made;
+                if (r.Video != null && !made.MimeType.StartsWith("video/", StringComparison.Ordinal))
+                    throw new EngineException("sd-server returned no video");
+                var png = r.Video == null ? data : made.Poster ?? [];
                 // the size of the image itself: an edit comes out in the source's exact ratio (Sizes.EditOutput)
                 var size = ImageInfo.Size(png) ?? new ImageSize(r.Width, r.Height);
-                var path = UniquePath(outputDir, FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, r.Fast));
-                await File.WriteAllBytesAsync(path, png, CancellationToken.None);
+                var path = UniquePath(outputDir, r.Video == null
+                    ? FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, r.Fast)
+                    : VideoFileName(r.Video, r.SourceImage != null, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, made.MimeType));
+                await File.WriteAllBytesAsync(path, data, CancellationToken.None);
                 var image = new GeneratedImage(path, seeds[i], size.Width, size.Height, r.Steps, png)
                 {
                     Mode = r.Mode,
                     Prompt = r.Prompt,
                     NegativePrompt = r.NegativePrompt,
-                    SourcePath = r.Mode == Mode.Edit ? r.SourcePath : "",
-                    SourceImage = r.Mode == Mode.Edit ? r.SourceImage : null,
+                    SourcePath = r.Mode != Mode.T2I ? r.SourcePath : "",
+                    SourceImage = r.Mode != Mode.T2I ? r.SourceImage : null,
+                    Video = r.Video,
                     Fast = r.Fast,
                     Weights = weights,
                     Elapsed = watch.Elapsed,

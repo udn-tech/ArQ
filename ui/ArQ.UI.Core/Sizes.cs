@@ -4,6 +4,9 @@ public enum Mode
 {
     Edit,
     T2I,
+
+    /// <summary>A Wan 2.2 video, from text or (with a source image) from an image.</summary>
+    Video,
 }
 
 public sealed record ImageSize(int Width, int Height)

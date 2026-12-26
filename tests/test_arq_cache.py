@@ -1,7 +1,8 @@
 """Tests of the caches (modulation values, latents of the source image, prefix K/V) and of the files on disk.
 
 Takes the headers that need no GPU out of the patches and builds them with the tests in tests/cpp/ by clang++:
-arq_cache.hpp and arq_mod_file.hpp of the first runtime, arq_prefix_store.hpp of the one for Qwen-Image 2.1,
+arq_cache.hpp and arq_mod_file.hpp of the first runtime, arq_prefix_store.hpp and arq_uni_pc.hpp (the sampler of
+Wan 2.2 5B) of the one for Qwen-Image 2.1,
 arq_weights.hpp, arq_pack.hpp and arq-unpack.hpp (the precision of the weights) and arq_replaced.hpp (the models a job
 replaces) of both.
 Skipped without clang++.
@@ -9,6 +10,7 @@ Skipped without clang++.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -53,6 +55,17 @@ def test_caches_and_files(tmp_path):
 @pytest.mark.skipif(not CXX, reason="no clang++")
 def test_prefix_store(tmp_path):
     build_and_run(tmp_path, "arq_prefix_store_test.cpp", ("src/core/arq_prefix_store.hpp",), workflow_dgl.PATCH21)
+
+
+@pytest.mark.skipif(not CXX, reason="no clang++")
+def test_uni_pc_matches_comfyui(tmp_path):
+    data = json.loads((ROOT / "tests" / "comfyui_uni_pc.json").read_text(encoding="utf-8"))
+    numbers = [len(data["start"]), *data["start"]]
+    for steps, run in data["runs"].items():
+        numbers += [steps, *run["sigmas"], *run["result"]]
+    path = tmp_path / "runs"
+    path.write_text(" ".join(map(str, numbers)), encoding="utf-8")
+    build_and_run(tmp_path, "arq_uni_pc_test.cpp", ("src/runtime/arq_uni_pc.hpp",), workflow_dgl.PATCH21, str(path))
 
 
 @pytest.mark.skipif(not CXX, reason="no clang++")
