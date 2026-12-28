@@ -499,7 +499,11 @@ public static class WorkflowBuilder
             images[ImageKey] = Convert.ToBase64String(r.SourceImage);
         body["images"] = images;
         if (r.Mode == Mode.Video)
-            return body; // fast mode and the precision are for images
+        {
+            if (r.Fast)
+                body["options"] = new JsonObject { ["fast"] = true };
+            return body; // the precision is for images
+        }
         // Qwen-Image 2.1: the reference is the scaled source itself, so it has the output's size already
         var options = new JsonObject();
         if (r.Mode == Mode.Edit && r.Runtime == QwenRuntime.Qwen25xx)

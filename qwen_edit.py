@@ -182,6 +182,7 @@ def weight_type(base: str, precision: str) -> str:
 FAST_MIN_STEPS = 6
 FAST_LONG_STEPS = 16   # from here on "taylorseer" skips two steps in a row, below one
 FAST_WARMUP_STEPS = 3
+FAST_SHORT_STEPS = 8   # up to here "spectrum" skips two steps in a row, above one
 
 
 def fast_cache(steps: int, eta: float) -> str:
@@ -189,12 +190,13 @@ def fast_cache(steps: int, eta: float) -> str:
 
     A sampler that adds new noise at every step (eta > 0) needs "spectrum", which extends the denoised image. The output
     of the model, which "taylorseer" extends, still holds the noise of the step before, and that noise would stay in the
-    image. Such images also change more, so only every other step is skipped.
+    image. Such images also change more: with many steps, two skipped in a row can turn a person into someone else.
     """
     if steps < FAST_MIN_STEPS:
         return ""
     if eta > 0:
-        args = ('mode = "spectrum", spectrum_w = 0.0, spectrum_window_size = 2, spectrum_flex_window = 0.0, '
+        args = ('mode = "spectrum", spectrum_w = 0.0, '
+                f"spectrum_window_size = {3 if steps <= FAST_SHORT_STEPS else 2}, spectrum_flex_window = 0.0, "
                 f"spectrum_warmup_steps = {FAST_WARMUP_STEPS}, spectrum_stop_percent = 0.95")
     else:
         args = (f'mode = "taylorseer", max_warmup_steps = {FAST_WARMUP_STEPS}, '

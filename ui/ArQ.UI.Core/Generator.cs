@@ -66,10 +66,10 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
             $"ArQ_{time:yyyyMMdd-HHmmss}_{(mode == Mode.Edit ? "edit" : "t2i")}_seed{seed}_steps{steps}{speed}_{width}x{height}.png");
     }
 
-    /// <summary>The same for a video: ArQ_20261227-213000_t2v_14b_seed42_steps4_832x480_81f_16fps.mp4 (i2v: from an image).</summary>
-    public static string VideoFileName(VideoPlan v, bool fromImage, long seed, int steps, int width, int height, DateTime time, string mimeType) =>
+    /// <summary>The same for a video: ArQ_20261227-213000_t2v_14b_seed42_steps4_832x480_81f_16fps.mp4 (i2v: from an image; steps4_fast in fast mode).</summary>
+    public static string VideoFileName(VideoPlan v, bool fromImage, long seed, int steps, int width, int height, DateTime time, string mimeType, bool fast = false) =>
         string.Create(CultureInfo.InvariantCulture,
-            $"ArQ_{time:yyyyMMdd-HHmmss}_{(fromImage ? "i2v" : "t2v")}_{(Videos.Is14B(v.Way) ? "14b" : "5b")}_seed{seed}_steps{steps}_{width}x{height}_{v.Frames}f_{v.Fps}fps{MediaExtension(mimeType)}");
+            $"ArQ_{time:yyyyMMdd-HHmmss}_{(fromImage ? "i2v" : "t2v")}_{(Videos.Is14B(v.Way) ? "14b" : "5b")}_seed{seed}_steps{steps}{(fast ? "_fast" : "")}_{width}x{height}_{v.Frames}f_{v.Fps}fps{MediaExtension(mimeType)}");
 
     /// <summary>The extension of what sd-server made: MP4, or AVI where Windows has no H.264 encoder.</summary>
     public static string MediaExtension(string mimeType) => mimeType switch
@@ -116,7 +116,7 @@ public sealed class Generator(Func<GenerationRequest, CancellationToken, Task<Sd
                 var size = ImageInfo.Size(png) ?? new ImageSize(r.Width, r.Height);
                 var path = UniquePath(outputDir, r.Video == null
                     ? FileName(r.Mode, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, r.Fast)
-                    : VideoFileName(r.Video, r.SourceImage != null, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, made.MimeType));
+                    : VideoFileName(r.Video, r.SourceImage != null, seeds[i], r.Steps, size.Width, size.Height, DateTime.Now, made.MimeType, r.Fast));
                 await File.WriteAllBytesAsync(path, data, CancellationToken.None);
                 var image = new GeneratedImage(path, seeds[i], size.Width, size.Height, r.Steps, png)
                 {

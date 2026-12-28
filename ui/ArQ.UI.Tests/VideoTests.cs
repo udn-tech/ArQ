@@ -83,6 +83,11 @@ public class VideoTests
         Assert.True(Of(VideoWay.Quick14B, 33) < Of(VideoWay.Quick14B, 81));
         Assert.True(Of(VideoWay.Quick14B, 81, new ImageSize(480, 480)) < Of(VideoWay.Quick14B, 81));
         Assert.True(Of(VideoWay.Full14B, 81) > 6 * Of(VideoWay.Quick14B, 81));
+        // fast mode leaves out steps only where there are enough of them
+        TimeSpan Fast(VideoWay w) => VideoTime.Estimate(w, size, 81, Videos.Steps(w), true);
+        Assert.InRange(Fast(VideoWay.Quick14B) / Of(VideoWay.Quick14B, 81), 0.85, 0.99);
+        foreach (var w in new[] { VideoWay.Full14B, VideoWay.Small5B })
+            Assert.InRange(Fast(w) / Of(w, 81), 0.5, 0.75);
         var about = TimeSpan.FromMinutes(10);
         Assert.Equal(0.5, VideoTime.Learn(1, about, TimeSpan.FromMinutes(5)));
         Assert.Equal(0.75, VideoTime.Learn(0.5, about, TimeSpan.FromMinutes(10)));
@@ -92,14 +97,34 @@ public class VideoTests
         Assert.Equal(7, VideoTime.StepsDone(VideoWay.Small5B, 20, 0, 7));
     }
 
+    /// <summary>tests/test_wan_workflow.py has the same numbers for fast_skips.</summary>
+    [Theory]
+    [InlineData(VideoWay.Quick14B, 4, 0)]
+    [InlineData(VideoWay.Full14B, 15, 0)]
+    [InlineData(VideoWay.Full14B, 16, 6)]
+    [InlineData(VideoWay.Full14B, 20, 8)]
+    [InlineData(VideoWay.Full14B, 40, 16)]
+    [InlineData(VideoWay.Small5B, 12, 0)]
+    [InlineData(VideoWay.Small5B, 20, 9)]
+    [InlineData(VideoWay.Small5B, 30, 14)]
+    public void FastModeLeavesOutTheStepsInTheMiddle(VideoWay way, int steps, int skipped) => Assert.Equal(skipped, Videos.Skipped(way, steps));
+
     /// <summary>The estimate against videos measured on the Arc Pro B50, in seconds.</summary>
     [Theory]
-    [InlineData(VideoWay.Quick14B, 640, 640, 81, 342)]
-    [InlineData(VideoWay.Small5B, 1280, 704, 121, 936)]
-    [InlineData(VideoWay.Small5B, 640, 352, 33, 70)]
-    public void TheEstimateIsNearTheMeasuredTime(VideoWay way, int width, int height, int frames, double measured)
+    [InlineData(VideoWay.Quick14B, 832, 480, 81, false, 273)]
+    [InlineData(VideoWay.Quick14B, 832, 480, 81, true, 245)]
+    [InlineData(VideoWay.Quick14B, 736, 560, 81, false, 309)]
+    [InlineData(VideoWay.Full14B, 640, 368, 49, false, 528)]
+    [InlineData(VideoWay.Full14B, 640, 368, 49, true, 328)]
+    [InlineData(VideoWay.Full14B, 832, 480, 81, false, 2034)]
+    [InlineData(VideoWay.Full14B, 832, 480, 81, true, 1241)]
+    [InlineData(VideoWay.Small5B, 640, 352, 33, false, 48)]
+    [InlineData(VideoWay.Small5B, 640, 352, 33, true, 37)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, false, 768)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, true, 480)]
+    public void TheEstimateIsNearTheMeasuredTime(VideoWay way, int width, int height, int frames, bool fast, double measured)
     {
-        var estimate = VideoTime.Estimate(way, new ImageSize(width, height), frames, Videos.Steps(way)).TotalSeconds;
+        var estimate = VideoTime.Estimate(way, new ImageSize(width, height), frames, Videos.Steps(way), fast).TotalSeconds;
         Assert.InRange(estimate / measured, 0.9, 1.1);
     }
 
@@ -110,10 +135,10 @@ public class VideoTests
         using var t = new TempDir();
         var scan = Scan(t);
         var update = Environment.GetEnvironmentVariable("ARQUI_UPDATE_GOLDEN") == "1";
-        GenerationRequest Case(VideoWay way, bool fromImage, int seconds, VideoSize size, string negative = "") => Videos.Request(
+        GenerationRequest Case(VideoWay way, bool fromImage, int seconds, VideoSize size, string negative = "", bool fast = false) => Videos.Request(
             scan.Video.Find(way, fromImage)!, "a cat walks on the grass", negative,
             fromImage ? Videos.SizeFor(way, size, new ImageSize(1600, 1200)) : Videos.Size(way, size, VideoShape.Wide),
-            seconds, fromImage ? Photo : null, "photo.png", 7, 1);
+            seconds, fromImage ? Photo : null, "photo.png", 7, 1, fast: fast);
         var cases = new Dictionary<string, GenerationRequest>
         {
             ["video_14b_4steps_t2v.json"] = Case(VideoWay.Quick14B, false, 5, VideoSize.Standard),
@@ -134,6 +159,11 @@ public class VideoTests
             Assert.Null(body["options"]);
             Assert.Equal(r.SourceImage != null, body["images"]!["image"] != null);
         }
+        // fast mode changes the options alone, not the workflow
+        var (plain, quick) = (WorkflowBuilder.RequestBody(Case(VideoWay.Small5B, true, 3, VideoSize.Small), 7),
+            WorkflowBuilder.RequestBody(Case(VideoWay.Small5B, true, 3, VideoSize.Small, fast: true), 7));
+        Assert.Equal("""{"fast":true}""", quick["options"]!.ToJsonString());
+        Assert.Equal(plain["workflow"]!.ToJsonString(), quick["workflow"]!.ToJsonString());
         // at CFG 1 a negative prompt would do nothing: it is not sent as if it did
         Assert.Equal("", Case(VideoWay.Quick14B, false, 5, VideoSize.Small, "snow").NegativePrompt);
     }
@@ -144,7 +174,7 @@ public class VideoTests
         await using var server = new FakeSdServer();
         using var t = new TempDir();
         var scan = Scan(t);
-        GenerationRequest One(int count = 1) => Videos.Request(scan.Video.Find(VideoWay.Quick14B, true)!, "a cat", "", new ImageSize(640, 480), 2, Photo, "photo.png", 5, count);
+        GenerationRequest One(int count = 1, bool fast = false) => Videos.Request(scan.Video.Find(VideoWay.Quick14B, true)!, "a cat", "", new ImageSize(640, 480), 2, Photo, "photo.png", 5, count, fast: fast);
         var gen = new Generator(() => SdServerClient.ForPort(server.Port));
         var made = await gen.RunAsync(One(2), t.Path, null, null, default);
         Assert.Equal(2, made.Count);
@@ -152,6 +182,7 @@ public class VideoTests
         Assert.Equal(FakeSdServer.Mp4, File.ReadAllBytes(made[0].Path));
         Assert.Equal(FakeSdServer.Png, made[0].Png);
         Assert.Equal((Mode.Video, 33, 16), (made[0].Mode, made[0].Video!.Frames, made[0].Video!.Fps));
+        Assert.Contains("_steps4_fast_", Path.GetFileName((await gen.RunAsync(One(fast: true), t.Path, null, null, default))[0].Path));
         // without an H.264 encoder sd-server makes an AVI
         server.VideoType = "video/x-msvideo";
         Assert.EndsWith(".avi", (await gen.RunAsync(One(), t.Path, null, null, default))[0].Path);
@@ -178,13 +209,20 @@ public class VideoTests
         var tab = Parse(scan, """{"prompt": "a cat"}""", new VideoSettings { Way = "14b-20steps", Size = "small", Shape = "9:16", Seconds = 3 });
         Assert.Equal((VideoWay.Full14B, 49, 368, 640), (tab.Video!.Way, tab.Video.Frames, tab.Width, tab.Height));
 
+        // fast mode of videos is a setting of its own
+        Assert.False(plain.Fast);
+        Assert.True(Parse(scan, """{"prompt": "a cat", "fast": true}""").Fast);
+        Assert.True(Parse(scan, """{"prompt": "a cat"}""", new VideoSettings { Fast = true }).Fast);
+        Assert.False(Parse(scan, """{"prompt": "a cat", "fast": false}""", new VideoSettings { Fast = true }).Fast);
+
         void Refused(string json, string why) => Assert.Contains(why, Assert.Throws<ApiException>(() => Parse(scan, json)).Message);
         Refused("{}", "prompt or image");
         Refused("""{"prompt": "a", "model": "x"}""", "model must be");
         Refused("""{"prompt": "a", "model": "14b-4steps", "negative_prompt": "snow"}""", "no effect");
         Refused("""{"prompt": "a", "seconds": 9}""", "seconds must be");
         Refused("""{"prompt": "a", "size": "1024x1024"}""", "small or standard");
-        Refused("""{"prompt": "a", "fast": true}""", "unknown field fast");
+        Refused("""{"prompt": "a", "fast": "yes"}""", "fast");
+        Refused("""{"prompt": "a", "precision": "8bit"}""", "unknown field precision");
         Refused($$"""{"image": "{{image}}", "aspect": "1:1"}""", "aspect");
         using var u = new TempDir();
         var lacks = Scan(u, textPair: false);

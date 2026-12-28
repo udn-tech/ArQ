@@ -79,6 +79,10 @@ public sealed class VideoSettings
     public string Shape { get; set; } = Videos.Key(VideoShape.Wide);
     public string Size { get; set; } = Videos.Key(Videos.DefaultSize);
     public int Seconds { get; set; } = Videos.DefaultSeconds;
+
+    /// <summary>Fast mode for videos, apart from the one of the images: the video changes a little. Off until the user turns it on.</summary>
+    public bool Fast { get; set; }
+
     public string Seed { get; set; } = "";
     public int Count { get; set; } = 1;
 

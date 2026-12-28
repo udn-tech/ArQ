@@ -173,16 +173,24 @@ The steps, CFG, shift and frames a second are those of ComfyUI's official Wan 2.
 | 14B | 20 | 3.5 | 16 | 832 x 480 | 640 x 368 |
 | 5B | 20 | 5 | 24 | 1280 x 704 | 832 x 480 |
 
-Time for one video on an Arc Pro B50 with 64 GB of RAM, with loading:
+Time for one video on an Arc Pro B50 with 64 GB of RAM, with loading, measured with v1.15.0. With fast mode off the videos are the same, bit for bit, as those of v1.14.0:
 
-| Model | Video | One step | Whole video |
-|---|---|---|---|
-| 14B, 4 steps, from an image | 640 x 640, 81 frames (5 s) | 67 s | 5.7 min |
-| 14B, 20 steps, from an image | 640 x 640, 81 frames (5 s) | 121 s | about 42 min (calculated from 4 steps) |
-| 5B, 20 steps, from an image | 1280 x 704, 121 frames (5 s) | 40 s | 15.6 min |
-| 5B, 20 steps, from text | 640 x 352, 33 frames (1.4 s) | 1.8 s | 1.2 min |
+| Model | Video | v1.14.0 | Fast mode off | Fast mode on |
+|---|---|---|---|---|
+| 14B, 4 steps, from text | 832 x 480, 81 frames (5 s) | 5.3 min | 4.6 min | 4.1 min |
+| 14B, 4 steps, from an image | 736 x 560, 81 frames (5 s) | 6.0 min | 5.2 min | 4.7 min |
+| 14B, 20 steps, from text | 640 x 368, 49 frames (3 s) | 10.6 min | 8.8 min | 5.5 min |
+| 14B, 20 steps, from text | 832 x 480, 81 frames (5 s) | - | 34 min | 21 min |
+| 5B, 20 steps, from text | 1280 x 704, 121 frames (5 s) | 15.6 min | 12.8 min | 8.0 min |
+| 5B, 20 steps, from text | 640 x 352, 33 frames (1.4 s) | 60 s | 50 s | 37 s |
 
 A video from text takes about as long as one from an image. Shorter and smaller videos are much faster: 2 seconds at the size "small" take about a minute and a half with 14B in 4 steps.
+
+**Fast mode (the video changes a little)** is a check box in the Video tab, off at first (since v1.15.0):
+
+- With 20 steps, 9 of them (5B) or 8 (14B) are left out: they take the result of the step before. The first 6 (5B) or 7 (14B) steps, the last one and
+  the first one of the second 14B model are always computed. The scene and the motion stay close; signs change, and people at the side of the scene can appear or be gone, and fine hair can look a little softer.
+- With 4 steps nothing is left out, because each step counts too much. Only the LoRA is computed in a shorter way. The video looks the same apart from tiny details.
 
 Download the files yourself, from [Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged)
 (in the folder `split_files`). The Video tab lists the ones that are missing. You need only those of the model you use:
@@ -199,14 +207,14 @@ Download the files yourself, from [Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https:/
 | 5B | `wan2.2_vae.safetensors` | `VAE` | `vae` |
 
 ArQ tells the high noise from the low noise model by the file name, so keep the words in the names.
-The weights are used in the precision of the files. [Fast mode](#fast-mode) and [weight precision](#weight-precision) are for pictures only.
+The weights are used in the precision of the files. [Weight precision](#weight-precision) is for pictures only.
 
 | Where | How to make a video |
 |---|---|
-| HTTP API of ArQ UI | `POST /api/v1/generate` with `"mode": "video"` and `"prompt"`, `"image"` (base64) or both. Optional: `model` (`14b-4steps`, `14b-20steps`, `5b`), `size` (`small`, `standard`), `aspect` (`16:9`, `9:16`, `1:1`), `seconds` (2, 3, 5), `steps`, `count`, `seed`, `negative_prompt` |
+| HTTP API of ArQ UI | `POST /api/v1/generate` with `"mode": "video"` and `"prompt"`, `"image"` (base64) or both. Optional: `model` (`14b-4steps`, `14b-20steps`, `5b`), `size` (`small`, `standard`), `aspect` (`16:9`, `9:16`, `1:1`), `seconds` (2, 3, 5), `steps`, `count`, `seed`, `negative_prompt`, `fast` |
 | MCP of ArQ UI | the tool `generate_video` with the same fields |
-| `POST /arq/v1/workflow` of `sd-server-qwen21` | ComfyUI's official Wan 2.2 workflows in API format. `values` also takes `width`, `height`, `frames` and `fps` |
-| `qwen_edit.py` | `python qwen_edit.py --workflow official_wan22_5b_t2v.json --prompt "..." --out out.mp4` (add `--image` for a workflow with a start image) |
+| `POST /arq/v1/workflow` of `sd-server-qwen21` | ComfyUI's official Wan 2.2 workflows in API format. `values` also takes `width`, `height`, `frames` and `fps`; `"options": {"fast": true}` is fast mode |
+| `qwen_edit.py` | `python qwen_edit.py --workflow official_wan22_5b_t2v.json --prompt "..." --out out.mp4` (add `--image` for a workflow with a start image, `--fast` for fast mode) |
 
 ## Negative prompt
 
@@ -258,18 +266,19 @@ ArQ has two modes. With fast mode off, the default, every step is computed and t
 With fast mode on, some steps are not computed but estimated from the steps before. The same seed then gives the same
 composition with small differences in fine detail.
 
-- Steps skipped with Qwen-Image 2.1: 2 of 8, 12 of 25. With 25xx models: 2 of 8, 8 of 20. With fewer than 6 steps nothing is skipped.
+- Steps skipped with Qwen-Image 2.1: 2 of 8, 12 of 25. With 25xx models: 3 of 8 with an AIO checkpoint (2 before v1.15.0), 8 of 20. With fewer than 6 steps nothing is skipped.
   The first and the last steps are always computed. The engine log shows the count.
 - Qwen-Image 2.1 with a quantized `.gguf` model: fast mode also converts the weights to BF16 when it loads them, because the
   matrix units of the GPU take BF16 directly. The file does not change. It needs about 14 GB of RAM for the model instead of 8 GB.
 - Images of 25xx models change more than those of 2.1: background shapes, small signs, sometimes the turn of a head.
+- Videos have their own check box and their own rule: see [Videos](#videos).
 
 | 1 image on an Arc Pro B50, weights already in RAM | Off | On |
 |---|---|---|
 | 2.1 edit, 1024 x 1024, 25 steps | 57 s | 31 s |
 | 2.1 text to image, 1024 x 1024, 25 steps | 52 s | 29 s |
 | 2.1 edit with a Q8_0 GGUF, 8 steps | 77-84 s | 28-30 s |
-| 25xx edit (AIO), 1024 x 1024, 8 steps | 38 s | 29 s |
+| 25xx edit (AIO), 1024 x 1024, 8 steps | 40 s | 26 s |
 | 25xx text to image (2512), 1328 x 1328, 20 steps, CFG 4 | 149 s | 90 s |
 
 | Where | How to turn it on |

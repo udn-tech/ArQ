@@ -25,14 +25,18 @@ public class VideoTabTests
             Find<ComboBox>(main, "videoSeconds").SelectedIndex = 0;
             Find<ComboBox>(main, "videoShape").SelectedIndex = (int)VideoShape.Tall;
             Find<TextBox>(main, "videoPrompt").Text = "a cat";
+            Assert.False(Find<CheckBox>(main, "videoFast").Checked);
+            Find<CheckBox>(main, "videoFast").Checked = true;
             Find<CheckBox>(main, "videoDetails").Checked = true;
         }
         var saved = AppSettings.Load(Path.Combine(dir, "settings.json"));
         Assert.Equal(("video", "5b", Videos.Seconds[0], "9:16", "a cat", true),
             (saved.Tab, saved.Video.Way, saved.Video.Seconds, saved.Video.Shape, saved.Video.Prompt, saved.Video.Details));
+        Assert.Equal((true, false), (saved.Video.Fast, saved.Fast)); // apart from that of images
         using var again = open();
         Assert.Equal("videoTab", Find<TabControl>(again, "tabs").SelectedTab!.Name);
         Assert.Equal("a cat", Find<TextBox>(again, "videoPrompt").Text);
+        Assert.True(Find<CheckBox>(again, "videoFast").Checked);
         Assert.Equal(Array.IndexOf(Videos.Ways, VideoWay.Small5B), Find<ComboBox>(again, "videoWay").SelectedIndex);
     });
 
@@ -73,6 +77,28 @@ public class VideoTabTests
         Raise(Find<Button>(main, "videoImageClear"), "OnClick");
         Assert.True(VisibleIn(Find<ComboBox>(main, "videoShape")));
         Assert.Throws<UserError>(() => tab.BuildRequest(_ => 1));
+    });
+
+    [Theory]
+    [InlineData("ja")]
+    [InlineData("en")]
+    public void FastModeShortensTheTimeOrSaysThatNoStepIsLeftOut(string language) => WithMain(language, (dir, open) =>
+    {
+        using var main = open();
+        var (tab, fast, outcome) = (Find<VideoTab>(main, "videoRows"), Find<CheckBox>(main, "videoFast"), Find<Label>(main, "videoOutcome"));
+        tab.SetFiles(ModelScanner.Scan(FakeModels.WithWan(FakeModels.WithQwen21(dir))));
+        Find<TextBox>(main, "videoPrompt").Text = "a cat";
+        foreach (var way in Videos.Ways)
+        {
+            Find<ComboBox>(main, "videoWay").SelectedIndex = Array.IndexOf(Videos.Ways, way);
+            fast.Checked = false;
+            var plain = outcome.Text;
+            Assert.False(tab.BuildRequest(_ => 1).Fast);
+            fast.Checked = true;
+            Assert.True(tab.BuildRequest(_ => 1).Fast);
+            Assert.NotEqual(plain, outcome.Text);
+            Assert.Equal(way == VideoWay.Quick14B, outcome.Text.Contains('\n'));
+        }
     });
 
     [Fact]

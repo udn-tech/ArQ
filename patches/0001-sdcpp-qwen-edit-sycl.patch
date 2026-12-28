@@ -3176,7 +3176,7 @@ new file mode 100644
 index 0000000..ffef6e1
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,2032 @@
+@@ -0,0 +1,2034 @@
 +// ArQ: turn a ComfyUI workflow (API format) for the Qwen-Image family into a DGL program.
 +//
 +// The builder does not translate nodes one by one. It walks back from the save node, checks that
@@ -4583,6 +4583,7 @@ index 0000000..ffef6e1
 +        constexpr size_t FAST_MIN_STEPS  = 6;
 +        constexpr size_t FAST_LONG_STEPS = 16;  // from here on "taylorseer" skips two steps in a row, below one
 +        constexpr int FAST_WARMUP_STEPS  = 3;
++        constexpr size_t FAST_SHORT_STEPS = 8;  // up to here "spectrum" skips two steps in a row, above one
 +
 +        // The step cache of the fast mode as the last argument of sample(), or "" (the same as qwen_edit.fast_cache).
 +        // A sampler that adds new noise at every step needs "spectrum", which extends the denoised image: the output of
@@ -4592,8 +4593,9 @@ index 0000000..ffef6e1
 +            if (!p.options.fast || steps < FAST_MIN_STEPS)
 +                return "";
 +            if (p.sampler.eta > 0)
-+                return ",\n                    cache = cache(mode = \"spectrum\", spectrum_w = 0.0, spectrum_window_size = 2, "
-+                       "spectrum_flex_window = 0.0, spectrum_warmup_steps = " +
++                return ",\n                    cache = cache(mode = \"spectrum\", spectrum_w = 0.0, spectrum_window_size = " +
++                       std::string(steps <= FAST_SHORT_STEPS ? "3" : "2") +
++                       ", spectrum_flex_window = 0.0, spectrum_warmup_steps = " +
 +                       std::to_string(FAST_WARMUP_STEPS) + ", spectrum_stop_percent = 0.95)";
 +            return ",\n                    cache = cache(mode = \"taylorseer\", max_warmup_steps = " + std::to_string(FAST_WARMUP_STEPS) +
 +                   ", taylorseer_skip_interval = " + (steps >= FAST_LONG_STEPS ? "2" : "1") + ")";

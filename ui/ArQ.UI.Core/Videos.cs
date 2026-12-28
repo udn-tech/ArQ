@@ -75,6 +75,24 @@ public static class Videos
 
     public static int Steps(VideoWay w) => w == VideoWay.Quick14B ? 4 : 20;
 
+    /// <summary>How many steps fast mode leaves out, counted as fast_skips of arq_wan_workflow.hpp does: none of the first
+    /// 30% (14B: 35%), not the last one and not the first one of each model, and two after each computed one in between. With few steps
+    /// (4) none: then only the LoRA is computed in a shorter way.</summary>
+    public static int Skipped(VideoWay w, int steps)
+    {
+        if (steps < 16)
+            return 0;
+        var (count, row) = (0, 2);
+        for (var k = 0; k < steps; ++k)
+        {
+            var first = k == 0 || Is14B(w) && k == steps / 2;
+            var skip = !first && 100 * k >= (Is14B(w) ? 35 : 30) * steps && k + 1 < steps && row < 2;
+            row = skip ? row + 1 : 0;
+            count += skip ? 1 : 0;
+        }
+        return count;
+    }
+
     public static double Cfg(VideoWay w) => w switch { VideoWay.Quick14B => 1.0, VideoWay.Full14B => 3.5, _ => 5.0 };
 
     public static double Shift(VideoWay w) => Is14B(w) ? 5.0 : 8.0;
@@ -129,7 +147,7 @@ public static class Videos
 
     /// <summary>The request for a video. source: null for one from text.</summary>
     public static GenerationRequest Request(VideoSet files, string prompt, string negative, ImageSize size, int seconds, byte[]? source,
-        string sourcePath, long? seed, int count, int? steps = null) => new()
+        string sourcePath, long? seed, int count, int? steps = null, bool fast = false) => new()
     {
         Mode = Mode.Video,
         Prompt = prompt,
@@ -146,6 +164,7 @@ public static class Videos
         TextEncoder = files.TextEncoder.Name,
         Vae = files.Vae.Name,
         Video = files.Plan(seconds),
+        Fast = fast,
     };
 }
 
@@ -293,18 +312,23 @@ public static class VideoTime
     }
 
     /// <summary>The time of one video with loading, on the B50. A step has a part that grows with the tokens (the linear
-    /// layers) and one with their square (attention); CFG above 1 computes each step twice.</summary>
-    public static TimeSpan Estimate(VideoWay w, ImageSize size, int frames, int steps)
+    /// layers) and one with their square (attention); CFG above 1 computes each step twice.
+    /// Fast mode leaves out steps, or with the LoRA of the 4 steps computes it together with the layer.</summary>
+    public static TimeSpan Estimate(VideoWay w, ImageSize size, int frames, int steps, bool fast = false)
     {
         var k = Tokens(w, size, frames) / 1000;
         var pair = Videos.Is14B(w);
         var pass = pair ? Linear14B * k + Square14B * k * k : Linear5B * k + Square5B * k * k;
+        if (w == VideoWay.Quick14B && !fast)
+            pass += Lora14B * k;
+        if (fast)
+            steps -= Videos.Skipped(w, steps);
         var megapixels = size.Pixels / 1e6 * frames;
         return TimeSpan.FromSeconds((pair ? Load14B : Load5B) + steps * (Videos.Cfg(w) != 1.0 ? 2 : 1) * pass + (pair ? Vae14B : Vae5B) * megapixels);
     }
 
-    const double Load14B = 40, Linear14B = 1.02, Square14B = 0.029, Vae14B = 0.9;
-    const double Load5B = 20, Linear5B = 0.433, Square5B = 0.0107, Vae5B = 1.2;
+    const double Load14B = 28, Linear14B = 0.70, Square14B = 0.0266, Lora14B = 0.19, Vae14B = 0.9;
+    const double Load5B = 15, Linear5B = 0.314, Square5B = 0.0100, Vae5B = 1.05;
 
     /// <summary>The pace after a video that took this long: the first one tells it, later ones move it halfway.</summary>
     public static double Learn(double pace, TimeSpan estimate, TimeSpan took)

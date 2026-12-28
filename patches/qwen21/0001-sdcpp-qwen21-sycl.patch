@@ -2806,18 +2806,20 @@ index 82257cd..3bf989c 100644
  
  #ifndef SD_USE_UPSTREAM_GGML
 diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
-index 113e10a..35bebe8 100644
+index 113e10a..831a1a4 100644
 --- a/src/core/ggml_runner.h
 +++ b/src/core/ggml_runner.h
-@@ -53,6 +53,7 @@ struct WeightAdapter {
+@@ -53,6 +53,9 @@ struct WeightAdapter {
          } conv2d;
      };
  
++    // ArQ: a LoRA beside a weight may be multiplied together with it, which is faster and rounds otherwise (mode = "joined")
++    bool arq_joined = false;
 +    virtual bool arq_only_packed() const { return false; }  // ArQ: covers the packed weights (arq_weights.hpp) only
      virtual ggml_tensor* patch_weight(GGMLRunnerContext* runner_ctx,
                                        ggml_tensor* weight,
                                        const std::string& weight_name) = 0;
-@@ -265,6 +266,11 @@ protected:
+@@ -265,6 +268,11 @@ protected:
          return !execution_session_.cache().empty();
      }
  
@@ -2870,10 +2872,10 @@ index f0888a2..583cb6e 100644
      };
 diff --git a/src/core/sycl_extensions.cpp b/src/core/sycl_extensions.cpp
 new file mode 100644
-index 0000000..e76cf58
+index 0000000..d6d6b98
 --- /dev/null
 +++ b/src/core/sycl_extensions.cpp
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,592 @@
 +// ArQ: SYCL kernels for sd.cpp's registered operators.
 +//
 +// The CUDA, Vulkan, Metal and CPU backends run sd.rope_apply.v1 as one kernel. Without a SYCL kernel the
@@ -2890,6 +2892,8 @@ index 0000000..e76cf58
 +// registered on RMS_NORM like the Vulkan one). A sub-group of 16 work-items takes one (token, head) row; the arithmetic
 +// is the same as the separate ops (rsqrt of the mean square, then (scale * x) * w, then the RoPE products and sums each
 +// rounded). Only the order of the sum of squares differs. ARQ_SYCL_RMS_ROPE=0 turns it off.
++// Wan normalizes a token's heads together, before the reshape to heads. That kernel (row_rms_rope_*) lies in ggml-sycl
++// ("ggml_ext_sycl_row_rms_rope_v1"), where it is compiled as the norm of the separate ops is, and gives the same bits.
 +//
 +// The SYCL queue comes from ggml-sycl ("ggml_ext_sycl_queue_v1"): the backend's in-order
 +// queue, so the kernel is ordered with the native ops around it. ARQ_SYCL_ROPE=0 turns it off;
@@ -2917,6 +2921,26 @@ index 0000000..e76cf58
 +    sycl_queue_fn sycl_queue_query(ggml_backend_dev_t device) {
 +        auto reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
 +        return reg ? reinterpret_cast<sycl_queue_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_sycl_queue_v1"))
++                   : nullptr;
++    }
++
++    // Mirrors ggml_sycl_row_rms_rope (arq-fused.hpp)
++    struct RowRmsRope {
++        const float* x;
++        const float* w;
++        const float* pe;
++        sycl::half*  out;
++        int64_t      pe_stride[4];
++        int64_t      tokens;
++        int32_t      heads, half_dim, rot_half, interleaved;
++        float        eps;
++    };
++    using row_rms_rope_fn = void (*)(void* queue, const RowRmsRope* args);
++
++    row_rms_rope_fn row_rms_rope_query(ggml_backend_dev_t device) {
++        auto reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
++        return reg ? reinterpret_cast<row_rms_rope_fn>(
++                         ggml_backend_reg_get_proc_address(reg, "ggml_ext_sycl_row_rms_rope_v1"))
 +                   : nullptr;
 +    }
 +
@@ -3171,6 +3195,28 @@ index 0000000..e76cf58
 +               ggml_is_contiguous(cast) && ggml_are_same_shape(cast, rope);
 +    }
 +
++    // Wan: RMS_NORM and MUL over [heads * d, tokens] rows, RESHAPE to [d, heads, tokens], RoPE, CPY to F16
++    int row_rms_rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
++        auto* g = const_cast<ggml_cgraph*>(graph);
++        if (!rms_rope_enabled() || first + 4 >= ggml_graph_n_nodes(g)) {
++            return 0;
++        }
++        const auto* rms     = ggml_graph_node(g, first);
++        const auto* mul     = ggml_graph_node(g, first + 1);
++        const auto* reshape = ggml_graph_node(g, first + 2);
++        const auto* rope    = ggml_graph_node(g, first + 3);
++        if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != mul || !is_rope(rope) || rope->src[0] != reshape ||
++            !rope_supports(nullptr, rope, nullptr) || !rms_part_ok(rms, mul) || !ggml_is_contiguous(rms->src[0]) ||
++            !rms_rope_cast_ok(rope, nullptr, ggml_graph_node(g, first + 4))) {
++            return 0;
++        }
++        return mul->ne[2] == 1 && reshape->ne[3] == 1 && reshape->ne[0] % 2 == 0 &&
++                       reshape->ne[0] * reshape->ne[1] == mul->ne[0] && mul->ne[0] >= 1024 &&
++                       reshape->src[0]->ne[1] == reshape->ne[2]
++                   ? 5
++                   : 0;
++    }
++
 +    // nodes: RMS_NORM, MUL, RoPE, [SCALE], CPY to F16
 +    int rms_rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
 +        auto* g = const_cast<ggml_cgraph*>(graph);
@@ -3187,6 +3233,52 @@ index 0000000..e76cf58
 +            return 4;
 +        }
 +        return first + 4 < n && rms_rope_cast_ok(rope, node(first + 3), node(first + 4)) ? 5 : 0;
++    }
++
++    ggml_status row_rms_rope_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int count, void*,
++                                     void*) {
++        auto query  = sycl_queue_query(ggml_backend_get_device(context->backend));
++        auto* queue = query && count == 5 ? static_cast<sycl::queue*>(query(context->backend)) : nullptr;
++        auto launch = row_rms_rope_query(ggml_backend_get_device(context->backend));
++        if (!queue || !launch) {
++            return GGML_STATUS_FAILED;
++        }
++        const auto* x          = nodes[0]->src[0];
++        const auto* w          = nodes[1]->src[1];
++        const auto* shape      = nodes[2];
++        const auto* pe         = nodes[3]->src[1];
++        auto*       final_node = nodes[4];
++        const bool  alias      = overlaps(final_node, x) || overlaps(final_node, w) || overlaps(final_node, pe);
++        if (alias && !context->workspace) {
++            return GGML_STATUS_FAILED;
++        }
++        auto* o = static_cast<sycl::half*>(alias ? ggml_backend_buffer_get_base(context->workspace) : final_node->data);
++        int32_t interleaved = 1;
++        std::memcpy(&interleaved, ggml_ext_op_attributes(nodes[3]), sizeof(interleaved));
++        RowRmsRope args;
++        args.x           = static_cast<const float*>(x->data);
++        args.w           = static_cast<const float*>(w->data);
++        args.pe          = static_cast<const float*>(pe->data);
++        args.out         = o;
++        args.tokens      = shape->ne[2];
++        args.heads       = (int32_t) shape->ne[1];
++        args.half_dim    = (int32_t) (shape->ne[0] / 2);
++        args.rot_half    = (int32_t) pe->ne[2];
++        args.interleaved = interleaved;
++        std::memcpy(&args.eps, nodes[0]->op_params, sizeof(float));
++        for (int i = 0; i < 4; ++i) {
++            args.pe_stride[i] = pe->nb[i] / sizeof(float);
++        }
++        try {
++            launch(queue, &args);
++            if (alias) {
++                queue->memcpy(final_node->data, o, ggml_nbytes(final_node));
++            }
++        } catch (const sycl::exception& e) {
++            LOG_ERROR("sd.row_rms_rope.sycl: %s", e.what());
++            return GGML_STATUS_FAILED;
++        }
++        return GGML_STATUS_SUCCESS;
 +    }
 +
 +    struct RmsPart {
@@ -3366,12 +3458,18 @@ index 0000000..e76cf58
 +        fused.execute              = rms_rope_execute;
 +        GGML_ASSERT(ggml_ext_register_kernel(device, &fused));
 +        LOG_INFO("sd.rms_rope.sycl: registered for %s", ggml_backend_dev_name(device));
++        if (row_rms_rope_query(device)) {
++            fused.name    = "sd.row_rms_rope.sycl.v1";
++            fused.match   = row_rms_rope_match;
++            fused.execute = row_rms_rope_execute;
++            GGML_ASSERT(ggml_ext_register_kernel(device, &fused));
++        }
 +    }
 +}
 +
 +#endif
 diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
-index f586207..544c47e 100644
+index f586207..c5d72f0 100644
 --- a/src/dgl/bindings/registration.cpp
 +++ b/src/dgl/bindings/registration.cpp
 @@ -1,5 +1,6 @@
@@ -3400,7 +3498,7 @@ index f586207..544c47e 100644
               optional("trim_audio", Kind::Boolean, false), choice("codec", {"auto", "mjpeg", "rgb", "vp9"}, "auto"),
               integer("quality", 1, 100, 90), choice("audio_format", {"f32", "pcm16"}, "pcm16"), optional("metadata", Kind::String)},
              media_signature(), execute_encode_video);
-@@ -438,6 +442,32 @@ namespace sd::dgl {
+@@ -438,19 +442,45 @@ namespace sd::dgl {
          return model_loader(module, std::move(args), {ObjectKind<T>::value}, load);
      }
  
@@ -3433,6 +3531,21 @@ index f586207..544c47e 100644
      static void register_lora_operations(Registry& registry) {
          registry["load_lora"]  = make_resource_operation({model_path("path")}, {Kind::Lora}, load_lora);
          registry["load_loras"] = make_resource_operation({list_argument("paths", Kind::String)}, {{Kind::List, Kind::Lora}}, load_loras);
+         OutputSignature output{Kind::Model};
+         output.same_type_as    = "model";
+-        auto mode              = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
++        auto mode              = choice("mode", {"auto", "merge", "forward", "joined", "immediately", "at_runtime"});
+         mode.required          = false;
+         registry["apply_lora"] = make_operation(
+             {required("model", Kind::Model), required("lora", Kind::Lora), optional("weight", Kind::Number, 1.0), std::move(mode)},
+             std::move(output), apply_lora);
+         OutputSignature list_output{Kind::Model};
+         list_output.same_type_as = "model";
+-        auto list_mode           = choice("mode", {"auto", "merge", "forward", "immediately", "at_runtime"});
++        auto list_mode           = choice("mode", {"auto", "merge", "forward", "joined", "immediately", "at_runtime"});
+         list_mode.required       = false;
+         registry["apply_loras"]  = make_operation(
+             {required("model", Kind::Model), list_argument("loras", Kind::Lora), list_argument("weights", Kind::Number), std::move(list_mode),
 @@ -465,6 +495,8 @@ namespace sd::dgl {
          const auto family      = choice("family", std::move(family_ids), "auto");
          const auto family_from = model_path("family_from", false);
@@ -4731,7 +4844,7 @@ index 779701a..54130a2 100644
  
      template <class T, class Params>
 diff --git a/src/dgl/context.cpp b/src/dgl/context.cpp
-index 062838a..83251da 100644
+index 062838a..adf76d3 100644
 --- a/src/dgl/context.cpp
 +++ b/src/dgl/context.cpp
 @@ -7,6 +7,8 @@
@@ -4896,6 +5009,20 @@ index 062838a..83251da 100644
          nlohmann::json key            = {{"operation", name}};
          if (operation.backend_module) {
              const auto mode = linear_type_.get(*operation.backend_module);
+@@ -280,8 +418,12 @@ namespace sd::dgl {
+             return bind_model_variant(base, std::move(value));
+         };
+         const auto last_use = ++resource_epoch;
+-        if (auto value = find_resource(identity, source.revision, lora_revision, last_use))
++        if (auto value = find_resource(identity, source.revision, lora_revision, last_use)) {
++            // ArQ: "joined" is not in the key, so that a switch between the two keeps the weights that are loaded. The last one asked for counts
++            model_from_value(*value).arq_set_loras(loras);
++            value->loras = std::move(loras);
+             return inherit_placement(std::move(*value));
++        }
+         auto value         = build_model_variant(*this, base, loras);
+         value.model_source = base.model_source;
+         value.loras        = std::move(loras);
 diff --git a/src/dgl/dgl.cpp b/src/dgl/dgl.cpp
 index 8eab443..98d2a67 100644
 --- a/src/dgl/dgl.cpp
@@ -5026,10 +5153,22 @@ index e576556..93cfaf8 100644
      }
  
 diff --git a/src/dgl/models/lora.cpp b/src/dgl/models/lora.cpp
-index 437700e..b347571 100644
+index 437700e..155f443 100644
 --- a/src/dgl/models/lora.cpp
 +++ b/src/dgl/models/lora.cpp
-@@ -142,13 +142,25 @@ namespace sd::dgl::models {
+@@ -83,6 +83,11 @@ namespace sd::dgl::models {
+         ready_ = false;
+     }
+ 
++    void LoraExecution::arq_set_joined(bool joined) {
++        if (adapter_)
++            adapter_->arq_joined = joined;
++    }
++
+     bool LoraExecution::prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights) {
+         if (ready_)
+             return true;
+@@ -142,13 +147,27 @@ namespace sd::dgl::models {
              matched.push_back(spec);
              models.push_back(std::move(model));
          }
@@ -5055,6 +5194,8 @@ index 437700e..b347571 100644
 -            LOG_INFO("LoRA apply mode: %s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD));
 +            LOG_INFO("LoRA apply mode: %s%s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD),
 +                     packed_apart ? " (forward for the weights held smaller)" : "");
++        if (adapter_)
++            adapter_->arq_joined = config.arq_joined;
          module_ = module;
          models_ = std::move(models);
          ready_  = true;
@@ -5455,10 +5596,10 @@ index 3b86032..582d454 100644
      inline constexpr const char* schedulers[] = {
 diff --git a/examples/server/arq_wan_workflow.hpp b/examples/server/arq_wan_workflow.hpp
 new file mode 100644
-index 0000000..1bae599
+index 0000000..508b1bd
 --- /dev/null
 +++ b/examples/server/arq_wan_workflow.hpp
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,824 @@
 +// ArQ: turn a ComfyUI workflow (API format) that makes a video with Wan 2.2 into a DGL program.
 +//
 +// The part of arq_workflow.hpp for videos (it is included at its end and shares its graph reader). It knows the shapes of
@@ -5800,6 +5941,45 @@ index 0000000..1bae599
 +            return {sigmas.begin() + p.from, sigmas.begin() + p.to + 1};
 +        }
 +
++        // Fast mode: the steps that take the output of the last computed one instead of running the model (the change of the
++        // output from step to step has no direction worth following: extending it is worse than keeping it). The first 30%
++        // of the steps (35% with a pair of models) decide the scene and the motion and are all computed, and so are the last
++        // step and the first one of each model. In between two steps are left out after each computed one. With fewer steps
++        // each of them moves the video too far to be left out. Videos.Skipped of ArQ UI counts the same.
++        constexpr long long FAST_VIDEO_MIN_STEPS = 16;
++        constexpr long long FAST_VIDEO_ROW       = 2;
++
++        inline std::set<long long> fast_skips(const std::vector<Pass>& passes) {
++            std::set<long long> out;
++            const long long steps = passes.back().steps, first = passes.size() > 1 ? 35 : 30;  // %
++            if (steps < FAST_VIDEO_MIN_STEPS)
++                return out;
++            for (const auto& pass : passes) {
++                long long skipped = FAST_VIDEO_ROW;  // the first step of a model is computed
++                for (long long k = pass.from; k < pass.to; ++k) {
++                    if (100 * k >= first * steps && k + 1 < steps && skipped < FAST_VIDEO_ROW) {
++                        out.insert(k);
++                        ++skipped;
++                    } else {
++                        skipped = 0;
++                    }
++                }
++            }
++            return out;
++        }
++
++        // The step cache of a pass as the last argument of sample(), or "" when it computes every step.
++        inline std::string fast_cache(const Pass& pass, const std::set<long long>& skips) {
++            std::string mask;
++            bool any = false;
++            for (long long k = pass.from; k < pass.to; ++k) {
++                mask += std::string(mask.empty() ? "" : ",") + (skips.count(k) ? "0" : "1");
++                any = any || skips.count(k);
++            }
++            return !any ? "" : ",\n                    cache = cache(mode = \"taylorseer\", max_warmup_steps = 0, taylorseer_n_derivatives = 0,\n"
++                               "                                  taylorseer_skip_interval = 3, scm_mask = " + quote(mask) + ")";
++        }
++
 +        // "" for the model this pass needs; `width` is the width of its layers.
 +        inline std::string check_wan(const Header& h, const Plan& p, long long& width) {
 +            const std::vector<std::string> prefixes = {"", "model.diffusion_model.", "diffusion_model."};
@@ -5899,7 +6079,7 @@ index 0000000..1bae599
 +                for (size_t k = 0; k < pass.loras.size(); ++k) {
 +                    const auto next = k + 1 == pass.loras.size() ? name : name + "_" + std::to_string(k + 1);
 +                    out += "    " + next + " = apply_lora(" + current + ", load_lora(" + quote(pass.loras[k].path) + "),\n" +
-+                           "                    weight = " + py_float(pass.loras[k].weight) + ", mode = \"forward\")\n";
++                           "                    weight = " + py_float(pass.loras[k].weight) + ", mode = \"" + (p.options.fast ? "joined" : "forward") + "\")\n";
 +                    current = next;
 +                }
 +            }
@@ -5933,6 +6113,7 @@ index 0000000..1bae599
 +                out += "    negative_cond = encode_prompt(text, negative, width = " + w + ", height = " + h + ")\n";
 +            const std::string concat = p.image && p.two_models ? ", concat = concat" : "";
 +            const std::string masked = p.image && !p.two_models ? ",\n                    base = base, denoise_mask = mask, mask_input = true" : "";
++            const auto skips = p.options.fast ? fast_skips(p.passes) : std::set<long long>();
 +            std::string latent;
 +            for (size_t i = 0; i < p.passes.size(); ++i) {
 +                const auto& pass       = p.passes[i];
@@ -5947,7 +6128,7 @@ index 0000000..1bae599
 +                    latent = "start";
 +                }
 +                const auto next = i + 1 == p.passes.size() ? std::string("latent") : name + "_latent";
-+                out += "    " + next + " = sample(" + latent + ", " + sigmas + ", predict = " + predict + ", rng = rng, method = " + quote(pass.method) + ", eta = 0.0" + masked + ")\n";
++                out += "    " + next + " = sample(" + latent + ", " + sigmas + ", predict = " + predict + ", rng = rng, method = " + quote(pass.method) + ", eta = 0.0" + masked + fast_cache(pass, skips) + ")\n";
 +                latent = next;
 +            }
 +            const bool whole     = std::floor(p.fps) == p.fps;
@@ -6115,9 +6296,7 @@ index 0000000..1bae599
 +                }
 +            }
 +
-+            // what a video cannot do yet
-+            if (options.fast)
-+                throw request("options: fast is for images; leave it out for a video");
++            // what a video cannot do
 +            if (options.precision != "16bit")
 +                throw request("options: precision is for images; a video uses the weights as they are in their files (16bit)");
 +            if (options.multi_gpu != "none")
@@ -6226,6 +6405,8 @@ index 0000000..1bae599
 +                {"size", {s.width, s.height}},
 +                {"frames", s.frames},
 +                {"fps", p.fps},
++                {"fast", options.fast},
++                {"skipped_steps", options.fast ? fast_skips(p.passes).size() : 0},
 +                {"precision", options.precision},
 +                {"model", first.path},
 +                {"models", models},
@@ -6637,20 +6818,85 @@ index edf86eb..a876eaf 100644
          const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
          ggml_tensor* w    = params["weight"];
 diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
-index 185e1af..4b314e4 100644
+index 185e1af..462009e 100644
 --- a/src/model/diffusion/wan.hpp
 +++ b/src/model/diffusion/wan.hpp
-@@ -1048,6 +1048,14 @@ namespace WAN {
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_DIFFUSION_WAN_HPP__
+ 
+ #include <algorithm>
++#include <array>
+ #include <cinttypes>
+ #include <map>
+ #include <memory>
+@@ -360,7 +361,9 @@ namespace WAN {
+ 
+             auto modulation = params["modulation"];
+             e               = ggml_add(ctx->ggml_ctx, e, modulation);  // [N, 6, dim] or [N, T, 6, dim]
+-            auto es         = ggml_ext_chunk(ctx, e, 6, 1);            // ([N, 1, dim], ...) or [N, T, 1, dim]
++            // ArQ: views without copies, so that nothing lies between the nodes that arq-fused.cpp runs as one kernel
++            const bool cont = !sd_backend_is(ctx->backend, "SYCL");
++            auto es         = ggml_ext_chunk(ctx, e, 6, 1, cont);  // ([N, 1, dim], ...) or [N, T, 1, dim]
+ 
+             auto norm1      = std::dynamic_pointer_cast<LayerNorm>(blocks["norm1"]);
+             auto self_attn  = std::dynamic_pointer_cast<WanSelfAttention>(blocks["self_attn"]);
+@@ -879,6 +882,51 @@ namespace WAN {
+         }
+     };
+ 
++    // ArQ: marks the nodes for the video paths of arq-fused.cpp (SYCL) in the last op parameter, which these ops do not use.
++    // A sum that only linear layers read (by itself or through one reshape) gets the number of those readers as well: the
++    // backend sees the graph in pieces, and leaves out the F32 values when it knows all the readers.
++    static void mark_video_nodes(ggml_cgraph* gf, bool joined) {
++        constexpr int last = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
++        std::map<const ggml_tensor*, std::array<int, 3>> readers;  // of each tensor: all, linear layers, those of them with an F32 weight
++        std::map<const ggml_tensor*, const ggml_tensor*> reshaped;
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; ++i) {
++            ggml_tensor* node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_NORM || node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_MUL) {
++                node->op_params[last] = node->op == GGML_OP_MUL_MAT && joined ? 0x56517243 : 0x56517241;
++            }
++            for (int k = 0; k < GGML_MAX_SRC; ++k) {
++                if (node->src[k] != nullptr) {
++                    auto& r = readers[node->src[k]];
++                    r[0]++;
++                    r[1] += node->op == GGML_OP_MUL_MAT && k == 1;
++                    r[2] += node->op == GGML_OP_MUL_MAT && k == 1 && node->src[0]->type == GGML_TYPE_F32;
++                }
++            }
++            if (node->op == GGML_OP_RESHAPE) {
++                reshaped[node->src[0]] = node;
++            }
++        }
++        for (int i = 0; i < n_nodes; ++i) {
++            ggml_tensor* node = ggml_graph_node(gf, i);
++            if (node->op != GGML_OP_ADD) {
++                continue;
++            }
++            auto r        = readers[node];
++            auto reshape_ = reshaped.find(node);
++            if (r[0] == 1 && reshape_ != reshaped.end()) {
++                r = readers[reshape_->second];
++            }
++            // a LoRA's F32 weight reads the F32 values, unless it is joined to the weight beside it
++            const int exact = joined ? 0 : r[2];
++            if (r[0] > exact && r[0] == r[1]) {
++                node->op_params[last]     = 0x56517242;
++                node->op_params[last - 1] = r[0] - exact;
++                node->op_params[last - 2] = exact;
++            }
++        }
++    }
++
+     struct WanRunner : public DiffusionModelRunner {
+         sd::PECache pe_cache_;
+ 
+@@ -1048,6 +1096,8 @@ namespace WAN {
  
              ggml_build_forward_expand(gf, out);
  
-+            // ArQ: marks the nodes for the video paths of arq-fused.cpp (SYCL). The last op parameter of these ops is unused.
-+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-+                ggml_tensor* node = ggml_graph_node(gf, i);
-+                if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_NORM) {
-+                    node->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0x56517241;
-+                }
-+            }
++            mark_video_nodes(gf, weight_adapter != nullptr && weight_adapter->arq_joined);
 +
              return gf;
          }
@@ -6815,3 +7061,125 @@ index 6b7021d..7aea1e9 100644
          case EULER_CFG_PP_SAMPLE_METHOD:
              return sample_euler_cfg_pp(model, std::move(x), sigmas);
          case EULER_A_CFG_PP_SAMPLE_METHOD:
+diff --git a/src/dgl/bindings/lora.cpp b/src/dgl/bindings/lora.cpp
+index 5065536..f1f7b50 100644
+--- a/src/dgl/bindings/lora.cpp
++++ b/src/dgl/bindings/lora.cpp
+@@ -30,8 +30,11 @@ namespace sd::dgl {
+     static std::shared_ptr<models::LoraConfig> lora_config(const Value& model, const Values& args) {
+         auto config = model.loras ? std::make_shared<models::LoraConfig>(*model.loras)
+                                   : std::make_shared<models::LoraConfig>();
+-        if (args.count("mode"))
+-            config->mode = str_to_lora_apply_mode(get_string(args, "mode").c_str());
++        if (args.count("mode")) {
++            const auto mode    = get_string(args, "mode");
++            config->arq_joined = mode == "joined";
++            config->mode       = config->arq_joined ? LORA_APPLY_FORWARD : str_to_lora_apply_mode(mode.c_str());
++        }
+         return config;
+     }
+ 
+diff --git a/src/dgl/models/lora.h b/src/dgl/models/lora.h
+index d21d14e..ce555b8 100644
+--- a/src/dgl/models/lora.h
++++ b/src/dgl/models/lora.h
+@@ -28,6 +28,7 @@ namespace sd::dgl::models {
+     struct LoraConfig {
+         std::vector<LoraBinding> bindings;
+         lora_apply_mode_t mode = LORA_APPLY_AUTO;
++        bool arq_joined        = false;  // ArQ: forward, multiplied together with the weight where a kernel can
+     };
+ 
+     lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module, bool row_split = false);
+@@ -43,6 +44,7 @@ namespace sd::dgl::models {
+         void reset();
+         bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
+         const std::shared_ptr<WeightAdapter>& adapter() const { return adapter_; }
++        void arq_set_joined(bool joined);
+     };
+ 
+ }  // namespace sd::dgl::models
+diff --git a/src/dgl/models/model_base.h b/src/dgl/models/model_base.h
+index 6f0bc04..805d370 100644
+--- a/src/dgl/models/model_base.h
++++ b/src/dgl/models/model_base.h
+@@ -100,6 +100,11 @@ namespace sd::dgl::models {
+         bool place_params(const std::string& name, ggml_backend_t backend, bool disk);
+         void set_shared_weights(std::string key) { model_weights->set_shared_weights(std::move(key)); }
+         bool init_variant(const Model& base, std::shared_ptr<const LoraConfig> loras);
++        // ArQ: the same LoRAs, asked for with the other of mode = "forward" and "joined"
++        void arq_set_loras(std::shared_ptr<const LoraConfig> loras) {
++            loras_ = std::move(loras);
++            lora_execution_.arq_set_joined(loras_->arq_joined);
++        }
+         ModelLoader::Dependencies dependencies() const;
+     };
+ 
+diff --git a/src/runtime/cache_dit.hpp b/src/runtime/cache_dit.hpp
+index f0029be..3f21300 100644
+--- a/src/runtime/cache_dit.hpp
++++ b/src/runtime/cache_dit.hpp
+@@ -693,6 +693,12 @@ struct CacheDitConditionState {
+     void set_sigmas(const std::vector<float>& sigmas) {
+         if (!initialized || sigmas.size() < 2)
+             return;
++        // ArQ: a mask names the steps by itself, from the first to the last
++        if (!config.steps_computation_mask.empty()) {
++            start_sigma = std::numeric_limits<float>::max();
++            end_sigma   = -1.f;
++            return;
++        }
+         const size_t n_steps = sigmas.size() - 1;
+         start_sigma          = sigmas[std::min(n_steps - 1, size_t(.15f * n_steps))];
+         end_sigma            = sigmas[std::min(n_steps - 1, size_t(.95f * n_steps))];
+diff --git a/src/weights/residency_prefetch_policy.cpp b/src/weights/residency_prefetch_policy.cpp
+index 34e0e24..98521b0 100644
+--- a/src/weights/residency_prefetch_policy.cpp
++++ b/src/weights/residency_prefetch_policy.cpp
+@@ -172,6 +172,34 @@ namespace sd::weights {
+         return false;
+     }
+ 
++    // ArQ: a batch reads from a single file. A segment that also applies a LoRA lists those small
++    // weights first, and they would take the batch from the block's own weights, which then get
++    // read in the foreground while the device idles. Give the batch to the file with the most bytes.
++    static void put_largest_file_first(std::vector<PrefetchCandidate>& candidates) {
++        const auto group = [](const PrefetchCandidate& item) {
++            return std::make_pair(static_cast<const void*>(item.entry.state->resource), item.entry.state->source_file);
++        };
++        using Group = decltype(group(candidates.front()));
++        std::vector<std::pair<Group, size_t>> files;
++        for (const auto& item : candidates) {
++            if (item.entry.source != PrefetchSource::File)
++                continue;
++            const auto key = group(item);
++            auto it = std::find_if(files.begin(), files.end(), [&](const auto& file) { return file.first == key; });
++            if (it == files.end())
++                it = files.insert(files.end(), {key, 0});
++            it->second += item.host_bytes;
++        }
++        if (files.size() < 2)
++            return;
++        const auto largest = std::max_element(files.begin(), files.end(), [](const auto& a, const auto& b) {
++                                 return a.second < b.second;
++                             })->first;
++        std::stable_partition(candidates.begin(), candidates.end(), [&](const auto& item) {
++            return item.entry.source != PrefetchSource::File || group(item) == largest;
++        });
++    }
++
+     PrefetchPlan Residency::plan_prefetch(
+         const std::vector<ggml_tensor*>& tensors, bool files_only) const {
+         // Distant segments only need file reads. Avoid displacing the current segment's
+@@ -187,9 +215,10 @@ namespace sd::weights {
+         std::vector<TensorState*> states;
+         if (!resolve(tensors, states))
+             return {};
+-        const auto candidates = prefetch_candidates(states, files_only, false);
++        auto candidates = prefetch_candidates(states, files_only, false);
+         if (candidates.empty())
+             return {};
++        put_largest_file_first(candidates);
+         const auto compute_backend = candidates.front().entry.state->compute_backend;
+         // Sampling host memory costs more than the rest of a plan whose weights are all resident.
+         size_t file_budget = 0;

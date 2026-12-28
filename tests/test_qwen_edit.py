@@ -98,7 +98,8 @@ def test_fast_mode_strength_follows_the_steps():
     assert [qwen_edit.fast_cache(n, eta) for n in (1, 4, 5) for eta in (0.0, 0.5)] == [""] * 6
     assert all("skip_interval = 1)" in qwen_edit.fast_cache(n, 0.0) for n in (6, 15))
     assert all("skip_interval = 2)" in qwen_edit.fast_cache(n, 0.0) for n in (16, 25, 50))
-    assert all("window_size = 2," in qwen_edit.fast_cache(n, 0.5) for n in (6, 15, 16, 50))
+    assert all("window_size = 3," in qwen_edit.fast_cache(n, 0.5) for n in (6, 7, 8))
+    assert all("window_size = 2," in qwen_edit.fast_cache(n, 0.5) for n in (9, 15, 16, 50))
     # 2.1 with its own sigmas: the length of the list counts, not steps
     turbo = qwen_edit.Edit21Params(sigmas=list(qwen_edit.TURBO21_SIGMAS), fast=True)
     assert "skip_interval = 1)" in _cache(qwen_edit.render_script_21(turbo))

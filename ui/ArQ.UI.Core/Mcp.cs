@@ -119,6 +119,7 @@ public sealed class McpHandler(IArqBackend backend)
                     ["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of videos (each with the next seed). Default 1." },
                     ["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first video. Leave out for a random one." },
                     ["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 2, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out for the model's own (4 or 20)." },
+                    ["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the video differs a little from the normal one with the same seed (with 20 steps some are estimated from the ones before; with 4 steps none are, only the arithmetic is rounded otherwise). false: the normal video. Leave out to use ArQ UI's setting." },
                 },
             },
         },

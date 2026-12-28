@@ -25,6 +25,8 @@ sealed class VideoTab : TableLayoutPanel
     readonly ComboBox shape = List("videoShape", 110);
     readonly Label shapeCaption = Caption();
     readonly Label outcome = new() { Name = "videoOutcome", AutoSize = true, Anchor = AnchorStyles.Left, UseMnemonic = false };
+    readonly CheckBox fast = new() { Name = "videoFast", AutoSize = true, Anchor = AnchorStyles.Left };
+    readonly ToolTip tips = new() { AutoPopDelay = 30000 };
     readonly Label missing = new() { Name = "videoMissing", AutoSize = true, ForeColor = Color.DarkOrange, Visible = false, UseMnemonic = false };
     readonly CheckBox more = new() { Name = "videoDetails", AutoSize = true, Appearance = Appearance.Button, FlatStyle = FlatStyle.System };
     readonly TextBox negative = new() { Name = "videoNegative", Multiline = true, Anchor = AnchorStyles.Left | AnchorStyles.Right, ScrollBars = ScrollBars.Vertical };
@@ -64,6 +66,7 @@ sealed class VideoTab : TableLayoutPanel
         AddRow("model", Row(way)); // straight in the table, the list stays cut at the width of its first layout above 100%
         AddRow("videoSeconds", Row(seconds, Bind(Caption(), "size"), size, shapeCaption, shape));
         AddRow("videoTime", outcome);
+        AddRow(null, Bind(fast, "videoFast"));
         AddRow(null, missing);
         AddRow("prompt", prompt);
         AddRow(null, Bind(more, "videoDetails"));
@@ -105,6 +108,13 @@ sealed class VideoTab : TableLayoutPanel
                 ShowOutcome();
                 Changed?.Invoke();
             };
+        fast.CheckedChanged += (_, _) =>
+        {
+            if (filling)
+                return;
+            ShowOutcome();
+            Changed?.Invoke();
+        };
         count.ValueChanged += (_, _) => ShowOutcome();
         ShowDetails();
     }
@@ -164,6 +174,7 @@ sealed class VideoTab : TableLayoutPanel
         Choose(shape, Videos.ParseShape(v.Shape) ?? VideoShape.Wide);
         count.Value = Math.Clamp(v.Count, 1, 100);
         seed.Text = v.Seed;
+        fast.Checked = v.Fast;
         more.Checked = v.Details;
         pace = v.Pace;
         if (v.SourceImage.Length > 0 && File.Exists(v.SourceImage))
@@ -183,6 +194,7 @@ sealed class VideoTab : TableLayoutPanel
         v.Shape = Videos.Key(Chosen<VideoShape>(shape));
         v.Count = (int)count.Value;
         v.Seed = seed.Text.Trim();
+        v.Fast = fast.Checked;
         v.Details = more.Checked;
     }
 
@@ -207,6 +219,7 @@ sealed class VideoTab : TableLayoutPanel
             c.Text = T(key);
         imagePath.PlaceholderText = T("videoImageNone");
         seed.PlaceholderText = T("seedRandom");
+        tips.SetToolTip(fast, T("videoFastTip"));
         foreach (var c in new[] { way, seconds, size, shape })
         {
             var (items, at) = (c.Items.Cast<object>().ToArray(), c.SelectedIndex);
@@ -252,8 +265,10 @@ sealed class VideoTab : TableLayoutPanel
         negative.PlaceholderText = T(negative.Enabled ? "videoNegativeOwn" : "videoNegativeUnused");
         var made = Output();
         var frames = Videos.Frames(w, Chosen<int>(seconds));
-        var time = VideoTime.Estimate(w, made, frames, Videos.Steps(w)) * pace * (int)count.Value;
+        var time = VideoTime.Estimate(w, made, frames, Videos.Steps(w), fast.Checked) * pace * (int)count.Value;
         outcome.Text = T("videoOutcome", MinutesText(time), made, Videos.Fps(w));
+        if (fast.Checked && Videos.Skipped(w, Videos.Steps(w)) == 0)
+            outcome.Text += Environment.NewLine + T("videoFastNoSkip");
         var lacks = scan.Video.Needs(w, imageBytes != null).Where(f => f.Found == null).ToList();
         missing.Text = lacks.Count == 0 ? "" : T("videoMissing", string.Join(Environment.NewLine, lacks.Select(f => $"{ModelScanner.FolderFor(scan.Layout, f.Kind)}: {f.ExampleFile}")));
         missing.Visible = lacks.Count > 0;
@@ -325,6 +340,6 @@ sealed class VideoTab : TableLayoutPanel
         var words = prompt.Box.Text.Trim();
         if (words.Length == 0)
             words = imageBytes != null ? Videos.ImagePrompt : throw new UserError(T("videoErrNoPrompt"));
-        return Videos.Request(set, words, negative.Text.Trim(), Output(), Chosen<int>(seconds), imageBytes, imagePath.Text, parseSeed(seed), (int)count.Value);
+        return Videos.Request(set, words, negative.Text.Trim(), Output(), Chosen<int>(seconds), imageBytes, imagePath.Text, parseSeed(seed), (int)count.Value, fast: fast.Checked);
     }
 }

@@ -184,7 +184,45 @@ def test_the_options_of_the_client_are_accepted(exe, models):
     assert res["warnings"] == []
 
 
-@pytest.mark.parametrize("options", [{"fast": True}, {"precision": "8bit"}, {"auto_8bit": True}])
+def skipped(source: str) -> list[list[int]]:
+    """The steps each sample() leaves out."""
+    return [[k for k, v in enumerate(m.split(",")) if v == "0"] for m in re.findall(r'scm_mask = "([01,]+)"', source)]
+
+
+# ArQ.UI.Tests has the same numbers for Videos.Skipped, which the estimate of the time uses
+@pytest.mark.parametrize("name, steps, skips", [
+    ("5b_t2v", 12, []),
+    ("5b_t2v", 20, [[6, 7, 9, 10, 12, 13, 15, 16, 18]]),
+    ("5b_i2v", 30, [[9, 10, 12, 13, 15, 16, 18, 19, 21, 22, 24, 25, 27, 28]]),
+    ("14b_t2v", 20, [[7, 8], [1, 2, 4, 5, 7, 8]]),  # the second model counts its own steps
+])
+def test_fast_mode_leaves_out_steps_in_the_middle(exe, models, name, steps, skips):
+    wf = official(name)
+    plain = build(exe, models, wf, values={"steps": steps})
+    fast = build(exe, models, wf, values={"steps": steps}, options={"fast": True})
+    assert fast["ok"], fast.get("error")
+    assert skipped(fast["source"]) == skips
+    assert (fast["values"]["fast"], fast["values"]["skipped_steps"]) == (True, sum(map(len, skips)))
+    assert check_dgl.check(fast["source"]) == []
+    # nothing else changes, and what is loaded stays the same
+    assert re.sub(r",\n +cache = cache\(.*?\)\)", ")", fast["source"], flags=re.S) == plain["source"]
+    assert fast["preload"] == plain["preload"]
+    off = build(exe, models, wf, values={"steps": steps}, options={"fast": False})
+    assert off["source"] == plain["source"] and "cache(" not in plain["source"]
+
+
+@pytest.mark.parametrize("name", ["14b_t2v_4steps", "14b_i2v_4steps"])
+def test_fast_mode_computes_all_of_4_steps(exe, models, name):
+    """Only the LoRA is computed in another way."""
+    plain = build(exe, models, official(name))
+    fast = build(exe, models, official(name), options={"fast": True})
+    assert fast["values"]["skipped_steps"] == 0
+    assert plain["source"].count('mode = "forward"') == 2
+    assert fast["source"] == plain["source"].replace('mode = "forward"', 'mode = "joined"')
+    assert check_dgl.check(fast["source"]) == []
+
+
+@pytest.mark.parametrize("options", [{"precision": "8bit"}, {"auto_8bit": True}])
 def test_image_options_are_refused(exe, models, options):
     res = build(exe, models, official("5b_t2v"), options=options)
     assert not res["ok"] and "options" in res["error"]

@@ -1745,7 +1745,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
             // the steps of the two models of a pair are counted on; the other stages say only what they do
             if (job.Unit == "steps" && job.Total > 0)
                 g = g with { Job = job with { Completed = VideoTime.StepsDone(v.Way, r.Steps, job.Pass, job.Completed ?? 0), Total = r.Steps } };
-            var about = VideoTime.Estimate(v.Way, new ImageSize(r.Width, r.Height), v.Frames, r.Steps) * s.Video.Pace;
+            var about = VideoTime.Estimate(v.Way, new ImageSize(r.Width, r.Height), v.Frames, r.Steps, r.Fast) * s.Video.Pace;
             if (!g.Waiting)
                 prefix += T("videoClock", Clock(elapsed), Clock(about)) + " · ";
         }
@@ -1776,7 +1776,7 @@ public sealed class MainForm : Form, IArqBackend, IUpdateHost
     {
         if (img.Video is { } v)
         {
-            s.Video.Pace = VideoTime.Learn(s.Video.Pace, VideoTime.Estimate(v.Way, new ImageSize(img.Width, img.Height), v.Frames, img.Steps), img.Elapsed);
+            s.Video.Pace = VideoTime.Learn(s.Video.Pace, VideoTime.Estimate(v.Way, new ImageSize(img.Width, img.Height), v.Frames, img.Steps, img.Fast), img.Elapsed);
             videoTab.SetPace(s.Video.Pace);
             SaveSettings();
         }

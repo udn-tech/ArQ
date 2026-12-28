@@ -247,7 +247,7 @@ public static class ApiRequests
         return (bytes, upright ?? throw new ApiException("image must be a PNG, JPEG, WebP or BMP"));
     }
 
-    static readonly string[] VideoFields = ["mode", "prompt", "negative_prompt", "image", "model", "aspect", "size", "seconds", "steps", "count", "seed"];
+    static readonly string[] VideoFields = ["mode", "prompt", "negative_prompt", "image", "model", "aspect", "size", "seconds", "steps", "count", "seed", "fast"];
 
     /// <summary>A video: with an image it starts from it, without one it is made from the prompt alone. What is left out is
     /// what the video tab has.</summary>
@@ -291,7 +291,7 @@ public static class ApiRequests
         if (seed is < 0)
             throw new ApiException("seed must be 0 or more");
         var size = image == null ? Videos.Size(way, level, shape) : Videos.SizeFor(way, level, image);
-        return Videos.Request(files, prompt, negative, size, seconds, source, "", seed, count, steps);
+        return Videos.Request(files, prompt, negative, size, seconds, source, "", seed, count, steps, Bool(o, "fast") ?? set.Fast);
     }
 
     /// <summary>precision, or auto_8bit, the name of v1.7.0 (true: auto, false: 16bit). Null when the request has neither.</summary>
@@ -374,6 +374,7 @@ public static class ApiRequests
             ["default_size"] = set.Size,
             ["default_aspect"] = set.Shape,
             ["default_seconds"] = set.Seconds,
+            ["default_fast"] = set.Fast,
         };
     }
 
@@ -383,7 +384,7 @@ public static class ApiRequests
         ["videos"] = new JsonArray(videos.Select(v => (JsonNode)new JsonObject
         {
             ["file"] = v.Path, ["seed"] = v.Seed, ["width"] = v.Width, ["height"] = v.Height, ["steps"] = v.Steps,
-            ["frames"] = v.Video?.Frames, ["fps"] = v.Video?.Fps, ["model"] = v.Video == null ? null : Videos.Key(v.Video.Way),
+            ["frames"] = v.Video?.Frames, ["fps"] = v.Video?.Fps, ["model"] = v.Video == null ? null : Videos.Key(v.Video.Way), ["fast"] = v.Fast,
             ["mime_type"] = Path.GetExtension(v.Path) == ".avi" ? "video/x-msvideo" : "video/mp4",
             ["video_base64"] = Convert.ToBase64String(File.ReadAllBytes(v.Path)),
         }).ToArray()),
