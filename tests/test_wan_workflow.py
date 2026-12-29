@@ -153,15 +153,22 @@ def test_odd_sizes_and_lengths_are_rounded_with_a_warning(exe, models):
     assert len(res["warnings"]) == 2 and any("40 frames are cut to 37" in w for w in res["warnings"])
 
 
-@pytest.mark.parametrize("name, width, height, pieces", [
-    ("14b_t2v", 640, 640, None),  # decoded whole
-    ("5b_t2v", 640, 640, "enabled = false, "),  # only in time
-    ("5b_t2v", 1280, 704, "enabled = true, tile_size_w = 512, tile_size_h = 704, target_overlap = 0.2500, "),
-    ("5b_t2v", 704, 1280, "enabled = true, tile_size_w = 704, tile_size_h = 512, target_overlap = 0.2500, "),
-    ("14b_t2v", 1280, 720, "enabled = true, tile_size_w = 512, tile_size_h = 720, target_overlap = 0.2500, "),
+@pytest.mark.parametrize("name, width, height, pieces, fast_pieces", [
+    ("14b_t2v", 640, 640, None, None),  # decoded whole
+    ("5b_t2v", 640, 640, "enabled = false, ", "enabled = false, "),  # only in time
+    ("14b_t2v", 736, 560, "enabled = true, tile_size_w = 416, tile_size_h = 560, target_overlap = 0.2308, ", None),
+    ("5b_t2v", 1280, 704, "enabled = true, tile_size_w = 512, tile_size_h = 704, target_overlap = 0.2500, ",
+     "enabled = true, tile_size_w = 448, tile_size_h = 704, target_overlap = 0.0714, "),
+    ("5b_t2v", 704, 1280, "enabled = true, tile_size_w = 704, tile_size_h = 512, target_overlap = 0.2500, ",
+     "enabled = true, tile_size_w = 704, tile_size_h = 448, target_overlap = 0.0714, "),
+    ("14b_t2v", 1280, 720, "enabled = true, tile_size_w = 512, tile_size_h = 720, target_overlap = 0.2500, ",
+     "enabled = true, tile_size_w = 448, tile_size_h = 720, target_overlap = 0.0714, "),
 ])
-def test_the_vae_divides_only_the_longer_side(exe, models, name, width, height, pieces):
-    res = build(exe, models, official(name), values={"width": width, "height": height})
+@pytest.mark.parametrize("fast", [False, True])
+def test_the_vae_divides_only_the_longer_side(exe, models, name, width, height, pieces, fast_pieces, fast):
+    """In fast mode the pieces overlap less, and a slightly larger one is allowed."""
+    res = build(exe, models, official(name), values={"width": width, "height": height}, options={"fast": fast})
+    pieces = fast_pieces if fast else pieces
     assert res["ok"], res.get("error")
     call = re.sub(r"\s+", " ", re.search(r"frames = vae_decode\(.*?\)\n", res["source"], re.S)[0]).strip()
     tiling = "" if pieces is None else (
@@ -189,6 +196,23 @@ def skipped(source: str) -> list[list[int]]:
     return [[k for k, v in enumerate(m.split(",")) if v == "0"] for m in re.findall(r'scm_mask = "([01,]+)"', source)]
 
 
+def guidance(source: str, steps: int) -> list[list[float]]:
+    """The CFG of each step of each cfg() with a schedule, [] for one without."""
+    out = []
+    for m in re.finditer(r"= cfg\(.*?scale = [\d.]+(?:, schedule = \[([^\]]*)\])?\)", source):
+        out.append([float(v) for v in m[1].split(",")] if m[1] else [])
+        assert len(out[-1]) in (0, steps)
+    # a pass before the last steps keeps its one value
+    if any(out):
+        out = [row or [float(re.search(r"scale = ([\d.]+)", source)[1])] * steps for row in out]
+    return out
+
+
+def without_tiling(source: str) -> str:
+    """test_the_vae_divides_only_the_longer_side has the numbers of the pieces."""
+    return re.sub(r"tile_size_w = \d+, tile_size_h = \d+,\s+target_overlap = [\d.]+", "", source)
+
+
 # ArQ.UI.Tests has the same numbers for Videos.Skipped, which the estimate of the time uses
 @pytest.mark.parametrize("name, steps, skips", [
     ("5b_t2v", 12, []),
@@ -204,8 +228,20 @@ def test_fast_mode_leaves_out_steps_in_the_middle(exe, models, name, steps, skip
     assert skipped(fast["source"]) == skips
     assert (fast["values"]["fast"], fast["values"]["skipped_steps"]) == (True, sum(map(len, skips)))
     assert check_dgl.check(fast["source"]) == []
+    # the last computed steps (14B: 3, 5B: 2) use the prompt alone; once at CFG 1, it stays there
+    cfg = [float(v) for v in re.findall(r"scale = ([\d.]+)", plain["source"])]
+    guided = guidance(fast["source"], steps // len(cfg))
+    if skips:
+        flat = [v for row in guided for v in row]
+        left_out = {k + i * len(guided[i]) for i, row in enumerate(skips) for k in row}
+        done = [k for k in range(steps) if k not in left_out]
+        first = done[-3 if len(cfg) > 1 else -2]
+        assert flat == [cfg[0]] * first + [1.0] * (steps - first)
+    else:
+        assert guided == [[]] * len(cfg)
     # nothing else changes, and what is loaded stays the same
-    assert re.sub(r",\n +cache = cache\(.*?\)\)", ")", fast["source"], flags=re.S) == plain["source"]
+    bare = re.sub(r",\n +cache = cache\(.*?\)\)", ")", fast["source"], flags=re.S)
+    assert without_tiling(re.sub(r", schedule = \[[^\]]*\]", "", bare)) == without_tiling(plain["source"])
     assert fast["preload"] == plain["preload"]
     off = build(exe, models, wf, values={"steps": steps}, options={"fast": False})
     assert off["source"] == plain["source"] and "cache(" not in plain["source"]

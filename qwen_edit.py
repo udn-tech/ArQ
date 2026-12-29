@@ -204,13 +204,31 @@ def fast_cache(steps: int, eta: float) -> str:
     return f",\n                    cache = cache({args})"
 
 
+FAST_GUIDED_PERCENT = 55
+
+
+def fast_schedule(steps: int, cfg: float, eta: float) -> str:
+    """Fast mode with a CFG above 1: the schedule as the last argument of cfg(), or "" when it does not apply.
+
+    From 55% of the steps on the prompt alone is computed (CFG 1), which halves these steps. The composition and the
+    colors are settled by then. Not with a sampler that adds noise (eta > 0): "spectrum" would start again there and
+    compute a step more, so nothing is gained.
+    """
+    if cfg == 1.0 or steps < FAST_MIN_STEPS or eta > 0:
+        return ""
+    values = [cfg if 100 * i < FAST_GUIDED_PERCENT * steps else 1.0 for i in range(steps)]
+    return f", schedule = [{', '.join(_num(v) for v in values)}]"
+
+
 def render_script(p: EditParams) -> str:
     """The DGL program with the request filled in (fn main(image, prompt, negative))."""
     text_path = p.text_encoder or p.model
     vae_path = p.vae or p.model
     use_negative = p.cfg != 1.0
     sigmas = simple_sigmas(p.steps, p.shift)
-    cache = fast_cache(len(sigmas) - 1, p.eta) if _bool(p.fast, "fast") else ""
+    fast = _bool(p.fast, "fast")
+    cache = fast_cache(len(sigmas) - 1, p.eta) if fast else ""
+    schedule = fast_schedule(len(sigmas) - 1, p.cfg, p.eta) if fast else ""
     wtype = weight_type("", pick_precision(p.precision, p.auto_8bit))
     if p.sampler == "res4lyf_euler":
         method, eta, extra = "euler_a", p.eta, "noise_mode=hard,normalize_noise=true"
@@ -323,7 +341,7 @@ fn main({main_args}) {{
     guided = if use_negative {{
         neg_cond = encode_prompt(text, negative, width = out_w, height = out_h, media = [source])
         neg = predictor(neg_model, neg_cond)
-        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm, parallel = {"true" if parallel else "false"})
+        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm, parallel = {"true" if parallel else "false"}{schedule})
     }} else {{
         cfg(pos, pos, scale = 1.0, norm = cfg_norm)
     }}
@@ -431,6 +449,7 @@ def render_script_21(p: Edit21Params) -> str:
     sigmas = p.sigmas or flux_simple_sigmas(p.steps, p.shift)
     fast = _bool(p.fast, "fast")
     cache = fast_cache(len(sigmas) - 1, p.eta) if fast else ""
+    schedule = fast_schedule(len(sigmas) - 1, p.cfg, p.eta) if fast else ""
     # quantized weights are multiplied as BF16, which the matrix units of the GPU take as it is
     wtype = weight_type("bf16" if fast and p.model.lower().endswith(".gguf") else "",
                         pick_precision(p.precision, p.auto_8bit))
@@ -476,7 +495,7 @@ def render_script_21(p: Edit21Params) -> str:
     if use_negative:
         guide_lines = (f"    neg_cond = encode_prompt(text, negative, width = out_w, height = out_h{media})\n"
                        f"    neg = predictor(model, neg_cond{refs})\n"
-                       f"    guided = cfg(pos, neg, scale = {_num(p.cfg)})\n")
+                       f"    guided = cfg(pos, neg, scale = {_num(p.cfg)}{schedule})\n")
     else:
         guide_lines = "    guided = pos\n"
     helpers = _HELPERS_21 if names else ""

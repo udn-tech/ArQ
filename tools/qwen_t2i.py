@@ -37,6 +37,7 @@ from qwen_edit import (  # noqa: E402
     _q,
     _request,
     fast_cache,
+    fast_schedule,
     pick_precision,
     simple_sigmas,
     weight_type,
@@ -95,6 +96,7 @@ def render_t2i_script(p: T2IParams) -> str:
                   if p.vae_tile > 0 else "")
     sigmas = simple_sigmas(p.steps, p.shift)
     cache = fast_cache(len(sigmas) - 1, p.eta) if p.fast else ""
+    schedule = fast_schedule(len(sigmas) - 1, p.cfg, p.eta) if p.fast else ""
     wtype = weight_type("", pick_precision(p.precision, p.auto_8bit))
     backend = _q(p.device)
     params_backend = _q(p.params_backend)
@@ -126,7 +128,7 @@ fn main({main_args}) {{
     guided = if use_negative {{
         neg_cond = encode_prompt(text, negative, width = out_w, height = out_h)
         neg = predictor(model, neg_cond)
-        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm)
+        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm{schedule})
     }} else {{
         cfg(pos, pos, scale = 1.0, norm = cfg_norm)
     }}

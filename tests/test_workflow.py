@@ -344,6 +344,22 @@ def test_fast_matches_the_client(exe, models, steps):
         assert workflow_dgl.compare(res["source"], qwen_edit.render_script(p)) == []
 
 
+@pytest.mark.parametrize("eta, steps, guided", [
+    (0.0, 5, None), (0.0, 8, 5), (0.0, 20, 11), (0.5, 8, None), (0.5, 20, None)])
+def test_fast_drops_the_negative_prompt_at_the_end(exe, models, eta, steps, guided):
+    """With a CFG above 1 the steps from 55% on are computed at CFG 1, as in the client; not where noise is added."""
+    script = qwen_edit.render_script(qwen_edit.EditParams(
+        steps=steps, cfg=4.0, eta=eta, sampler="euler" if eta == 0 else "res4lyf_euler", fast=True))
+    row = ", ".join(["4.0"] * (guided or 0) + ["1.0"] * (steps - (guided or 0)))
+    assert (f", schedule = [{row}])" in script) is (guided is not None) and check_dgl.check(script) == []
+    name = "arq_qwen_image_edit_2511_inpaint.json" if eta == 0 else "custom_qwen_image_i2i.json"
+    values = {"steps": steps, "cfg": 4.0, "seed": 1}
+    on, off = (build(exe, models, load(name), values=values, options={"fast": f})["source"] for f in (True, False))
+    assert (f", schedule = [{row}])" in on) is (guided is not None) and "schedule" not in off
+    one = build(exe, models, load(name), values={**values, "cfg": 1.0}, options={"fast": True})["source"]
+    assert "schedule" not in one
+
+
 def test_fast_with_the_ancestral_sampler(exe, models):
     """The settings of the Qwen-Rapid-AIO v23 (euler_ancestral): none of 4 steps is skipped."""
     wf = load("official_qwen_rapid_aio_edit.json")

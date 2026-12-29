@@ -109,19 +109,28 @@ public class VideoTests
     [InlineData(VideoWay.Small5B, 30, 14)]
     public void FastModeLeavesOutTheStepsInTheMiddle(VideoWay way, int steps, int skipped) => Assert.Equal(skipped, Videos.Skipped(way, steps));
 
+    [Theory]
+    [InlineData(VideoWay.Quick14B, 4, 0)]
+    [InlineData(VideoWay.Quick14B, 20, 0)] // CFG 1 all along
+    [InlineData(VideoWay.Full14B, 15, 0)]
+    [InlineData(VideoWay.Full14B, 20, 3)]
+    [InlineData(VideoWay.Small5B, 20, 2)]
+    public void FastModeEndsAtCfg1(VideoWay way, int steps, int unguided) => Assert.Equal(unguided, Videos.Unguided(way, steps));
+
     /// <summary>The estimate against videos measured on the Arc Pro B50, in seconds.</summary>
     [Theory]
     [InlineData(VideoWay.Quick14B, 832, 480, 81, false, 273)]
     [InlineData(VideoWay.Quick14B, 832, 480, 81, true, 245)]
-    [InlineData(VideoWay.Quick14B, 736, 560, 81, false, 309)]
+    [InlineData(VideoWay.Quick14B, 736, 560, 81, false, 306)]
+    [InlineData(VideoWay.Quick14B, 736, 560, 81, true, 268)]
     [InlineData(VideoWay.Full14B, 640, 368, 49, false, 528)]
-    [InlineData(VideoWay.Full14B, 640, 368, 49, true, 328)]
+    [InlineData(VideoWay.Full14B, 640, 368, 49, true, 286)]
     [InlineData(VideoWay.Full14B, 832, 480, 81, false, 2034)]
     [InlineData(VideoWay.Full14B, 832, 480, 81, true, 1241)]
     [InlineData(VideoWay.Small5B, 640, 352, 33, false, 48)]
     [InlineData(VideoWay.Small5B, 640, 352, 33, true, 37)]
-    [InlineData(VideoWay.Small5B, 1280, 704, 121, false, 768)]
-    [InlineData(VideoWay.Small5B, 1280, 704, 121, true, 480)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, false, 757)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, true, 431)]
     public void TheEstimateIsNearTheMeasuredTime(VideoWay way, int width, int height, int frames, bool fast, double measured)
     {
         var estimate = VideoTime.Estimate(way, new ImageSize(width, height), frames, Videos.Steps(way), fast).TotalSeconds;

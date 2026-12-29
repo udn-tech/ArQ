@@ -1,9 +1,9 @@
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..67b9620
+index 0000000..205f01e
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,1974 @@
+@@ -0,0 +1,1989 @@
 +// ArQ: turn a ComfyUI workflow (API format) for Qwen-Image 2.1 into a DGL program.
 +//
 +// The Qwen-Image 2.1 runtime's counterpart of the reader in ArQ's 25xx runtime (same request, same
@@ -1429,6 +1429,21 @@ index 0000000..67b9620
 +                   ", taylorseer_skip_interval = " + (steps >= FAST_LONG_STEPS ? "2" : "1") + ")";
 +        }
 +
++        // Fast mode with a CFG above 1: from 55% of the steps on the prompt alone is computed (CFG 1), which halves these steps.
++        // The composition and the colors are settled by then. The last argument of cfg(), or "" (the same as
++        // qwen_edit.fast_schedule).
++        constexpr size_t FAST_GUIDED_PERCENT = 55;
++
++        inline std::string fast_schedule(const Plan& p) {
++            const size_t steps = p.sigmas.size() - 1;
++            if (!p.options.fast || steps < FAST_MIN_STEPS)
++                return "";
++            std::string out;
++            for (size_t i = 0; i < steps; ++i)
++                out += (i ? ", " : "") + py_float(100 * i < FAST_GUIDED_PERCENT * steps ? p.sampler.cfg : 1.0);
++            return ", schedule = [" + out + "]";
++        }
++
 +        inline std::string sample_lines(const Plan& p) {
 +            std::string out = "    sigmas = tensor::vector([" + sigma_list(p.sigmas) + "])\n";
 +            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
@@ -1571,7 +1586,7 @@ index 0000000..67b9620
 +            body += condition(positive, "positive", "pos", "prompt");
 +            if (p.use_negative) {
 +                body += condition(negative, "neg_cond", "neg", "negative");
-+                body += "    guided = cfg(pos, neg, scale = " + py_float(p.sampler.cfg) + ")\n\n";
++                body += "    guided = cfg(pos, neg, scale = " + py_float(p.sampler.cfg) + fast_schedule(p) + ")\n\n";
 +            } else {
 +                body += "    guided = pos\n\n";
 +            }
@@ -3556,19 +3571,21 @@ index f586207..c5d72f0 100644
          auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
          dit_loader.arguments.push_back(model_path("weights_override", false));
 diff --git a/src/dgl/models/vae.cpp b/src/dgl/models/vae.cpp
-index 4512631..45a56ac 100644
+index 4512631..f3e2470 100644
 --- a/src/dgl/models/vae.cpp
 +++ b/src/dgl/models/vae.cpp
-@@ -1,5 +1,8 @@
+@@ -1,5 +1,10 @@
  #include "dgl/models/vae.h"
  
++#include <algorithm>
++#include <atomic>
 +#include <cstdlib>
 +#include <cstring>
 +
  #include "model/vae/geometry.hpp"
  
  #include "core/backend_fit.h"
-@@ -137,10 +140,51 @@ namespace sd::dgl::models {
+@@ -137,10 +142,83 @@ namespace sd::dgl::models {
          }
      }
  
@@ -3576,8 +3593,34 @@ index 4512631..45a56ac 100644
 +        return a.shape() == b.shape() && std::memcmp(a.data(), b.data(), static_cast<size_t>(a.numel()) * sizeof(float)) == 0;
 +    }
 +
++    static bool arq_same_float(float a, float b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
++
++    // The first frame of a video that holds one value in all the others; empty for any other tensor.
++    static sd::Tensor<float> arq_first_frame(const sd::Tensor<float>& x, float& rest) {
++        if (x.dim() != 5 || x.shape()[2] < 2)
++            return {};
++        const int64_t frame = x.shape()[0] * x.shape()[1], frames = x.shape()[2], planes = x.numel() / (frame * frames);
++        rest = x.data()[frame];
++        std::atomic<bool> same{true};
++        sd::parallel_for(0, planes * (frames - 1), 1, [&](int64_t begin, int64_t end) {
++            for (int64_t i = begin; i < end && same; ++i) {
++                const float* row = x.data() + (i / (frames - 1) * frames + 1 + i % (frames - 1)) * frame;
++                if (!std::all_of(row, row + frame, [&](float value) { return arq_same_float(value, rest); }))
++                    same = false;
++            }
++        });
++        if (!same)
++            return {};
++        auto shape = x.shape();
++        shape[2]   = 1;
++        sd::Tensor<float> first(shape);
++        for (int64_t i = 0; i < planes; ++i)
++            std::copy_n(x.data() + i * frames * frame, frame, first.data() + i * frame);
++        return first;
++    }
++
 +    bool VAE::ArqEncodeKey::operator==(const ArqEncodeKey& other) const {
-+        return settings == other.settings && tiling_args == other.tiling_args && arq_same_bytes(pixels, other.pixels);
++        return settings == other.settings && frames == other.frames && arq_same_float(rest, other.rest) && tiling_args == other.tiling_args && arq_same_bytes(pixels, other.pixels);
 +    }
 +
      sd::Tensor<float> VAE::encode_vae_latents(const sd::Tensor<float>& x, bool posterior_mode, const std::shared_ptr<RNG>& rng) {
@@ -3593,11 +3636,17 @@ index 4512631..45a56ac 100644
 +            const long long mib = value != nullptr && value[0] != '\0' ? std::atoll(value) : 128;
 +            return mib > 0 ? static_cast<size_t>(mib) << 20 : static_cast<size_t>(0);
 +        }();
-+        if (mode <= 0 || limit_bytes == 0 || !posterior_mode || !sd_version_is_qwen_image(version()) || uses_tae())
++        if (mode <= 0 || limit_bytes == 0 || !posterior_mode || (!sd_version_is_qwen_image(version()) && !sd_version_is_wan(version())) || uses_tae())
 +            return arq_encode_uncached(x, posterior_mode, rng);
++        float rest = 0.f;
++        auto first = arq_first_frame(x, rest);
++        if (first.empty() && x.dim() == 5 && x.shape()[2] > 1)
++            return arq_encode_uncached(x, posterior_mode, rng);  // a whole video, not a start image
 +
 +        const auto& tiling = vae_tiling_params;
-+        ArqEncodeKey key{x,
++        ArqEncodeKey key{first.empty() ? x : first,
++                         first.empty() ? 0 : x.shape()[2],
++                         rest,
 +                         {double(tiling.enabled), double(tiling.temporal_tiling), double(tiling.tile_size_w), double(tiling.tile_size_h),
 +                          tiling.target_overlap, tiling.rel_size_w, tiling.rel_size_h, double(circular_x), double(circular_y)},
 +                         tiling.extra_tiling_args ? tiling.extra_tiling_args : ""};
@@ -3610,7 +3659,7 @@ index 4512631..45a56ac 100644
 +        if (kept) {
 +            LOG_INFO("arq vae cache cmp: %s", arq_same_bytes(latents, *kept) ? "same bytes" : "DIFFERENT");
 +        } else if (!latents.empty()) {
-+            const auto bytes = static_cast<size_t>(x.numel() + latents.numel()) * sizeof(float);
++            const auto bytes = static_cast<size_t>(key.pixels.numel() + latents.numel()) * sizeof(float);
 +            arq_encoded_.put(std::move(key), latents, bytes, limit_bytes);
 +        }
 +        return latents;
@@ -3621,7 +3670,7 @@ index 4512631..45a56ac 100644
          const auto alignment = version() == VERSION_QWEN_IMAGE_2_1 ? 32 : get_vae_scale_factor();
          auto adjusted        = sd::fit_image_tensor(x, alignment, "vae_encode");
 diff --git a/src/dgl/models/vae.h b/src/dgl/models/vae.h
-index cf8c8e9..ef59916 100644
+index cf8c8e9..1d3785c 100644
 --- a/src/dgl/models/vae.h
 +++ b/src/dgl/models/vae.h
 @@ -1,7 +1,11 @@
@@ -3636,7 +3685,7 @@ index cf8c8e9..ef59916 100644
  #include "core/tensor.hpp"
  #include "dgl/models/fwd.h"
  #include "dgl/models/model_runtime.h"
-@@ -27,6 +31,21 @@ namespace sd::dgl::models {
+@@ -27,6 +31,25 @@ namespace sd::dgl::models {
          bool decode_only_       = false;
          sd_vae_format_t format_ = SD_VAE_FORMAT_AUTO;
  
@@ -3647,6 +3696,10 @@ index cf8c8e9..ef59916 100644
 +        // ARQ_VAE_CACHE_MB bounds pixels plus latents (default 128); the entry unused for longest goes first.
 +        struct ArqEncodeKey {
 +            Tensor<float> pixels;
++            // The start image of a video comes as a whole video that holds one value from the second frame on. Then `pixels`
++            // is the first frame, and these are the number of frames and that value.
++            int64_t frames = 0;
++            float rest     = 0.f;
 +            std::vector<double> settings;
 +            std::string tiling_args;
 +            bool operator==(const ArqEncodeKey& other) const;
@@ -4172,7 +4225,7 @@ index cae00b9..c490b64 100644
              if (result.empty() && !flash_attn_used) {
                  // Casting an F16 cache back to F32 cannot recover its original values.
 diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
-index 30690b4..9b90a72 100644
+index 30690b4..31f53bd 100644
 --- a/src/model/vae/wan_vae.hpp
 +++ b/src/model/vae/wan_vae.hpp
 @@ -238,7 +238,18 @@ namespace WAN {
@@ -4210,14 +4263,40 @@ index 30690b4..9b90a72 100644
              }
  
              if (mode == "downsample3d") {
-@@ -340,6 +355,36 @@ namespace WAN {
+@@ -340,6 +355,62 @@ namespace WAN {
              GGML_ASSERT(out_channels * factor % in_channels == 0);
              repeats = out_channels * factor / in_channels;
          }
 +
-+        // ArQ: for one frame the repeats, reshapes and permutes of forward() only copy: the pixel (X, Y) of the output
-+        // channel c is the input pixel (X / 2, Y / 2) of channel (((c + 1) * factor_t - 1) * 4 + (Y % 2) * 2 + X % 2) / repeats.
-+        // That is one nearest upscale (the same values, without the copies). Returns nullptr for other shapes.
++        // ArQ: the repeats, reshapes and permutes of forward() only copy: the pixel (X, Y) of the output frame F of channel c
++        // is the input pixel (X / 2, Y / 2) of the frame F / factor_t of channel ((c * factor_t + F % factor_t) * 4 + (Y % 2) * 2 + X % 2) / repeats
++        // (the first chunk keeps only the last of its first factor_t frames). That is one nearest upscale (the same values,
++        // without the copies). Returns nullptr for other shapes.
++        ggml_tensor* arq_upsample_frames(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            const int64_t W = x->ne[0], H = x->ne[1], T = x->ne[2], C = x->ne[3];
++            if (C != in_channels || factor_s != 2) {
++                return nullptr;
++            }
++            if (repeats == 4 * factor_t) {
++                // every frame factor_t times, one after another
++                auto rows = ggml_ext_cont(ctx, x);
++                if (factor_t > 1) {
++                    rows = ggml_reshape_4d(ctx->ggml_ctx, rows, W * H, 1, T, C);
++                    rows = ggml_repeat_4d(ctx->ggml_ctx, rows, W * H, factor_t, T, C);
++                }
++                rows = ggml_reshape_3d(ctx->ggml_ctx, rows, W, H, factor_t * T * C);
++                return ggml_reshape_4d(ctx->ggml_ctx, ggml_upscale(ctx->ggml_ctx, rows, 2, GGML_SCALE_MODE_NEAREST), 2 * W, 2 * H, factor_t * T, C);
++            }
++            if (repeats == 2 && factor_t == 1) {
++                // two channels take turns, one row each
++                auto rows = ggml_reshape_4d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), W, H * T, 2, out_channels);
++                rows      = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, rows, 0, 2, 1, 3));
++                rows      = ggml_reshape_3d(ctx->ggml_ctx, rows, W, 2 * H, T * out_channels);
++                return ggml_reshape_4d(ctx->ggml_ctx, ggml_interpolate(ctx->ggml_ctx, rows, 2 * W, 2 * H, T * out_channels, 1, GGML_SCALE_MODE_NEAREST), 2 * W, 2 * H, T, out_channels);
++            }
++            return nullptr;
++        }
++
 +        ggml_tensor* arq_upsample_frame(GGMLRunnerContext* ctx, ggml_tensor* x, bool first_chunk) {
 +            const int64_t W = x->ne[0], H = x->ne[1], C = x->ne[3];
 +            if (x->ne[2] != 1 || C != in_channels || factor_s != 2 || (factor_t != 1 && !first_chunk)) {
@@ -4247,18 +4326,23 @@ index 30690b4..9b90a72 100644
          ggml_tensor* forward(GGMLRunnerContext* ctx,
                               ggml_tensor* x,
                               bool first_chunk = false,
-@@ -352,6 +397,10 @@ namespace WAN {
+@@ -352,6 +423,15 @@ namespace WAN {
              int64_t H = x->ne[1];
              int64_t W = x->ne[0];
  
 +            if (auto up = arq_upsample_frame(ctx, x, first_chunk)) {
 +                return up;
 +            }
++            if (!first_chunk && sd_backend_is(ctx->backend, "SYCL")) {
++                if (auto up = arq_upsample_frames(ctx, x)) {
++                    return up;
++                }
++            }
 +
              auto x_ = x;
              for (int64_t i = 1; i < repeats; i++) {
                  x = ggml_concat(ctx->ggml_ctx, x, x_, 2);
-@@ -1433,10 +1482,18 @@ namespace WAN {
+@@ -1433,10 +1513,18 @@ namespace WAN {
              return static_cast<int>(ae.z_dim);
          }
  
@@ -4278,7 +4362,7 @@ index 30690b4..9b90a72 100644
  
              ggml_tensor* out = decode_graph ? ae.decode(&runner_ctx, z) : ae.encode(&runner_ctx, z);
  
-@@ -1455,7 +1512,7 @@ namespace WAN {
+@@ -1455,7 +1543,7 @@ namespace WAN {
                  ae._feat_map[feat_idx] = feat_cache;
              }
  
@@ -5596,10 +5680,10 @@ index 3b86032..582d454 100644
      inline constexpr const char* schedulers[] = {
 diff --git a/examples/server/arq_wan_workflow.hpp b/examples/server/arq_wan_workflow.hpp
 new file mode 100644
-index 0000000..508b1bd
+index 0000000..10a48cf
 --- /dev/null
 +++ b/examples/server/arq_wan_workflow.hpp
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,849 @@
 +// ArQ: turn a ComfyUI workflow (API format) that makes a video with Wan 2.2 into a DGL program.
 +//
 +// The part of arq_workflow.hpp for videos (it is included at its end and shares its graph reader). It knows the shapes of
@@ -5968,6 +6052,28 @@ index 0000000..508b1bd
 +            return out;
 +        }
 +
++        // Fast mode: the last computed steps use the prompt alone (CFG 1), which halves them. By then only details are left to
++        // draw. One more of them, and faces get stains (5B) or fast hands blur (14B). From the returned step on; `steps`
++        // when all are guided. Videos.Unguided of ArQ UI has the same numbers.
++        inline long long fast_unguided_from(const std::vector<Pass>& passes, const std::set<long long>& skips) {
++            const long long steps = passes.back().steps;
++            int left              = passes.size() > 1 ? 3 : 2;
++            for (long long k = steps - 1; k >= 0 && steps >= FAST_VIDEO_MIN_STEPS; --k)
++                if (!skips.count(k) && --left == 0)
++                    return k;
++            return steps;
++        }
++
++        // The schedule argument of cfg(), or "" when the pass keeps its CFG.
++        inline std::string fast_schedule(const Pass& pass, long long unguided_from) {
++            if (unguided_from >= pass.to)
++                return "";
++            std::string out;
++            for (long long k = pass.from; k < pass.to; ++k)
++                out += (out.empty() ? "" : ", ") + py_float(k < unguided_from ? pass.cfg : 1.0);
++            return ", schedule = [" + out + "]";
++        }
++
 +        // The step cache of a pass as the last argument of sample(), or "" when it computes every step.
 +        inline std::string fast_cache(const Pass& pass, const std::set<long long>& skips) {
 +            std::string mask;
@@ -6046,14 +6152,16 @@ index 0000000..508b1bd
 +        // How the VAE divides a video. By itself sd.cpp goes from the whole frame to nine pieces that overlap by half,
 +        // which computes everything 2.25 times. The longer side in as few pieces as fit is enough, a latent frame at a time.
 +        // The VAE of the 5B model needs that step in time from 640 x 640 on.
-+        inline std::string video_tiling(long long width, long long height, bool two_models) {
-+            const long long along = std::max(width, height), across = std::min(width, height), overlap = 96;
++        // Fast mode: the pieces overlap less, and one may be a little larger (736 x 560 is then whole).
++        inline std::string video_tiling(long long width, long long height, bool two_models, bool fast) {
++            const long long along = std::max(width, height), across = std::min(width, height);
++            const long long overlap = fast ? 32 : 96, largest = fast ? MAX_PIECE + 16 * 640 : MAX_PIECE;
 +            const std::string in_time = "temporal_tiling = true, extra_args = \"temporal_tile_frames=1\"";
-+            if (along * across <= MAX_PIECE)
++            if (along * across <= largest)
 +                return two_models ? "" : ", tiling = tiling(enabled = false, " + in_time + ")";
 +            for (long long pieces = 2; pieces <= 8; ++pieces) {
 +                const long long size = ((along + (pieces - 1) * overlap + pieces - 1) / pieces + 31) / 32 * 32;
-+                if (size * across > MAX_PIECE)
++                if (size * across > largest)
 +                    continue;
 +                char shared[16];
 +                std::snprintf(shared, sizeof(shared), "%.4f", 1.0 - double(along - size) / double((pieces - 1) * size));
@@ -6113,13 +6221,14 @@ index 0000000..508b1bd
 +                out += "    negative_cond = encode_prompt(text, negative, width = " + w + ", height = " + h + ")\n";
 +            const std::string concat = p.image && p.two_models ? ", concat = concat" : "";
 +            const std::string masked = p.image && !p.two_models ? ",\n                    base = base, denoise_mask = mask, mask_input = true" : "";
-+            const auto skips = p.options.fast ? fast_skips(p.passes) : std::set<long long>();
++            const auto skips    = p.options.fast ? fast_skips(p.passes) : std::set<long long>();
++            const auto unguided = p.options.fast ? fast_unguided_from(p.passes, skips) : p.passes.back().steps;
 +            std::string latent;
 +            for (size_t i = 0; i < p.passes.size(); ++i) {
 +                const auto& pass       = p.passes[i];
 +                const std::string name = p.name(i), predict = name + "_predict", sigmas = name + "_sigmas";
 +                if (pass.cfg != 1.0)
-+                    out += "    " + predict + " = cfg(predictor(" + name + ", positive_cond" + concat + "), predictor(" + name + ", negative_cond" + concat + "), scale = " + py_float(pass.cfg) + ")\n";
++                    out += "    " + predict + " = cfg(predictor(" + name + ", positive_cond" + concat + "), predictor(" + name + ", negative_cond" + concat + "), scale = " + py_float(pass.cfg) + fast_schedule(pass, unguided) + ")\n";
 +                else
 +                    out += "    " + predict + " = predictor(" + name + ", positive_cond" + concat + ")\n";
 +                out += "    " + sigmas + " = tensor::vector([" + sigma_list(pass_sigmas(pass)) + "])\n";
@@ -6133,7 +6242,7 @@ index 0000000..508b1bd
 +            }
 +            const bool whole     = std::floor(p.fps) == p.fps;
 +            const auto fps_num   = static_cast<long long>(whole ? p.fps : std::floor(p.fps * 1000.0 + 0.5));
-+            out += "    frames = vae_decode(vae, dit_to_vae_latents(vae, latent)" + video_tiling(p.start.width, p.start.height, p.two_models) + ")\n";
++            out += "    frames = vae_decode(vae, dit_to_vae_latents(vae, latent)" + video_tiling(p.start.width, p.start.height, p.two_models, p.options.fast) + ")\n";
 +            // the first frame goes along as a PNG, to show the video where it does not play
 +            out += "    poster = tensor::reshape(tensor::index_select(frames, axis = 3, indices = [0]), shape = [3, " + w + ", " + h + "])\n"
 +                   "    return {video = video::encode({frames = frames, fps_num = " + std::to_string(fps_num) + ", fps_den = " + (whole ? "1" : "1000") + "}, format = \"auto\"),\n"

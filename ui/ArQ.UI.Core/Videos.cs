@@ -93,6 +93,10 @@ public static class Videos
         return count;
     }
 
+    /// <summary>How many computed steps fast mode takes at CFG 1, the last ones (fast_unguided_from of arq_wan_workflow.hpp).
+    /// Each of them is computed once instead of twice.</summary>
+    public static int Unguided(VideoWay w, int steps) => steps < 16 || Cfg(w) == 1.0 ? 0 : Is14B(w) ? 3 : 2;
+
     public static double Cfg(VideoWay w) => w switch { VideoWay.Quick14B => 1.0, VideoWay.Full14B => 3.5, _ => 5.0 };
 
     public static double Shift(VideoWay w) => Is14B(w) ? 5.0 : 8.0;
@@ -313,7 +317,8 @@ public static class VideoTime
 
     /// <summary>The time of one video with loading, on the B50. A step has a part that grows with the tokens (the linear
     /// layers) and one with their square (attention); CFG above 1 computes each step twice.
-    /// Fast mode leaves out steps, or with the LoRA of the 4 steps computes it together with the layer.</summary>
+    /// Fast mode leaves out steps and the second half of the last ones, or with the LoRA of the 4 steps computes it together
+    /// with the layer.</summary>
     public static TimeSpan Estimate(VideoWay w, ImageSize size, int frames, int steps, bool fast = false)
     {
         var k = Tokens(w, size, frames) / 1000;
@@ -321,14 +326,13 @@ public static class VideoTime
         var pass = pair ? Linear14B * k + Square14B * k * k : Linear5B * k + Square5B * k * k;
         if (w == VideoWay.Quick14B && !fast)
             pass += Lora14B * k;
-        if (fast)
-            steps -= Videos.Skipped(w, steps);
+        var passes = (steps - (fast ? Videos.Skipped(w, steps) : 0)) * (Videos.Cfg(w) != 1.0 ? 2 : 1) - (fast ? Videos.Unguided(w, steps) : 0);
         var megapixels = size.Pixels / 1e6 * frames;
-        return TimeSpan.FromSeconds((pair ? Load14B : Load5B) + steps * (Videos.Cfg(w) != 1.0 ? 2 : 1) * pass + (pair ? Vae14B : Vae5B) * megapixels);
+        return TimeSpan.FromSeconds((pair ? Load14B : Load5B) + passes * pass + (pair ? Vae14B : Vae5B) * megapixels);
     }
 
-    const double Load14B = 28, Linear14B = 0.70, Square14B = 0.0266, Lora14B = 0.19, Vae14B = 0.9;
-    const double Load5B = 15, Linear5B = 0.314, Square5B = 0.0100, Vae5B = 1.05;
+    const double Load14B = 22, Linear14B = 0.70, Square14B = 0.0266, Lora14B = 0.19, Vae14B = 0.9;
+    const double Load5B = 15, Linear5B = 0.314, Square5B = 0.0100, Vae5B = 0.9;
 
     /// <summary>The pace after a video that took this long: the first one tells it, later ones move it halfway.</summary>
     public static double Learn(double pace, TimeSpan estimate, TimeSpan took)

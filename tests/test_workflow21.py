@@ -284,6 +284,23 @@ def test_fast_matches_the_client(exe, models, gguf):
         assert "wtype" not in off[part]
 
 
+@pytest.mark.parametrize("steps", [5, 6, 8, 20, 25])
+def test_fast_drops_the_negative_prompt_at_the_end(exe, models, steps):
+    """With a CFG above 1 the steps from 55% on are computed at CFG 1, as in the client. Only in fast mode."""
+    p, wf = params(models, seed=7, fast=True, steps=steps, cfg=4.0), load("custom_qwen_image_21_edit.json")
+    values = {"seed": 7, "steps": steps, "cfg": 4.0}
+    on, off = (build(exe, models, wf, values=values, options={"fast": fast}) for fast in (True, False))
+    assert workflow_dgl.compare(on["source"], qwen_edit.render_script_21(p)) == []
+    assert "schedule" not in off["source"] and off["source"].count("scale = 4.0)") == 1
+    guided = {6: 4, 8: 5, 20: 11, 25: 14}.get(steps)
+    if guided is None:
+        assert on["source"] == off["source"]
+    else:
+        row = ", ".join(["4.0"] * guided + ["1.0"] * (steps - guided))
+        assert f"cfg(pos, neg, scale = 4.0, schedule = [{row}])" in on["source"]
+        assert check_dgl.check(on["source"]) == []
+
+
 @pytest.mark.parametrize("precision", ["auto", "8bit", "5bit", "4bit"])
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("gguf", [False, True])

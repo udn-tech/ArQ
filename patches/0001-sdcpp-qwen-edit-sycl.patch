@@ -3173,10 +3173,10 @@ index e97aff0..edbef0c 100644
      }
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..ffef6e1
+index 0000000..492d578
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,2034 @@
+@@ -0,0 +1,2050 @@
 +// ArQ: turn a ComfyUI workflow (API format) for the Qwen-Image family into a DGL program.
 +//
 +// The builder does not translate nodes one by one. It walks back from the save node, checks that
@@ -4601,6 +4601,22 @@ index 0000000..ffef6e1
 +                   ", taylorseer_skip_interval = " + (steps >= FAST_LONG_STEPS ? "2" : "1") + ")";
 +        }
 +
++        // Fast mode with a CFG above 1: from 55% of the steps on the prompt alone is computed (CFG 1), which halves these steps.
++        // The composition and the colors are settled by then. The last argument of cfg(), or "" (the same as
++        // qwen_edit.fast_schedule). Not with a sampler that adds noise: "spectrum" would start again there and compute a
++        // step more, so nothing is gained.
++        constexpr size_t FAST_GUIDED_PERCENT = 55;
++
++        inline std::string fast_schedule(const Plan& p) {
++            const size_t steps = p.sigmas.size() - 1;
++            if (!p.options.fast || !p.use_negative || steps < FAST_MIN_STEPS || p.sampler.eta > 0)
++                return "";
++            std::string out;
++            for (size_t i = 0; i < steps; ++i)
++                out += (i ? ", " : "") + py_float(100 * i < FAST_GUIDED_PERCENT * steps ? p.sampler.cfg : 1.0);
++            return ", schedule = [" + out + "]";
++        }
++
 +        inline std::string sample_lines(const Plan& p) {
 +            std::string out = "    sigmas = tensor::vector([" + sigma_list(p.sigmas) + "])\n";
 +            out += "    rng = make_rng(\"cpu\", seed = seed)\n";
@@ -4738,7 +4754,7 @@ index 0000000..ffef6e1
 +            body += "    guided = if use_negative {\n";
 +            body += "        " + encode(p.negative, "neg_cond", "negative");
 +            body += "        " + predict(p.negative, "neg", "neg_model", "neg_cond");
-+            body += std::string("        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm, parallel = ") + (p.parallel ? "true" : "false") + ")\n";
++            body += std::string("        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm, parallel = ") + (p.parallel ? "true" : "false") + fast_schedule(p) + ")\n";
 +            body += "    } else {\n        cfg(pos, pos, scale = 1.0, norm = cfg_norm)\n    }\n\n";
 +            if (base_is_encoded(p) && !have_encode_rng)
 +                body += "    encode_rng = make_rng(\"cpu\", seed = seed)\n";
@@ -4802,7 +4818,7 @@ index 0000000..ffef6e1
 +            body += "    guided = if use_negative {\n";
 +            body += "        neg_cond = encode_prompt(text, negative, width = out_w, height = out_h)\n";
 +            body += std::string("        neg = predictor(") + (p.parallel ? "neg_model" : "model") + ", neg_cond)\n";
-+            body += std::string("        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm") + (p.parallel ? ", parallel = true" : "") + ")\n";
++            body += std::string("        cfg(pos, neg, scale = cfg_scale, norm = cfg_norm") + (p.parallel ? ", parallel = true" : "") + fast_schedule(p) + ")\n";
 +            body += "    } else {\n        cfg(pos, pos, scale = 1.0, norm = cfg_norm)\n    }\n\n";
 +            if (base_is_encoded(p))
 +                body += "    encode_rng = make_rng(\"cpu\", seed = seed)\n";
