@@ -301,6 +301,14 @@ def test_fast_drops_the_negative_prompt_at_the_end(exe, models, steps):
         assert check_dgl.check(on["source"]) == []
 
 
+def test_fast_does_not_raise_a_cfg_below_1(exe, models):
+    p = params(models, seed=7, fast=True, steps=20, cfg=0.8)
+    values = {"seed": 7, "steps": 20, "cfg": 0.8}
+    on = build(exe, models, load("custom_qwen_image_21_edit.json"), values=values, options={"fast": True})
+    assert workflow_dgl.compare(on["source"], qwen_edit.render_script_21(p)) == []
+    assert "scale = 0.8)" in on["source"] and "schedule" not in on["source"]
+
+
 @pytest.mark.parametrize("precision", ["auto", "8bit", "5bit", "4bit"])
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("gguf", [False, True])

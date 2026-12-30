@@ -2986,37 +2986,48 @@ index 0000000..df38236
 +extern size_t g_ggml_sycl_arq_ophash_bytes;
 diff --git a/src/ggml-sycl/arq-vae.cpp b/src/ggml-sycl/arq-vae.cpp
 new file mode 100644
-index 0000000..797481f
+index 0000000..296b13e
 --- /dev/null
 +++ b/src/ggml-sycl/arq-vae.cpp
-@@ -0,0 +1,550 @@
-+// ArQ v0.10.0: fused paths for the Wan / Qwen-Image VAE on Intel GPUs (SYCL).
+@@ -0,0 +1,1081 @@
++// ArQ: fused paths for the Wan / Qwen-Image VAE on Intel GPUs (SYCL).
 +//
-+// The VAE runs once per tile for the reference image (encode) and the result (decode), and on the Arc Pro B50 it
-+// took 12-21 s of a 1 MP edit. Most of it was memory traffic around the convolutions:
++// The VAE runs once per tile for the reference image (encode) and the result (decode), and took
++// about 20 s of a 1 MP edit on an Intel Arc Pro B50. Most of it was memory traffic around the convolutions:
 +//  - conv: ggml lowers a conv to IM2COL (an F16 copy of the input, KH*KW times its size) and a MUL_MAT that, in this
 +//    build (no GGML_SYCL_F16), widens that copy to F32 again and runs an F32 GEMM; then a CONT (a plain copy for one
 +//    image) and a broadcast ADD of the bias. Here the chain runs as one oneDNN convolution: the input is rounded to
 +//    F16 as IM2COL does, the weights are the same F16 values, the products are summed in F32 and the bias is added
 +//    to the F32 sum, written to where the last op of the chain wrote. Only the order of the sums differs.
++//    The Qwen-Image 2.1 VAE scales every conv input by 1/128 to stay in the range of F16 and its output back by 128:
++//    both SCALEs join the convolution (a scale of the F32 -> F16 step, a post-op before the bias).
++//    The convolutions over time of a video (GGML_OP_CONV_3D, which sd.cpp emits for the Wan VAE on this backend) take the
++//    same path with one more dimension. Their IM2COL copy would be 27 times the input: gigabytes for each convolution.
 +//  - channel RMS norm: the VAE normalises over the channels of a [W, H, T, C] tensor by permuting C innermost (CONT),
 +//    RMS_NORM + MUL(gamma), and permuting back (a CONT that read with a stride of C floats, the slowest op of the
 +//    VAE). Here the RMS_NORM kernel itself reads the channel-major tensor with a stride (so the sums are the same bit
 +//    for bit) and writes in place of the last CONT, and the MUL by gamma follows in place.
++//  - memory traffic between them: the zero PAD before a convolution is the padding of the convolution, the ADD of a
++//    residual after it is one more post-op, and the MUL by gamma and the SILU after an RMS norm are in its kernel.
++//    For a video, the CONCAT of the kept frames before a CONV_3D goes straight into the convolution's F16 input, and
++//    copies between layouts and the nearest UPSCALE write whole rows (try_copy, try_upscale). None of it changes a bit.
 +
 +#include "arq-vae.hpp"
 +
++#include "element_wise.hpp"
 +#include "norm.hpp"
 +
 +#include <cmath>
 +#include <cstdio>
 +#include <cstring>
++#include <mutex>
 +#include <string>
 +#include <unordered_map>
 +#include <vector>
 +
 +int g_ggml_sycl_arq_conv    = 1;
 +int g_ggml_sycl_arq_vae_rms = 1;
++static int g_arq_vae_join   = 1;  // GGML_SYCL_ARQ_VAE_JOIN=0: PAD, residual ADD, gamma, SILU and the CONCAT of a video as passes of their own
 +
 +namespace {
 +
@@ -3031,6 +3042,7 @@ index 0000000..797481f
 +    static const bool once = [] {
 +        g_ggml_sycl_arq_conv    = ggml_sycl_get_env("GGML_SYCL_ARQ_CONV", 1);
 +        g_ggml_sycl_arq_vae_rms = ggml_sycl_get_env("GGML_SYCL_ARQ_VAE_RMS", 1);
++        g_arq_vae_join          = ggml_sycl_get_env("GGML_SYCL_ARQ_VAE_JOIN", 1);
 +        return true;
 +    }();
 +    (void) once;
@@ -3115,32 +3127,206 @@ index 0000000..797481f
 +}
 +
 +// ---------------------------------------------------------------------------------------------------------------
-+// conv: IM2COL (2D, F16) + MUL_MAT [+ CONT] [+ ADD(bias)]
++// conv: [PAD +] [SCALE +] IM2COL (2D, F16) + MUL_MAT [+ CONT] [+ SCALE] [+ ADD(bias)] [+ ADD(residual)]
++//       with CONV_3D in the place of IM2COL + MUL_MAT + CONT for a video
 +
 +struct conv_match {
-+    const ggml_tensor * x    = nullptr;  // [IW, IH, IC, 1] F32
++    const ggml_tensor * x    = nullptr;  // [IW, IH, IC, MB] F32
 +    const ggml_tensor * w    = nullptr;  // [KW, KH, IC, OC] F16
 +    const ggml_tensor * bias = nullptr;  // [1, 1, OC, 1] F32
++    const ggml_tensor * res  = nullptr;  // F32, the shape of out; out itself when the sum is in place
 +    ggml_tensor *       out  = nullptr;  // where the last op of the chain writes ([OW, OH, OC, 1] in memory order)
 +    int                 last = -1;
 +    int64_t             IC = 0, IH = 0, IW = 0, OC = 0, KH = 0, KW = 0, OH = 0, OW = 0;
 +    int                 s0 = 1, s1 = 1, p0 = 0, p1 = 0, d0 = 1, d1 = 1;
++    float               in_scale = 1.f, out_scale = 1.f;
++    // CONV_3D: x is [IW, IH, ID, IC], w [KW, KH, KD, IC * OC], bias [1, 1, 1, OC] and out [OW, OH, OD, OC]
++    bool                video = false;
++    int64_t             ID = 1, KD = 1, OD = 1;
++    int                 s2 = 1, p2 = 0, d2 = 1;
++    int64_t             MB = 1;  // the images of a 2D convolution: the frames of a video that sd.cpp upsamples one by one
++    // the frames before those of x, which a CONCAT in front of the convolution puts there: [IW, IH, ID - x's, IC]
++    const ggml_tensor * before = nullptr;
 +};
 +
-+bool match_conv(const ggml_cgraph * g, int i, conv_match & m) {
-+    ggml_tensor * ic = g->nodes[i];
-+    if (ic->op != GGML_OP_IM2COL || ic->type != GGML_TYPE_F16 || ggml_get_op_params_i32(ic, 6) != 1) {
++// The convolution of CONV_3D itself; pad is what a PAD before it adds and px the input of that PAD.
++bool match_conv_3d(const ggml_tensor * cv, const ggml_tensor * px, const ggml_tensor * sx, const int32_t * pad, conv_match & m) {
++    const ggml_tensor * a = cv->src[0];
++    const ggml_tensor * x = cv->src[1];
++    if (a == nullptr || x == nullptr || a->type != GGML_TYPE_F16 || !ggml_is_contiguous(a) || x->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(x) || cv->type != GGML_TYPE_F32 || !ggml_is_contiguous(cv) || ggml_get_op_params_i32(cv, 10) != 1) {
++        return false;
++    }
++    m.video = true;
++    m.x     = px != nullptr ? px : sx != nullptr ? sx : x;
++    m.w     = a;
++    m.IC    = ggml_get_op_params_i32(cv, 9);
++    m.OC    = ggml_get_op_params_i32(cv, 11);
++    m.KW    = a->ne[0];
++    m.KH    = a->ne[1];
++    m.KD    = a->ne[2];
++    m.OW    = cv->ne[0];
++    m.OH    = cv->ne[1];
++    m.OD    = cv->ne[2];
++    m.s0    = ggml_get_op_params_i32(cv, 0);
++    m.s1    = ggml_get_op_params_i32(cv, 1);
++    m.s2    = ggml_get_op_params_i32(cv, 2);
++    m.p0    = ggml_get_op_params_i32(cv, 3) + pad[0];
++    m.p1    = ggml_get_op_params_i32(cv, 4) + pad[2];
++    m.p2    = ggml_get_op_params_i32(cv, 5) + pad[4];
++    m.d0    = ggml_get_op_params_i32(cv, 6);
++    m.d1    = ggml_get_op_params_i32(cv, 7);
++    m.d2    = ggml_get_op_params_i32(cv, 8);
++    m.IW    = x->ne[0] - pad[0] - pad[1];
++    m.IH    = x->ne[1] - pad[2] - pad[3];
++    m.ID    = x->ne[2] - pad[4] - pad[5];
++    return x->ne[3] == m.IC && a->ne[3] == m.IC * m.OC && cv->ne[3] == m.OC && m.IW > 0 && m.IH > 0 && m.ID > 0 &&
++           ggml_nelements(m.x) == m.IW * m.IH * m.ID * m.IC &&
++           (px == nullptr || (px->ne[0] == m.IW && px->ne[1] == m.IH && px->ne[2] == m.ID));
++}
++
++// the factor of a SCALE without an offset
++bool scale_of(const ggml_tensor * t, float & s) {
++    float p[2];
++    std::memcpy(p, t->op_params, sizeof(p));
++    s = p[0];
++    return t->op == GGML_OP_SCALE && t->type == GGML_TYPE_F32 && p[1] == 0.f && ggml_is_contiguous(t);
++}
++
++// what follows the products, from node k on (or -1): the scale back, the bias and the residual
++bool match_conv_tail(const ggml_cgraph * g, int k, conv_match & m) {
++    // the SCALE back
++    if (k >= 0) {
++        ggml_tensor *       sc = g->nodes[k];
++        const ggml_tensor * s0 = sc->src[0];
++        float               s  = 1.f;
++        if (sc->op == GGML_OP_SCALE && s0 != nullptr && base_of(s0) == m.out && s0->data == m.out->data &&
++            ggml_is_contiguous(s0) && scale_of(sc, s) && ggml_nelements(sc) == ggml_nelements(m.out) &&
++            sc->ne[0] == m.OW && sc->ne[1] == m.OH && sc->ne[2] == (m.video ? m.OD : m.OC) &&
++            !read_elsewhere(g, k + 1, m.out, { sc })) {
++            m.out_scale = s;
++            m.out       = sc;
++            m.last      = k;
++            k           = next_run(g, k);
++        }
++    }
++    // the bias: ADD(out, b) with b [1, 1, OC, 1] ([1, 1, 1, OC] for a video), in place or not
++    if (k >= 0 && m.out->ne[m.video ? 3 : 2] == m.OC) {
++        ggml_tensor *       ad = g->nodes[k];
++        const ggml_tensor * a0 = ad->src[0];
++        const ggml_tensor * b  = ad->src[1];
++        if (ad->op == GGML_OP_ADD && a0 != nullptr && b != nullptr && base_of(a0) == m.out && a0->data == m.out->data &&
++            ggml_are_same_shape(a0, m.out) && ggml_is_contiguous(a0) && b->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(b) && b->ne[0] == 1 && b->ne[1] == 1 && b->ne[m.video ? 3 : 2] == m.OC && b->ne[m.video ? 2 : 3] == 1 &&
++            ad->type == GGML_TYPE_F32 && ggml_is_contiguous(ad) && ggml_are_same_shape(ad, m.out)) {
++            const bool in_place = ad->data == m.out->data;
++            if (in_place || !read_elsewhere(g, k + 1, m.out, { ad })) {
++                m.bias = b;
++                m.out  = ad;
++                m.last = k;
++            }
++        }
++    }
++    // the residual: ADD(out, r) or ADD(r, out) with a full r
++    k = next_run(g, m.last);
++    if (g_arq_vae_join != 0 && conv_fmt() != 2 && k >= 0 && g->nodes[k]->op == GGML_OP_ADD) {
++        ggml_tensor *       ad    = g->nodes[k];
++        const auto          whole = [&](const ggml_tensor * t) {
++            return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, ad);
++        };
++        const auto          ours  = [&](const ggml_tensor * t) { return base_of(t) == base_of(m.out) && t->data == m.out->data; };
++        const ggml_tensor * a0    = ad->src[0];
++        const ggml_tensor * a1    = ad->src[1];
++        if (whole(ad) && whole(a0) && whole(a1) && ggml_nelements(ad) == ggml_nelements(m.out) && ad->ne[0] == m.OW &&
++            ad->ne[1] == m.OH && ours(a0) != ours(a1)) {
++            const ggml_tensor * r = ours(a0) ? a1 : a0;
++            if (!overlaps(r, m.out) && (r->data == ad->data || !overlaps(r, ad)) &&
++                !read_elsewhere(g, k + 1, base_of(m.out), { ad }) && !read_elsewhere(g, k + 1, m.out, { ad })) {
++                m.res  = r;
++                m.out  = ad;
++                m.last = k;
++            }
++        }
++    }
++    return true;
++}
++
++bool match_conv_from(const ggml_cgraph * g, int i, conv_match & m) {
++    ggml_tensor *       ic = g->nodes[i];
++    const ggml_tensor * px = nullptr;  // the input before its PAD
++    int32_t             pad[6] = { 0, 0, 0, 0, 0, 0 };
++    if (ic->op == GGML_OP_PAD) {
++        const ggml_tensor * pd = ic;
++        const int           n  = next_run(g, i);
++        px                     = pd->src[0];
++        for (int k = 0; k < 4; ++k) {
++            pad[k] = ggml_get_op_params_i32(pd, k);
++        }
++        bool frames = false;  // whether it adds frames, which only CONV_3D takes
++        for (int k = 4; k < 9; ++k) {  // the other dimensions, and zeros rather than a torus
++            if (ggml_get_op_params_i32(pd, k) != 0) {
++                if (k > 5) {
++                    return false;
++                }
++                pad[k] = ggml_get_op_params_i32(pd, k);
++                frames = true;
++            }
++        }
++        if (g_arq_vae_join == 0 || n < 0 || pd->type != GGML_TYPE_F32 || !ggml_is_contiguous(pd) || px == nullptr ||
++            px->type != GGML_TYPE_F32 || !ggml_is_contiguous(px)) {
++            return false;
++        }
++        ggml_tensor *       next = g->nodes[n];
++        const ggml_tensor * in   = next->op == GGML_OP_SCALE ? next->src[0] :
++                                   next->op == GGML_OP_IM2COL || next->op == GGML_OP_CONV_3D ? next->src[1] : nullptr;
++        if (frames && next->op == GGML_OP_IM2COL) {
++            return false;
++        }
++        if (in == nullptr || base_of(in) != pd || in->data != pd->data || ggml_nelements(in) != ggml_nelements(pd) ||
++            in->ne[0] != pd->ne[0] || in->ne[1] != pd->ne[1] || read_elsewhere(g, i + 1, pd, { next })) {
++            return false;
++        }
++        ic = next;
++        i  = n;
++    }
++    const ggml_tensor * sx = nullptr;  // the input before its SCALE
++    if (ic->op == GGML_OP_SCALE) {
++        const ggml_tensor * sc = ic;
++        const int           n  = next_run(g, i);
++        sx                     = sc->src[0];
++        if (n < 0 || (g->nodes[n]->op != GGML_OP_IM2COL && g->nodes[n]->op != GGML_OP_CONV_3D) || !scale_of(sc, m.in_scale) || sx == nullptr ||
++            sx->type != GGML_TYPE_F32 || !ggml_is_contiguous(sx) || sx->data == sc->data) {
++            return false;
++        }
++        ic                    = g->nodes[n];
++        const ggml_tensor * b = ic->src[1];
++        if (b == nullptr || base_of(b) != sc || b->data != sc->data || ggml_nelements(b) != ggml_nelements(sc) ||
++            read_elsewhere(g, i + 1, sc, { ic })) {
++            return false;
++        }
++        i = n;
++    }
++    if (ic->op == GGML_OP_CONV_3D) {
++        if (!match_conv_3d(ic, px, sx, pad, m)) {
++            return false;
++        }
++        m.out  = ic;
++        m.last = i;
++        return match_conv_tail(g, next_run(g, i), m);
++    }
++    if (pad[4] != 0 || pad[5] != 0 || ic->op != GGML_OP_IM2COL || ic->type != GGML_TYPE_F16 || ggml_get_op_params_i32(ic, 6) != 1) {
 +        return false;
 +    }
 +    const ggml_tensor * a = ic->src[0];
 +    const ggml_tensor * x = ic->src[1];
 +    if (a == nullptr || x == nullptr || a->type != GGML_TYPE_F16 || !ggml_is_contiguous(a) ||
-+        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[3] != 1 || a->ne[2] != x->ne[2] ||
-+        ic->ne[3] != 1 || ic->ne[0] != a->ne[0] * a->ne[1] * a->ne[2]) {
++        x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || a->ne[2] != x->ne[2] ||
++        ic->ne[3] != x->ne[3] || ic->ne[0] != a->ne[0] * a->ne[1] * a->ne[2]) {
 +        return false;
 +    }
-+    m.x  = x;
++    m.x  = sx != nullptr ? sx : x;  // same elements in the same order
 +    m.w  = a;
++    m.MB = x->ne[3];
 +    m.IC = x->ne[2];
 +    m.IH = x->ne[1];
 +    m.IW = x->ne[0];
@@ -3155,6 +3341,17 @@ index 0000000..797481f
 +    m.p1 = ggml_get_op_params_i32(ic, 3);
 +    m.d0 = ggml_get_op_params_i32(ic, 4);
 +    m.d1 = ggml_get_op_params_i32(ic, 5);
++    if (px != nullptr) {
++        // the size of the output is given, so the padding after the last row and column follows from it
++        m.x = px;
++        m.IW -= pad[0] + pad[1];
++        m.IH -= pad[2] + pad[3];
++        m.p0 += pad[0];
++        m.p1 += pad[2];
++        if (px->ne[0] != m.IW || px->ne[1] != m.IH || ggml_nelements(px) != m.IW * m.IH * m.IC * m.MB) {
++            return false;
++        }
++    }
 +
 +    const int j = next_run(g, i);
 +    if (j < 0) {
@@ -3168,26 +3365,30 @@ index 0000000..797481f
 +        return false;
 +    }
 +    if (base_of(mx) != ic || mx->data != ic->data || !ggml_is_contiguous(mx) || mx->ne[0] != ic->ne[0] ||
-+        mx->ne[1] != m.OW * m.OH || mx->ne[2] != 1 || mx->ne[3] != 1) {
++        mx->ne[1] != m.OW * m.OH * m.MB || mx->ne[2] != 1 || mx->ne[3] != 1) {
 +        return false;
 +    }
 +    if (mw->data != a->data || mw->type != GGML_TYPE_F16 || !ggml_is_contiguous(mw) || mw->ne[0] != ic->ne[0] ||
 +        mw->ne[1] != m.OC || mw->ne[2] != 1 || mw->ne[3] != 1) {
 +        return false;
 +    }
-+    if (mm->ne[0] != m.OW * m.OH || mm->ne[1] != m.OC || read_elsewhere(g, i + 1, ic, { mm })) {
++    if (mm->ne[0] != m.OW * m.OH * m.MB || mm->ne[1] != m.OC || read_elsewhere(g, i + 1, ic, { mm })) {
 +        return false;
 +    }
 +    m.out  = mm;
 +    m.last = j;
 +
-+    // the CONT of ggml_conv_2d: a permuted view of the MUL_MAT that keeps its memory order (one image)
++    // the CONT of ggml_conv_2d: a permuted view of the MUL_MAT that keeps its memory order (one image), or that puts the
++    // channels inside of the images, where the convolution writes them
 +    int k = next_run(g, m.last);
 +    if (k >= 0) {
 +        ggml_tensor *       ct = g->nodes[k];
 +        const ggml_tensor * cv = ct->src[0];
 +        if (ct->op == GGML_OP_CONT && cv != nullptr && base_of(cv) == mm && cv->data == mm->data &&
-+            ggml_is_contiguous(cv) && ct->type == GGML_TYPE_F32 && ggml_is_contiguous(ct) &&
++            (m.MB == 1 ? ggml_is_contiguous(cv) :
++                         cv->nb[0] == sizeof(float) && cv->nb[1] == m.OW * sizeof(float) &&
++                             cv->nb[2] == m.OW * m.OH * m.MB * sizeof(float) && cv->nb[3] == m.OW * m.OH * sizeof(float)) &&
++            ct->type == GGML_TYPE_F32 && ggml_is_contiguous(ct) &&
 +            ggml_nelements(ct) == ggml_nelements(mm) && ct->ne[0] == m.OW && ct->ne[1] == m.OH && ct->ne[2] == m.OC &&
 +            !read_elsewhere(g, k + 1, mm, { ct })) {
 +            m.out  = ct;
@@ -3197,23 +3398,29 @@ index 0000000..797481f
 +            k = -1;
 +        }
 +    }
-+    // the bias: ADD(out, b) with b [1, 1, OC, 1], in place or not
-+    if (k >= 0 && m.out->ne[2] == m.OC) {
-+        ggml_tensor *       ad = g->nodes[k];
-+        const ggml_tensor * a0 = ad->src[0];
-+        const ggml_tensor * b  = ad->src[1];
-+        if (ad->op == GGML_OP_ADD && a0 != nullptr && b != nullptr && base_of(a0) == m.out && a0->data == m.out->data &&
-+            ggml_are_same_shape(a0, m.out) && ggml_is_contiguous(a0) && b->type == GGML_TYPE_F32 &&
-+            ggml_is_contiguous(b) && b->ne[0] == 1 && b->ne[1] == 1 && b->ne[2] == m.OC && b->ne[3] == 1 &&
-+            ad->type == GGML_TYPE_F32 && ggml_is_contiguous(ad) && ggml_are_same_shape(ad, m.out)) {
-+            const bool in_place = ad->data == m.out->data;
-+            if (in_place || !read_elsewhere(g, k + 1, m.out, { ad })) {
-+                m.bias = b;
-+                m.out  = ad;
-+                m.last = k;
-+            }
-+        }
++    if (m.MB > 1 && m.out == mm) {
++        return false;
 +    }
++    return match_conv_tail(g, k, m);
++}
++
++bool match_conv(const ggml_cgraph * g, int i, conv_match & m) {
++    const ggml_tensor * cat = g->nodes[i];
++    if (cat->op != GGML_OP_CONCAT) {
++        return match_conv_from(g, i, m);
++    }
++    // the last frames of the chunk before, kept by the causal convolution, in front of those of this chunk
++    const ggml_tensor * a = cat->src[0];
++    const ggml_tensor * b = cat->src[1];
++    const int           n = next_run(g, i);
++    if (g_arq_vae_join == 0 || n < 0 || ggml_get_op_params_i32(cat, 0) != 2 || cat->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(cat) || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) ||
++        !ggml_is_contiguous(b) || !match_conv_from(g, n, m) || !m.video || m.x->data != cat->data || base_of(m.x) != cat ||
++        m.ID != cat->ne[2] || m.IC != cat->ne[3] || read_elsewhere(g, i + 1, cat, { g->nodes[n] })) {
++        return false;
++    }
++    m.before = a;
++    m.x      = b;
 +    return true;
 +}
 +
@@ -3225,18 +3432,25 @@ index 0000000..797481f
 +    dnnl::memory::desc          src_plain, wei_plain, dst_plain;
 +    bool                        src_from_f32 = false;  // the src reorder reads the F32 input (and rounds to F16)
 +    bool                        wei_reorder = false, dst_reorder = false;
++    bool                        bias_post   = false;  // the bias is added by a post-op, after the scale
++    int                         res_post    = -1;     // the post-op that adds a residual that is not in place
 +    dnnl::reorder               r_src, r_wei, r_dst;
++    // with frames before those of x: their own reorder, and where both go in the input
++    dnnl::reorder               r_before;
++    dnnl::memory::desc          src_part, before_part;
 +};
 +
 +std::unordered_map<std::string, conv_prim> g_conv_prims;
 +
 +conv_prim * conv_primitive(ggml_backend_sycl_context & ctx, queue_ptr stream, const conv_match & m) {
 +    const int fmt = conv_fmt();
-+    char      key[256];
-+    snprintf(key, sizeof(key), "%p:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%d:%d:%d:%d:%d:%d:%d", (void *) stream,
++    char      key[384];
++    snprintf(key, sizeof(key), "%p:%d:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%lld:%d:%d:%d:%d:%d:%d:%d:%d:%a:%d:%d:%lld:%lld:%lld:%d:%d:%d:%lld:%lld", (void *) stream,
 +             fmt, (long long) m.IC, (long long) m.IH, (long long) m.IW, (long long) m.OC, (long long) m.KH,
 +             (long long) m.KW, (long long) m.OH, (long long) m.OW, m.s0, m.s1, m.p0, m.p1, m.d0, m.d1,
-+             m.bias != nullptr ? 1 : 0);
++             m.bias != nullptr ? 1 : 0, m.in_scale != 1.f ? 1 : 0, m.out_scale,
++             m.res == nullptr ? 0 : m.res->data == m.out->data ? 1 : 2, m.video ? 1 : 0, (long long) m.ID, (long long) m.KD,
++             (long long) m.OD, m.s2, m.p2, m.d2, (long long) m.MB, (long long) (m.before != nullptr ? m.before->ne[2] : 0));
 +    auto it = g_conv_prims.find(key);
 +    if (it != g_conv_prims.end()) {
 +        return it->second.ok ? &it->second : nullptr;
@@ -3247,14 +3461,21 @@ index 0000000..797481f
 +    conv_prim e;
 +    try {
 +        auto         eng    = ctx.engine_dnnl(stream);
-+        const dims   src_d  = { 1, m.IC, m.IH, m.IW };
-+        const dims   wei_d  = { m.OC, m.IC, m.KH, m.KW };
-+        const dims   dst_d  = { 1, m.OC, m.OH, m.OW };
++        const dims   src_d  = m.video ? dims{ 1, m.IC, m.ID, m.IH, m.IW } : dims{ m.MB, m.IC, m.IH, m.IW };
++        const dims   wei_d  = m.video ? dims{ m.OC, m.IC, m.KD, m.KH, m.KW } : dims{ m.OC, m.IC, m.KH, m.KW };
++        const dims   dst_d  = m.video ? dims{ 1, m.OC, m.OD, m.OH, m.OW } : dims{ m.MB, m.OC, m.OH, m.OW };
++        const tag    act_t  = m.video ? tag::ncdhw : tag::nchw;
++        const tag    wei_t  = m.video ? tag::oidhw : tag::oihw;
 +        const int64_t pr_h  = (m.OH - 1) * m.s1 + (m.KH - 1) * m.d1 + 1 - m.IH - m.p1;
 +        const int64_t pr_w  = (m.OW - 1) * m.s0 + (m.KW - 1) * m.d0 + 1 - m.IW - m.p0;
-+        e.src_plain         = dnnl::memory::desc(src_d, dt::f16, tag::nchw);
-+        e.wei_plain         = dnnl::memory::desc(wei_d, dt::f16, tag::oihw);
-+        e.dst_plain         = dnnl::memory::desc(dst_d, dt::f32, tag::nchw);
++        const int64_t pr_d  = (m.OD - 1) * m.s2 + (m.KD - 1) * m.d2 + 1 - m.ID - m.p2;
++        const dims   strides = m.video ? dims{ m.s2, m.s1, m.s0 } : dims{ m.s1, m.s0 };
++        const dims   dilates = m.video ? dims{ m.d2 - 1, m.d1 - 1, m.d0 - 1 } : dims{ m.d1 - 1, m.d0 - 1 };
++        const dims   pad_l   = m.video ? dims{ m.p2, m.p1, m.p0 } : dims{ m.p1, m.p0 };
++        const dims   pad_r   = m.video ? dims{ pr_d, pr_h, pr_w } : dims{ pr_h, pr_w };
++        e.src_plain         = dnnl::memory::desc(src_d, dt::f16, act_t);
++        e.wei_plain         = dnnl::memory::desc(wei_d, dt::f16, wei_t);
++        e.dst_plain         = dnnl::memory::desc(dst_d, dt::f32, act_t);
 +        e.bias_md           = dnnl::memory::desc({ m.OC }, dt::f32, tag::a);
 +        const auto src_any  = fmt == 0 ? e.src_plain : dnnl::memory::desc(src_d, dt::f16, tag::any);
 +        const auto wei_any  = fmt == 0 ? e.wei_plain : dnnl::memory::desc(wei_d, dt::f16, tag::any);
@@ -3262,15 +3483,31 @@ index 0000000..797481f
 +        dnnl::primitive_attr attr;
 +        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 +        attr.set_accumulation_mode(dnnl::accumulation_mode::strict);  // F32 sums, as the F32 GEMM of MUL_MAT
-+        auto pd = m.bias != nullptr ?
++        e.bias_post = m.bias != nullptr && m.out_scale != 1.f;
++        dnnl::post_ops po;
++        if (m.out_scale != 1.f) {
++            po.append_eltwise(dnnl::algorithm::eltwise_linear, m.out_scale, 0.f);
++            if (e.bias_post) {
++                e.bias_md = m.video ? dnnl::memory::desc({ 1, m.OC, 1, 1, 1 }, dt::f32, act_t) : dnnl::memory::desc({ 1, m.OC, 1, 1 }, dt::f32, act_t);
++                po.append_binary(dnnl::algorithm::binary_add, e.bias_md);
++            }
++        }
++        if (m.res != nullptr && m.res->data == m.out->data) {
++            po.append_sum(1.f);
++        } else if (m.res != nullptr) {
++            e.res_post = po.len();
++            po.append_binary(dnnl::algorithm::binary_add, e.dst_plain);
++        }
++        if (po.len() > 0) {
++            attr.set_post_ops(po);
++        }
++        auto pd = m.bias != nullptr && !e.bias_post ?
 +                      dnnl::convolution_forward::primitive_desc(
 +                          eng, dnnl::prop_kind::forward_inference, dnnl::algorithm::convolution_direct, src_any,
-+                          wei_any, e.bias_md, dst_any, dims{ m.s1, m.s0 }, dims{ m.d1 - 1, m.d0 - 1 },
-+                          dims{ m.p1, m.p0 }, dims{ pr_h, pr_w }, attr) :
++                          wei_any, e.bias_md, dst_any, strides, dilates, pad_l, pad_r, attr) :
 +                      dnnl::convolution_forward::primitive_desc(
 +                          eng, dnnl::prop_kind::forward_inference, dnnl::algorithm::convolution_direct, src_any,
-+                          wei_any, dst_any, dims{ m.s1, m.s0 }, dims{ m.d1 - 1, m.d0 - 1 }, dims{ m.p1, m.p0 },
-+                          dims{ pr_h, pr_w }, attr);
++                          wei_any, dst_any, strides, dilates, pad_l, pad_r, attr);
 +        e.prim       = dnnl::convolution_forward(pd);
 +        e.src_md     = pd.src_desc();
 +        e.wei_md     = pd.weights_desc();
@@ -3279,8 +3516,26 @@ index 0000000..797481f
 +        if (fmt != 0 && e.src_md != e.src_plain) {
 +            // straight from the F32 input: the reorder rounds to F16 (to nearest even) like IM2COL's conversion
 +            e.src_from_f32 = true;
-+            e.r_src = dnnl::reorder(dnnl::reorder::primitive_desc(
-+                eng, dnnl::memory::desc(src_d, dt::f32, tag::nchw), eng, e.src_md));
++            dnnl::primitive_attr ra;
++            if (m.in_scale != 1.f) {
++                ra.set_scales_mask(DNNL_ARG_FROM, 0);
++            }
++            if (m.before != nullptr) {
++                const int64_t d0 = m.before->ne[2];
++                const dims    before_d{ 1, m.IC, d0, m.IH, m.IW }, rest_d{ 1, m.IC, m.ID - d0, m.IH, m.IW };
++                e.before_part = e.src_md.submemory_desc(before_d, { 0, 0, 0, 0, 0 });
++                e.src_part    = e.src_md.submemory_desc(rest_d, { 0, 0, d0, 0, 0 });
++                e.r_before    = dnnl::reorder(dnnl::reorder::primitive_desc(
++                    eng, dnnl::memory::desc(before_d, dt::f32, act_t), eng, e.before_part, ra));
++                e.r_src       = dnnl::reorder(dnnl::reorder::primitive_desc(
++                    eng, dnnl::memory::desc(rest_d, dt::f32, act_t), eng, e.src_part, ra));
++            } else {
++                e.r_src = dnnl::reorder(dnnl::reorder::primitive_desc(
++                    eng, dnnl::memory::desc(src_d, dt::f32, act_t), eng, e.src_md, ra));
++            }
++        } else if (m.before != nullptr) {
++            g_conv_prims.emplace(key, conv_prim{});  // the CONCAT runs by itself
++            return nullptr;
 +        }
 +        if (e.wei_md != e.wei_plain) {
 +            e.wei_reorder = true;
@@ -3291,9 +3546,11 @@ index 0000000..797481f
 +            e.r_dst       = dnnl::reorder(dnnl::reorder::primitive_desc(eng, e.dst_md, eng, e.dst_plain));
 +        }
 +        e.ok = true;
-+        GGML_LOG_INFO("arq conv: %lld->%lld k%lldx%lld s%d p%d %lldx%lld fmt %d: %s%s%s%s\n", (long long) m.IC,
++        const std::string over_time = m.video ? " t" + std::to_string(m.KD) + " " + std::to_string(m.ID) + "->" + std::to_string(m.OD) :
++                                      m.MB > 1 ? " x" + std::to_string(m.MB) : "";
++        GGML_LOG_INFO("arq conv: %lld->%lld k%lldx%lld s%d p%d %lldx%lld%s fmt %d: %s%s%s%s\n", (long long) m.IC,
 +                      (long long) m.OC, (long long) m.KH, (long long) m.KW, m.s0, m.p0, (long long) m.IH,
-+                      (long long) m.IW, fmt, pd.impl_info_str(), e.src_from_f32 ? " +src reorder" : "",
++                      (long long) m.IW, over_time.c_str(), fmt, pd.impl_info_str(), e.src_from_f32 ? " +src reorder" : "",
 +                      e.wei_reorder ? " +wei reorder" : "", e.dst_reorder ? " +dst reorder" : "");
 +    } catch (const dnnl::error & err) {
 +        GGML_LOG_INFO("arq conv: no oneDNN convolution for %s: %s\n", key, err.what());
@@ -3303,6 +3560,64 @@ index 0000000..797481f
 +    return it->second.ok ? &it->second : nullptr;
 +}
 +
++// The buffers of one convolution of a video, in one block that the next convolution uses again. The pool of the device
++// keeps a buffer of every size it gave out, and those of a video differ from layer to layer: they grew to 10 GB, past the
++// memory of the GPU. It is a pool only so that it is asked to give its memory back when an allocation fails.
++struct video_block : ggml_sycl_pool {
++    queue_ptr  qptr;
++    char *     ptr  = nullptr;
++    size_t     size = 0;
++    std::mutex mutex;
++
++    video_block(queue_ptr q, int device) : qptr(q) { ggml_sycl_pool_register(device, this); }
++
++    size_t drop() {
++        const size_t released = size;
++        if (ptr != nullptr) {
++            qptr->wait();  // queued convolutions may still use it
++            ggml_sycl_free_device(ptr, *qptr);
++        }
++        ptr  = nullptr;
++        size = 0;
++        return released;
++    }
++
++    // the caller holds the mutex until its kernels are queued
++    void * alloc(size_t bytes, size_t * actual_size) override {
++        if (bytes > size) {
++            drop();
++            ptr  = (char *) ggml_sycl_malloc_device(bytes, *qptr, GGML_SYCL_MEM_POOL_LEG);
++            size = ptr != nullptr ? bytes : 0;
++        }
++        *actual_size = size;
++        return ptr;
++    }
++
++    void free(void *, size_t) override {}
++
++    size_t release_unused() override {
++        std::lock_guard<std::mutex> lock(mutex);
++        return drop();
++    }
++};
++
++char * video_buffers(ggml_backend_sycl_context & ctx, queue_ptr stream, size_t bytes, std::unique_lock<std::mutex> & lock) {
++    // never destroyed: the queues are gone when the program ends
++    static auto & blocks = *new std::unordered_map<int, video_block *>();
++    video_block *& block = blocks[ctx.device];
++    if (block == nullptr) {
++        block = new video_block(stream, ctx.device);
++    }
++    lock          = std::unique_lock<std::mutex>(block->mutex);
++    size_t actual = 0;
++    void * ptr    = block->alloc(bytes, &actual);
++    if (ptr == nullptr && ctx.pool().release_unused() > 0) {
++        ptr = block->alloc(bytes, &actual);
++    }
++    GGML_ASSERT(ptr != nullptr && "no device memory for a convolution");
++    return (char *) ptr;
++}
++
 +// runs the matched chain as one convolution into dst (F32, [OW, OH, OC] in memory order)
 +// w_alias: dst overlaps the weights (the graph may give the output the memory of a weight copy read last by the
 +// MUL_MAT), so the weights are copied first
@@ -3310,55 +3625,97 @@ index 0000000..797481f
 +              bool w_alias) {
 +    auto          eng = ctx.engine_dnnl(stream);
 +    auto          ds  = ctx.stream_dnnl(stream);
-+    const int64_t nx  = m.IC * m.IH * m.IW;
++    const int64_t nx  = m.MB * m.IC * m.ID * m.IH * m.IW;
 +
-+    ggml_sycl_pool_alloc<sycl::half> xh(ctx.pool());
++    const auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
++    char *     block   = nullptr;
++    std::unique_lock<std::mutex> using_block;
++    if (m.video || m.MB > 1) {
++        const size_t bytes = aligned(e.src_from_f32 ? e.src_md.get_size() : nx * sizeof(sycl::half)) +
++                             aligned(e.wei_reorder ? e.wei_md.get_size() : w_alias ? ggml_nbytes(m.w) : 0) +
++                             aligned(e.dst_reorder ? e.dst_md.get_size() : 0) + aligned(e.scratch_md.get_size());
++        block = video_buffers(ctx, stream, bytes, using_block);
++    }
++    // a video convolution takes the next part of its block, the others a buffer of the pool
++    const auto take = [&](ggml_sycl_pool_alloc<char> & buf, size_t bytes) -> void * {
++        if (block == nullptr) {
++            return buf.alloc(bytes);
++        }
++        char * part = block;
++        block += aligned(bytes);
++        return part;
++    };
++
++    ggml_sycl_pool_alloc<char>       xh(ctx.pool());
 +    ggml_sycl_pool_alloc<char>       src_buf(ctx.pool());
++    ggml_sycl_pool_alloc<float>      scale_buf(ctx.pool());
 +    void *                           src_ptr = nullptr;
 +    if (e.src_from_f32) {
-+        src_buf.alloc(e.src_md.get_size());
-+        src_ptr = src_buf.get();
-+        e.r_src.execute(ds, { { DNNL_ARG_FROM, dnnl::memory(dnnl::memory::desc({ 1, m.IC, m.IH, m.IW },
-+                                                                                  dnnl::memory::data_type::f32,
-+                                                                                  dnnl::memory::format_tag::nchw),
-+                                                              eng, m.x->data) },
-+                              { DNNL_ARG_TO, dnnl::memory(e.src_md, eng, src_ptr) } });
++        src_ptr = take(src_buf, e.src_md.get_size());
++        float * sp = nullptr;
++        if (m.in_scale != 1.f) {
++            sp = scale_buf.alloc(1);
++            stream->fill(sp, m.in_scale, 1);
++        }
++        const auto reorder = [&](const dnnl::reorder & r, const ggml_tensor * x, int64_t frames, const dnnl::memory::desc & to) {
++            const auto from = m.video ? dnnl::memory::desc({ 1, m.IC, frames, m.IH, m.IW }, dnnl::memory::data_type::f32,
++                                                           dnnl::memory::format_tag::ncdhw) :
++                                        dnnl::memory::desc({ m.MB, m.IC, m.IH, m.IW }, dnnl::memory::data_type::f32,
++                                                           dnnl::memory::format_tag::nchw);
++            std::unordered_map<int, dnnl::memory> ra;
++            ra.insert({ DNNL_ARG_FROM, dnnl::memory(from, eng, x->data) });
++            ra.insert({ DNNL_ARG_TO, dnnl::memory(to, eng, src_ptr) });
++            if (sp != nullptr) {
++                ra.insert({ DNNL_ARG_ATTR_SCALES | DNNL_ARG_FROM,
++                            dnnl::memory(dnnl::memory::desc({ 1 }, dnnl::memory::data_type::f32, dnnl::memory::format_tag::a),
++                                         eng, sp) });
++            }
++            r.execute(ds, ra);
++        };
++        if (m.before != nullptr) {
++            reorder(e.r_before, m.before, m.before->ne[2], e.before_part);
++            reorder(e.r_src, m.x, m.ID - m.before->ne[2], e.src_part);
++        } else {
++            reorder(e.r_src, m.x, m.ID, e.src_md);
++        }
 +    } else {
-+        // the same F32 -> F16 conversion as IM2COL
-+        sycl::half *  h = xh.alloc(nx);
++        // the same F32 -> F16 conversion as SCALE and IM2COL
++        const float   f = m.in_scale;
++        sycl::half *  h = (sycl::half *) take(xh, nx * sizeof(sycl::half));
 +        const float * x = (const float *) m.x->data;
-+        stream->parallel_for(sycl::range<1>(nx), [=](sycl::id<1> id) { h[id] = x[id]; });
++        stream->parallel_for(sycl::range<1>(nx), [=](sycl::id<1> id) { h[id] = x[id] * f; });
 +        src_ptr = h;
 +    }
 +    ggml_sycl_pool_alloc<char> wei_buf(ctx.pool());
 +    void *                     wei_ptr = m.w->data;
 +    if (e.wei_reorder) {
-+        wei_buf.alloc(e.wei_md.get_size());
-+        wei_ptr = wei_buf.get();
++        wei_ptr = take(wei_buf, e.wei_md.get_size());
 +        e.r_wei.execute(ds, { { DNNL_ARG_FROM, dnnl::memory(e.wei_plain, eng, m.w->data) },
 +                              { DNNL_ARG_TO, dnnl::memory(e.wei_md, eng, wei_ptr) } });
 +    } else if (w_alias) {
-+        wei_buf.alloc(ggml_nbytes(m.w));
-+        wei_ptr = wei_buf.get();
++        wei_ptr = take(wei_buf, ggml_nbytes(m.w));
 +        stream->memcpy(wei_ptr, m.w->data, ggml_nbytes(m.w));
 +    }
 +    ggml_sycl_pool_alloc<char> dst_buf(ctx.pool());
 +    void *                     dst_ptr = dst;
 +    if (e.dst_reorder) {
-+        dst_buf.alloc(e.dst_md.get_size());
-+        dst_ptr = dst_buf.get();
++        dst_ptr = take(dst_buf, e.dst_md.get_size());
 +    }
 +    ggml_sycl_pool_alloc<char> scratch(ctx.pool());
 +    void *                     scratch_ptr = nullptr;
 +    if (e.scratch_md.get_size() > 0) {
-+        scratch_ptr = scratch.alloc(e.scratch_md.get_size());
++        scratch_ptr = take(scratch, e.scratch_md.get_size());
 +    }
 +    std::unordered_map<int, dnnl::memory> args;
 +    args.insert({ DNNL_ARG_SRC, dnnl::memory(e.src_md, eng, src_ptr) });
 +    args.insert({ DNNL_ARG_WEIGHTS, dnnl::memory(e.wei_md, eng, wei_ptr) });
 +    args.insert({ DNNL_ARG_DST, dnnl::memory(e.dst_md, eng, dst_ptr) });
 +    if (m.bias != nullptr) {
-+        args.insert({ DNNL_ARG_BIAS, dnnl::memory(e.bias_md, eng, m.bias->data) });
++        args.insert({ e.bias_post ? DNNL_ARG_ATTR_MULTIPLE_POST_OP(1) | DNNL_ARG_SRC_1 : DNNL_ARG_BIAS,
++                      dnnl::memory(e.bias_md, eng, m.bias->data) });
++    }
++    if (e.res_post >= 0) {
++        args.insert({ DNNL_ARG_ATTR_MULTIPLE_POST_OP(e.res_post) | DNNL_ARG_SRC_1, dnnl::memory(e.dst_plain, eng, m.res->data) });
 +    }
 +    args.insert({ DNNL_ARG_SCRATCHPAD, dnnl::memory(e.scratch_md, eng, scratch_ptr) });
 +    e.prim.execute(ds, args);
@@ -3385,10 +3742,13 @@ index 0000000..797481f
 +    }
 +    char shape[96];
 +    snprintf(shape, sizeof(shape), "%lld->%lld k%lld s%d %lldx%lld%s", (long long) m.IC, (long long) m.OC,
-+             (long long) m.KH, m.s0, (long long) m.IH, (long long) m.IW, m.bias ? " +bias" : "");
++             (long long) m.KH, m.s0, (long long) m.IH, (long long) m.IW, m.bias ? m.res ? " +bias +res" : " +bias" : m.res ? " +res" : "");
 +    if (g_ggml_sycl_arq_conv == 2) {
 +        const int64_t              n = ggml_nelements(m.out);
 +        ggml_sycl_pool_alloc<float> tmp(ctx.pool(), n);
++        if (m.res != nullptr && e->res_post < 0) {
++            stream->memcpy(tmp.get(), m.res->data, n * sizeof(float));
++        }
 +        run_conv(ctx, stream, m, *e, tmp.get(), false);  // first: the ops below may write over the input
 +        for (int k = i; k <= m.last; ++k) {
 +            if (runs(g->nodes[k])) {
@@ -3408,7 +3768,7 @@ index 0000000..797481f
 +}
 +
 +// ---------------------------------------------------------------------------------------------------------------
-+// channel RMS norm: CONT(permute C innermost) + RMS_NORM + MUL(gamma) + CONT(permute back)
++// channel RMS norm: CONT(permute C innermost) + RMS_NORM + MUL(gamma) + CONT(permute back) [+ SILU]
 +
 +struct rms_match {
 +    const ggml_tensor * x     = nullptr;  // [W, H, T, C] F32 contiguous
@@ -3416,6 +3776,7 @@ index 0000000..797481f
 +    ggml_tensor *       out   = nullptr;  // [W, H, T, C] F32 contiguous
 +    int                 last  = -1;
 +    float               eps   = 0.f;
++    bool                silu  = false;
 +    int64_t             P = 0, C = 0;     // pixels (W * H * T), channels
 +};
 +
@@ -3433,7 +3794,7 @@ index 0000000..797481f
 +    // v1 = x with its dims (0, 1, 2, 3) moved to (1, 2, 3, 0): [C, W, H, T]
 +    if (v1->ne[0] != x->ne[3] || v1->ne[1] != x->ne[0] || v1->ne[2] != x->ne[1] || v1->ne[3] != x->ne[2] ||
 +        v1->nb[0] != x->nb[3] || v1->nb[1] != x->nb[0] || v1->nb[2] != x->nb[1] || v1->nb[3] != x->nb[2] ||
-+        x->ne[3] < 2 || x->ne[3] >= 1024) {
++        x->ne[3] < 2 || (x->ne[3] >= 1024 && (x->ne[2] == 1 || g_arq_vae_join == 0))) {
 +        return false;
 +    }
 +    const int j = next_run(g, i);
@@ -3484,11 +3845,84 @@ index 0000000..797481f
 +    m.last  = l;
 +    m.C     = x->ne[3];
 +    m.P     = x->ne[0] * x->ne[1] * x->ne[2];
++    const int s = next_run(g, l);
++    if (g_arq_vae_join != 0 && s >= 0) {
++        ggml_tensor * si = g->nodes[s];
++        if (si->op == GGML_OP_UNARY && ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == c2 &&
++            si->type == GGML_TYPE_F32 && ggml_is_contiguous(si) && ggml_are_same_shape(si, c2) &&
++            (si->data == x->data || !overlaps(si, x)) && !read_elsewhere(g, s, c2, { si })) {
++            m.silu = true;
++            m.out  = si;
++            m.last = s;
++        }
++    }
 +    return true;
++}
++
++// The norm, the gamma and the SILU in one pass. A work-item takes one pixel, so the reads of a sub-group are contiguous.
++// The squares are summed as the unfused kernel sums them: WARP_SIZE partial sums, then the same tree of additions.
++template <bool SILU>
++void run_rms_joined(ggml_backend_sycl_context & ctx, const rms_match & m, float * dst) {
++    static_assert(WARP_SIZE == 32 || WARP_SIZE == 16, "the partial sums are unrolled");
++    const float * x     = (const float *) m.x->data;
++    const float * gm    = (const float *) m.gamma->data;
++    const int     P     = (int) m.P;
++    const int     C     = (int) m.C;
++    const float   eps   = m.eps;
++    const size_t  group = 64;
++    ctx.stream()->parallel_for(
++        sycl::nd_range<1>((m.P + group - 1) / group * group, group),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            const int p = (int) it.get_global_id(0);
++            if (p >= P) {
++                return;
++            }
++            float         s[WARP_SIZE] = {};
++            const float * at           = x + p;
++            const int     whole        = C / WARP_SIZE * WARP_SIZE;
++            for (int c = 0; c < whole; c += WARP_SIZE) {
++#pragma unroll
++                for (int k = 0; k < WARP_SIZE; ++k) {
++                    const float v = at[(int64_t) (c + k) * P];
++                    s[k] += v * v;
++                }
++            }
++#pragma unroll
++            for (int k = 0; k < WARP_SIZE; ++k) {
++                if (whole + k < C) {
++                    const float v = at[(int64_t) (whole + k) * P];
++                    s[k] += v * v;
++                }
++            }
++#pragma unroll
++            for (int half = WARP_SIZE / 2; half > 0; half /= 2) {
++#pragma unroll
++                for (int k = 0; k < half; ++k) {
++                    s[k] += s[k + half];
++                }
++            }
++            const float mean  = s[0] / C;
++            const float scale = sycl::rsqrt(mean + eps);
++            for (int c = 0; c < C; ++c) {
++#pragma clang fp reassociate(off)
++                const int64_t o = (int64_t) c * P + p;
++                const float   n = scale * x[o];
++                const float   v = n * gm[c];
++                dst[o]          = SILU ? op_silu(v) : v;
++            }
++        });
 +}
 +
 +// RMS_NORM with the kernel of the unfused op (reading the channels with a stride), then MUL(gamma) in place
 +void run_rms(ggml_backend_sycl_context & ctx, const rms_match & m, float * dst) {
++    if (g_arq_vae_join != 0) {
++        if (m.silu) {
++            run_rms_joined<true>(ctx, m, dst);
++        } else {
++            run_rms_joined<false>(ctx, m, dst);
++        }
++        return;
++    }
 +    const ggml_tensor * x = m.x;
 +    ggml_sycl_arq_rms_norm_channels(ctx, (const float *) x->data, dst, x->ne[0], x->ne[1], x->ne[2], m.C, m.eps);
 +    const float * gm = (const float *) m.gamma->data;
@@ -3526,13 +3960,105 @@ index 0000000..797481f
 +    return m.last - i;
 +}
 +
++// ---------------------------------------------------------------------------------------------------------------
++// copies: a CONT of a slice or of a permuted tensor, and an UPSCALE to twice the width and height. The kernels of ggml
++// work out the position of every element with divisions, and reach a third of the bandwidth of the memory.
++
++bool try_copy(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
++    const ggml_tensor * src = dst->src[0];
++    if (g_arq_vae_join == 0 || dst->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
++        ggml_is_contiguous(src) || !ggml_are_same_shape(src, dst) || ggml_nelements(dst) > INT32_MAX) {
++        return false;
++    }
++    // the dimensions, with those that follow each other in the memory of both tensors as one
++    int64_t n[4] = { 1, 1, 1, 1 }, step[4] = { 0, 0, 0, 0 };
++    int     dims = 0;
++    for (int d = 0; d < 4; ++d) {
++        if (src->nb[d] % sizeof(float) != 0) {
++            return false;
++        }
++        if (dst->ne[d] == 1) {
++            continue;
++        }
++        const int64_t s = src->nb[d] / sizeof(float);
++        if (dims > 0 && s == step[dims - 1] * n[dims - 1]) {
++            n[dims - 1] *= dst->ne[d];
++        } else {
++            n[dims]      = dst->ne[d];
++            step[dims++] = s;
++        }
++    }
++    // a work-item takes one element; a short innermost dimension joins the next one
++    int shift = -1;
++    if (n[0] < 16) {
++        for (int k = 1; k < 4; ++k) {
++            shift = n[0] == (int64_t) 1 << k ? k : shift;
++        }
++        if (shift < 0) {
++            return false;
++        }
++    }
++    const int64_t row   = shift < 0 ? n[0] : n[0] * n[1];
++    const int64_t rows  = shift < 0 ? n[1] : n[2];
++    const int64_t outer = shift < 0 ? n[2] * n[3] : n[3];
++    const int64_t s0 = step[0], s1 = shift < 0 ? step[1] : step[2], s2 = shift < 0 ? step[2] : step[3], s3 = step[3];
++    const int64_t inner = step[1], n2 = n[2], mask = n[0] - 1;
++    const size_t  group = row >= 1024 ? 256 : row >= 64 ? 64 : 16;
++    const float * x     = (const float *) src->data;
++    float *       y     = (float *) dst->data;
++    const sycl::nd_range<3> range({ (size_t) outer, (size_t) rows, (row + group - 1) / group * group }, { 1, 1, group });
++    if (shift < 0) {
++        ctx.stream()->parallel_for(range, [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
++            const int64_t i = it.get_global_id(2), r = it.get_global_id(1), o = it.get_global_id(0);
++            if (i < row) {
++                y[(o * rows + r) * row + i] = x[o / n2 * s3 + o % n2 * s2 + r * s1 + i * s0];
++            }
++        });
++    } else {
++        ctx.stream()->parallel_for(range, [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
++            const int64_t i = it.get_global_id(2), r = it.get_global_id(1), o = it.get_global_id(0);
++            if (i < row) {
++                y[(o * rows + r) * row + i] = x[o * s2 + r * s1 + (i >> shift) * inner + (i & mask) * s0];
++            }
++        });
++    }
++    return true;
++}
++
++bool try_upscale(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
++    const ggml_tensor * src = dst->src[0];
++    if (g_arq_vae_join == 0 || dst->op_params[0] != GGML_SCALE_MODE_NEAREST || dst->type != GGML_TYPE_F32 ||
++        src->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || !ggml_is_contiguous(src) || dst->ne[0] != 2 * src->ne[0] ||
++        dst->ne[1] != 2 * src->ne[1] || dst->ne[2] != src->ne[2] || dst->ne[3] != src->ne[3]) {
++        return false;
++    }
++    const int64_t W = src->ne[0], H = src->ne[1], N = src->ne[2] * src->ne[3];
++    const size_t  group = 16;
++    const float * x     = (const float *) src->data;
++    float *       y     = (float *) dst->data;
++    ctx.stream()->parallel_for(
++        sycl::nd_range<3>({ (size_t) N, (size_t) H, (W + group - 1) / group * group }, { 1, 1, group }),
++        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
++            const int64_t i = it.get_global_id(2), r = it.get_global_id(1), o = it.get_global_id(0);
++            if (i < W) {
++                const float         v  = x[(o * H + r) * W + i];
++                const sycl::float2  vv = { v, v };
++                sycl::float2 *      at = (sycl::float2 *) (y + (o * H + r) * 4 * W);
++                at[i]                  = vv;
++                at[i + W]              = vv;
++            }
++        });
++    return true;
++}
++
 +}  // namespace
 +
 +int ggml_sycl_arq_vae_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i,
 +                           const std::function<void(ggml_tensor *)> & compute) {
 +    read_env();
 +    const ggml_tensor * node = cgraph->nodes[i];
-+    if (node->op == GGML_OP_IM2COL) {
++    if (node->op == GGML_OP_IM2COL || node->op == GGML_OP_SCALE || node->op == GGML_OP_PAD ||
++        node->op == GGML_OP_CONV_3D || node->op == GGML_OP_CONCAT) {
 +        return try_conv(ctx, cgraph, i, compute);
 +    }
 +    if (node->op == GGML_OP_CONT) {
@@ -3540,20 +4066,26 @@ index 0000000..797481f
 +    }
 +    return -1;
 +}
++
++bool ggml_sycl_arq_copy(ggml_backend_sycl_context & ctx, const ggml_tensor * node) {
++    read_env();
++    return node->op == GGML_OP_CONT ? try_copy(ctx, node) : node->op == GGML_OP_UPSCALE && try_upscale(ctx, node);
++}
 diff --git a/src/ggml-sycl/arq-vae.hpp b/src/ggml-sycl/arq-vae.hpp
 new file mode 100644
-index 0000000..11426e0
+index 0000000..cc83d0a
 --- /dev/null
 +++ b/src/ggml-sycl/arq-vae.hpp
-@@ -0,0 +1,19 @@
-+// ArQ v0.10.0: fused paths for the Wan / Qwen-Image VAE on Intel GPUs (arq-vae.cpp).
+@@ -0,0 +1,24 @@
++// ArQ: fused paths for the Wan / Qwen-Image VAE on Intel GPUs (arq-vae.cpp).
 +#pragma once
 +
 +#include <functional>
 +
 +#include "common.hpp"
 +
-+// GGML_SYCL_ARQ_CONV: 1 (default) runs IM2COL (2D, F16) + MUL_MAT [+ CONT] [+ ADD(bias)] as one oneDNN convolution,
++// GGML_SYCL_ARQ_CONV: 1 (default) runs [SCALE +] IM2COL (2D, F16) + MUL_MAT [+ CONT] [+ SCALE] [+ ADD(bias)] as one oneDNN
++// convolution (and CONV_3D, for the VAE of a video),
 +// 0 keeps the ops, 2 runs both and logs how far the fused result is from the ops' result (the ops' result is kept).
 +extern int g_ggml_sycl_arq_conv;
 +// GGML_SYCL_ARQ_VAE_RMS: 1 (default) runs the VAE's channel RMS norm, CONT(permute) + RMS_NORM + MUL + CONT(permute
@@ -3565,6 +4097,10 @@ index 0000000..11426e0
 +// (for the compare modes).
 +int ggml_sycl_arq_vae_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i,
 +                           const std::function<void(ggml_tensor *)> & compute);
++
++// Runs a CONT of a slice or a permuted tensor, or an UPSCALE by two, with a kernel that does not divide to find each
++// element (the values are the same). For the nodes that no chain takes. False when the node is not one of them.
++bool ggml_sycl_arq_copy(ggml_backend_sycl_context & ctx, const ggml_tensor * node);
 diff --git a/src/ggml-sycl/common.cpp b/src/ggml-sycl/common.cpp
 index 44cfede..18c751e 100644
 --- a/src/ggml-sycl/common.cpp
@@ -4918,7 +5454,7 @@ index 7b53e3d..f60736f 100644
              get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
              src1_i32, (float *)dst->data, ctx.stream());
 diff --git a/src/ggml-sycl/ggml-sycl.cpp b/src/ggml-sycl/ggml-sycl.cpp
-index f9013ad..82834ef 100644
+index f9013ad..5251c2c 100644
 --- a/src/ggml-sycl/ggml-sycl.cpp
 +++ b/src/ggml-sycl/ggml-sycl.cpp
 @@ -24,6 +24,8 @@
@@ -5461,7 +5997,7 @@ index f9013ad..82834ef 100644
          ggml_tensor * node = cgraph->nodes[i];
          if (ggml_sycl_is_view_or_noop(node)) {
              continue;
-@@ -6681,6 +6996,39 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+@@ -6681,12 +6996,49 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
          if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
              continue;
          }
@@ -5476,8 +6012,9 @@ index f9013ad..82834ef 100644
 +        }
 +        ggml_sycl_arq_v_check(*sycl_ctx, node);  // ArQ v0.9.0
 +
-+        // ArQ v0.10.0: VAE convolutions and channel RMS norms (arq-vae.cpp)
-+        if (node->op == GGML_OP_IM2COL || node->op == GGML_OP_CONT) {
++        // ArQ: VAE convolutions and channel RMS norms (arq-vae.cpp)
++        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_IM2COL || node->op == GGML_OP_CONT || node->op == GGML_OP_PAD ||
++            node->op == GGML_OP_CONV_3D || node->op == GGML_OP_CONCAT) {
 +            const int vae_skip = ggml_sycl_arq_vae_fuse(*sycl_ctx, cgraph, i, [sycl_ctx](ggml_tensor * n) {
 +                ggml_sycl_compute_forward(*sycl_ctx, n);
 +            });
@@ -5501,7 +6038,16 @@ index f9013ad..82834ef 100644
  
          const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
          if (nodes_to_skip != 0) {
-@@ -6784,6 +7132,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             i += nodes_to_skip;
+             continue;
+         }
++        if ((node->op == GGML_OP_CONT || node->op == GGML_OP_UPSCALE) && ggml_sycl_arq_copy(*sycl_ctx, node)) {
++            continue;
++        }
+ #ifndef NDEBUG
+         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+@@ -6784,6 +7136,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
          }
          GGML_ASSERT(ok);
      }
@@ -5509,7 +6055,7 @@ index f9013ad..82834ef 100644
  }
  
  #ifdef GGML_SYCL_GRAPH
-@@ -7354,6 +7703,16 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7354,6 +7707,16 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
  
                  ggml_type src0_type = op->src[0]->type;
  
@@ -5526,7 +6072,7 @@ index f9013ad..82834ef 100644
                  // TODO: The configuration below needs more work to be supported with oneDNN
                  if (ggml_is_permuted(a) && !ggml_is_contiguous(a) &&
                      a->ne[2] > 1 && a->ne[3] > 1 && src0_type == GGML_TYPE_F16) {
-@@ -7386,6 +7745,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7386,6 +7749,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_GET_ROWS:
              {
                  switch (op->src[0]->type) {
@@ -5535,7 +6081,7 @@ index f9013ad..82834ef 100644
                      case GGML_TYPE_I32:
                      case GGML_TYPE_F16:
                      case GGML_TYPE_BF16:
-@@ -7466,6 +7827,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7466,6 +7831,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  ggml_type src0_type = op->src[0]->type;
                  ggml_type src1_type = op->src[1]->type;
  
@@ -5557,7 +6103,7 @@ index f9013ad..82834ef 100644
                  if (src0_type == GGML_TYPE_F16) {
                      if (src1_type == GGML_TYPE_Q2_K ||
                          src1_type == GGML_TYPE_Q3_K ||
-@@ -8161,9 +8537,59 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
+@@ -8161,9 +8541,59 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
  catch (const sycl::exception &) { return false; }
  catch (...)                     { return false; }
  

@@ -45,7 +45,7 @@ public sealed class McpHandler(IArqBackend backend)
         props["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out to use ArQ UI's setting." };
         props["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of images (each with the next seed). Default 1." };
         props["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first image. Leave out for a random one." };
-        props["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the image differs a little from the normal one with the same seed (some steps are estimated from the ones before, and the last ones leave out the negative prompt). false: the normal image. Leave out to use ArQ UI's setting." };
+        props["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the image differs a little from the normal one with the same seed (some steps are estimated from the ones before, and the last ones leave out the negative prompt, except with a sampler that adds new noise at every step). false: the normal image. Leave out to use ArQ UI's setting." };
         props["precision"] = new JsonObject
         {
             ["type"] = "string",
@@ -119,7 +119,7 @@ public sealed class McpHandler(IArqBackend backend)
                     ["count"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = ApiRequests.MaxCount, ["description"] = "Number of videos (each with the next seed). Default 1." },
                     ["seed"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["description"] = "Seed for the first video. Leave out for a random one." },
                     ["steps"] = new JsonObject { ["type"] = "integer", ["minimum"] = 2, ["maximum"] = ApiRequests.MaxSteps, ["description"] = "Sampling steps. Leave out for the model's own (4 or 20)." },
-                    ["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the video differs a little from the normal one with the same seed (with 20 steps some take the result of the one before and the last ones leave out the negative prompt; with 4 steps no step is left out, only the LoRA and the decoding are computed in a shorter way). false: the normal video. Leave out to use ArQ UI's setting." },
+                    ["fast"] = new JsonObject { ["type"] = "boolean", ["description"] = "true: faster, but the video differs a little from the normal one with the same seed (with 20 steps some take the result of the one before and the last ones leave out the negative prompt; with 4 steps no step is left out; after the first steps each frame looks only at some of the others, and the LoRA and the decoding are computed in a shorter way). false: the normal video. Leave out to use ArQ UI's setting." },
                 },
             },
         },

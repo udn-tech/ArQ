@@ -74,15 +74,26 @@ def _cache(src: str) -> str:
     return call.split("cache = ", 1)[1].rstrip().removesuffix(")") if "cache = " in call else ""
 
 
-def test_fast_mode_adds_only_the_step_cache():
-    """One true / false field. Without it the script is the one from before; with it only sample() differs."""
+PIECES = ', extra_args = "arq_pieces=1"'
+
+
+def test_fast_mode_adds_only_the_step_cache_and_for_25xx_larger_vae_pieces():
+    """One true / false field. Without it the script is the one from before."""
     assert EditParams().fast is False and qwen_edit.Edit21Params().fast is False
     for params, render in ((EditParams, qwen_edit.render_script),
                            (qwen_edit.Edit21Params, qwen_edit.render_script_21)):
         off, on = render(params(steps=8)), render(params(steps=8, fast=True))
         assert render(params(steps=8, fast=False)) == off
         assert _cache(off) == "" and check_dgl.check(on) == []
-        assert _cache(on) != "" and on.replace(qwen_edit.fast_cache(8, params().eta), "") == off
+        assert _cache(on) != "" and on.replace(qwen_edit.fast_cache(8, params().eta), "").replace(PIECES, "") == off
+        assert (PIECES in on) is (params is EditParams) and PIECES not in off
+
+
+@pytest.mark.parametrize("tile", [0, 512, 768])
+def test_a_given_vae_tile_is_kept_in_fast_mode(tile):
+    on = qwen_edit.render_script(EditParams(steps=8, fast=True, vae_tile=tile))
+    assert PIECES not in on and (f"tile_size_w = {tile}, tile_size_h = {tile})" in on) is (tile > 0)
+    assert qwen_edit.vae_tiling(None, False) == qwen_edit.vae_tiling(512, True)
 
 
 def test_fast_mode_follows_the_sampler():

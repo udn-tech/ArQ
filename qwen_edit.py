@@ -117,8 +117,8 @@ class EditParams:
     # attention of the diffusion model (auto picks the faster one on a small probe; its buffer passes 10 GB at 1 MP)
     attention: str = "flash"
     ref_megapixels: float = 1.0      # area of the reference latent (1024² = 1.0 in the workflow; smaller is faster)
-    # VAE tile size (pixels; 0 = no tiles; 1 MP in one go takes more than 16 GB)
-    vae_tile: int = 512
+    # VAE tile size (pixels; 0 = no tiles; 1 MP in one go takes more than 16 GB; None: see vae_tiling)
+    vae_tile: int | None = None
     save_path: str = ""              # for sd-cli: save the image to this path (empty: return a PNG)
     fast: bool = False               # fast mode: skip some steps (see fast_cache). The image changes a little
     auto_8bit: bool = False          # the name of v1.7.0 for precision "auto"
@@ -204,6 +204,19 @@ def fast_cache(steps: int, eta: float) -> str:
     return f",\n                    cache = cache({args})"
 
 
+def vae_tiling(tile: int | None, fast: bool = False) -> str:
+    """The tiling argument of vae_encode() and vae_decode().
+
+    Without a size: tiles of 512, and in fast mode (25xx only) as few pieces as fit in memory
+    (get_tile_sizes() in vae.hpp).
+    """
+    if tile is not None and tile <= 0:
+        return ""
+    size = 512 if tile is None else int(tile)
+    pieces = ', extra_args = "arq_pieces=1"' if fast and tile is None else ""
+    return f", tiling = tiling(tile_size_w = {size}, tile_size_h = {size}{pieces})"
+
+
 FAST_GUIDED_PERCENT = 55
 
 
@@ -214,7 +227,7 @@ def fast_schedule(steps: int, cfg: float, eta: float) -> str:
     colors are settled by then. Not with a sampler that adds noise (eta > 0): "spectrum" would start again there and
     compute a step more, so nothing is gained.
     """
-    if cfg == 1.0 or steps < FAST_MIN_STEPS or eta > 0:
+    if cfg <= 1.0 or steps < FAST_MIN_STEPS or eta > 0:
         return ""
     values = [cfg if 100 * i < FAST_GUIDED_PERCENT * steps else 1.0 for i in range(steps)]
     return f", schedule = [{', '.join(_num(v) for v in values)}]"
@@ -262,8 +275,7 @@ def render_script(p: EditParams) -> str:
                       "    out_w = math::floor(scaled[0] / 8.0) * 8\n"
                       "    out_h = math::floor(scaled[1] / 8.0) * 8\n")
 
-    tiling_arg = (f", tiling = tiling(tile_size_w = {int(p.vae_tile)}, tile_size_h = {int(p.vae_tile)})"
-                  if p.vae_tile > 0 else "")
+    tiling_arg = vae_tiling(p.vae_tile, p.fast)
     lora_lines = "".join(
         f'    model_l{i} = apply_lora(model_l{i - 1}, load_lora({_q(lo.path)}),\n'
         f'                            weight = {_num(lo.weight)}, mode = "merge")\n'
@@ -462,8 +474,7 @@ def render_script_21(p: Edit21Params) -> str:
         main_args = ", ".join([*names, "prompt", "negative"])
         prompt_lines = ""
         finish = '    return image::encode(pixels, format = "png")'
-    tiling_arg = (f", tiling = tiling(tile_size_w = {int(p.vae_tile)}, tile_size_h = {int(p.vae_tile)})"
-                  if p.vae_tile > 0 else "")
+    tiling_arg = vae_tiling(p.vae_tile)
     # Area of the references. With a fixed output size they get the same area (another size shifts the edit a little)
     pixel_count = float(p.width * p.height) if p.width and p.height else p.megapixels * 1048576.0
     encode_tiling = tiling_arg if pixel_count > VAE21_WHOLE_ENCODE else ""
@@ -717,13 +728,14 @@ def _workflow_main(a: argparse.Namespace) -> int:
             images[key] = f.read()
     runtime = a.runtime if a.runtime != "auto" else ("21" if workflow_is_21(workflow) else "25xx")
     server = _pick_server(a, runtime)
-    vae_tile = a.vae_tile if a.vae_tile is not None else 512
     values = json.loads(a.values) if a.values else {}
     for key in ("prompt", "negative", "seed", "steps", "cfg"):
         if getattr(a, key) is not None:
             values[key] = getattr(a, key)
-    options = {"vae_tile": vae_tile, "ref_megapixels": a.ref_megapixels, "multi_gpu": a.multi_gpu,
+    options = {"ref_megapixels": a.ref_megapixels, "multi_gpu": a.multi_gpu,
                "device": a.device, "device2": a.device2, "params_backend": a.params_backend, "attention": a.attention}
+    if a.vae_tile is not None:
+        options["vae_tile"] = a.vae_tile
     if a.fast:
         options["fast"] = True
     if a.precision or a.auto_8bit:
@@ -838,7 +850,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--params-backend", default="cpu")
     ap.add_argument("--attention", default="flash", choices=["auto", "flash", "off"])
     ap.add_argument("--ref-megapixels", type=float, default=1.0, help="area of the reference latent (workflow: 1.0)")
-    ap.add_argument("--vae-tile", type=int, default=None, help="VAE tile (pixels; 0 = no tiles; default 512)")
+    ap.add_argument("--vae-tile", type=int, default=None,
+                    help="VAE tile (pixels; 0 = no tiles; default 512, and larger pieces with --fast for 25xx)")
     ap.add_argument("--fast", action="store_true",
                     help="fast mode: some steps are estimated from the ones before (the image changes a little)")
     ap.add_argument("--precision", default="", choices=PRECISIONS,
@@ -876,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
                    model=value(a.model, AIO_DEFAULT), text_encoder=value(a.text_encoder, ""), vae=value(a.vae, ""),
                    loras=_parse_loras(a.lora), ref_timestep_zero=a.ref_timestep_zero, device=a.device,
                    device2=a.device2, multi_gpu=a.multi_gpu, params_backend=a.params_backend, attention=a.attention,
-                   vae_tile=value(a.vae_tile, 512), ref_megapixels=a.ref_megapixels,
+                   vae_tile=a.vae_tile, ref_megapixels=a.ref_megapixels,
                    save_path=a.save_path, fast=a.fast, precision=a.precision, auto_8bit=a.auto_8bit)
     if a.print_script:
         print(render_script(p))

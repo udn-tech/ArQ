@@ -1713,22 +1713,21 @@ index 8eab443..1c68f78 100644
          active.complete(result, result_out);
      });
 diff --git a/src/dgl/ops/predictor.cpp b/src/dgl/ops/predictor.cpp
-index aee3cb1..5a12f3b 100644
+index aee3cb1..429eca6 100644
 --- a/src/dgl/ops/predictor.cpp
 +++ b/src/dgl/ops/predictor.cpp
-@@ -1,6 +1,11 @@
+@@ -1,6 +1,10 @@
  #include "dgl/ops/predictor.h"
  
  #include <algorithm>
 +#include <cmath>
 +#include <exception>
 +#include <thread>
-+#include "core/arq_weights.hpp"
 +#include "core/cfg_parallel.h"
  
  #include "dgl/models/animatediff.h"
  #include "dgl/models/circular_axes.h"
-@@ -574,10 +579,93 @@ namespace sd::dgl::ops {
+@@ -574,10 +578,93 @@ namespace sd::dgl::ops {
              return prediction.output;
          }
  
@@ -1822,7 +1821,7 @@ index aee3cb1..5a12f3b 100644
              const auto& pos = denoised(*branches.positive);
              if (branches.image_only) {
                  const auto& neg = denoised(*branches.negative);
-@@ -585,9 +673,12 @@ namespace sd::dgl::ops {
+@@ -585,9 +672,12 @@ namespace sd::dgl::ops {
                  return {{}, neg + (img - neg) * branches.image_scale + (pos - img) * scale};
              }
              if (scale == 1.f)
@@ -1837,20 +1836,23 @@ index aee3cb1..5a12f3b 100644
          }
  
          Result apg(const ApgPredictor& node) {
-@@ -700,6 +791,38 @@ namespace sd::dgl::ops {
+@@ -700,6 +790,59 @@ namespace sd::dgl::ops {
          return result;
      }
  
 +    void PredictionExecution::arq_prepare_timesteps(const Tensor<float>& x) {
-+        auto& resources = *resources_;
-+        // Weights held smaller than in the file (arq_weights.hpp) mean that memory is short: the modulation weights would
-+        // be read from the file at every step that is new, so they are used once here even when the cache will skip some.
-+        arq::weights::Choice held;
-+        const bool memory_short = arq::weights::picks().last(held) && held.packed;
-+        if (x.dim() != 4 || x.shape().back() != 1 ||
-+            (!memory_short && resources.options.cache && resources.options.cache->mode != SD_CACHE_DISABLED))
++        auto& resources   = *resources_;
++        const auto* cache = resources.options.cache;
++        const auto mode   = cache ? cache->mode : SD_CACHE_DISABLED;
++        // Which steps these two skip follows from the settings alone, so only the others are prepared. The remaining
++        // modes decide by the values of the step. A step that is guessed wrong computes its modulation by itself.
++        const bool foreseen = mode == SD_CACHE_SPECTRUM || mode == SD_CACHE_TAYLORSEER;
++        if (x.dim() != 4 || x.shape().back() != 1 || (mode != SD_CACHE_DISABLED && !foreseen))
 +            return;
 +        const Tensor<float> empty;
++        const Tensor<float> dot({1});
++        auto spectrum = resources.spectrum;
++        std::map<const models::DenoisingParameterization*, sd_sample::ConditionCacheRuntime> caches;
 +        std::map<models::DiT*, std::pair<const ModelPredictor*, std::vector<float>>> plans;
 +        for (size_t i = 0; i + 1 < resources.sigmas.size(); ++i) {
 +            const float sigma = resources.sigmas[i];
@@ -1858,7 +1860,25 @@ index aee3cb1..5a12f3b 100644
 +            step.index         = static_cast<int>(i) + 1;
 +            step.schedule_size = resources.sigmas.size();
 +            step.solver_index  = step.index;
-+            for (const auto* leaf : active_prediction(root_, sigma, step, resources.options.need_unconditional).models) {
++            const auto active  = active_prediction(root_, sigma, step, resources.options.need_unconditional);
++            if (mode == SD_CACHE_SPECTRUM) {
++                if (!spectrum.predict(active, dot.shape(), step).empty())
++                    continue;
++                spectrum.record(dot, step);
++            }
++            for (const auto* leaf : active.models) {
++                if (mode == SD_CACHE_TAYLORSEER) {
++                    const auto* parameterization = &leaf->resolved_parameterization();
++                    if (!caches.count(parameterization)) {
++                        resources.prepare_predictor(*leaf);
++                        caches.emplace(parameterization, resources.caches.at(parameterization));
++                    }
++                    sd_sample::SampleStepCacheDispatcher rehearsal(caches.at(parameterization), step.solver_index, sigma);
++                    Tensor<float> reused;
++                    if (rehearsal.before_condition(&leaf->condition, dot, &reused))
++                        continue;
++                    rehearsal.after_condition(&leaf->condition, dot, dot);
++                }
 +                auto& plan = plans[&leaf->dit()];
 +                if (plan.first == nullptr)
 +                    plan.first = leaf;
@@ -3173,10 +3193,10 @@ index e97aff0..edbef0c 100644
      }
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..492d578
+index 0000000..948bde1
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
-@@ -0,0 +1,2050 @@
+@@ -0,0 +1,2054 @@
 +// ArQ: turn a ComfyUI workflow (API format) for the Qwen-Image family into a DGL program.
 +//
 +// The builder does not translate nodes one by one. It walks back from the save node, checks that
@@ -3257,6 +3277,7 @@ index 0000000..492d578
 +    // Settings that a workflow does not carry. Defaults are the same as qwen_edit.py.
 +    struct Options {
 +        int vae_tile              = 512;
++        bool vae_tile_given       = false;
 +        double ref_megapixels     = 1.0;
 +        std::string multi_gpu     = "none";
 +        std::string device        = "SYCL0";
@@ -4347,7 +4368,9 @@ index 0000000..492d578
 +        inline std::string tiling_arg(const Options& o) {
 +            if (o.vae_tile <= 0)
 +                return "";
-+            return ", tiling = tiling(tile_size_w = " + std::to_string(o.vae_tile) + ", tile_size_h = " + std::to_string(o.vae_tile) + ")";
++            // fast mode, when no tile was asked for: fewer, larger pieces for images that fit (get_tile_sizes in vae.hpp)
++            const std::string pieces = o.fast && !o.vae_tile_given ? ", extra_args = \"arq_pieces=1\"" : "";
++            return ", tiling = tiling(tile_size_w = " + std::to_string(o.vae_tile) + ", tile_size_h = " + std::to_string(o.vae_tile) + pieces + ")";
 +        }
 +
 +        inline std::string source_var(const std::string& input) {
@@ -4609,7 +4632,7 @@ index 0000000..492d578
 +
 +        inline std::string fast_schedule(const Plan& p) {
 +            const size_t steps = p.sigmas.size() - 1;
-+            if (!p.options.fast || !p.use_negative || steps < FAST_MIN_STEPS || p.sampler.eta > 0)
++            if (!p.options.fast || !p.use_negative || p.sampler.cfg <= 1.0 || steps < FAST_MIN_STEPS || p.sampler.eta > 0)
 +                return "";
 +            std::string out;
 +            for (size_t i = 0; i < steps; ++i)
@@ -4872,6 +4895,7 @@ index 0000000..492d578
 +                if (!v.is_number_integer() || v.get<long long>() < 0 || v.get<long long>() > 4096)
 +                    throw bad("vae_tile must be an integer from 0 to 4096");
 +                o.vae_tile = v.get<int>();
++                o.vae_tile_given = true;
 +            } else if (k == "ref_megapixels") {
 +                if (!v.is_number() || !(v.get<double>() > 0.0) || v.get<double>() > 16.0)
 +                    throw bad("ref_megapixels must be a number above 0 and at most 16");
@@ -7135,3 +7159,39 @@ index 65ec054..872bfa7 100644
          update_budgets();
          place_models();
          if (!models_.empty()) {
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index 68e88d4..7cd69d3 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -5,6 +5,7 @@
+ #include "model/vae/geometry.hpp"
+ 
+ #include <cmath>
++#include <cstring>
+ #include <limits>
+ 
+ #include "core/tensor_ggml.hpp"
+@@ -208,6 +209,23 @@ public:
+         }
+         const int scale_factor = get_scale_factor();
+         tile_overlap           = std::max(std::min(tiling.target_overlap, 0.5f), 0.0f);
++        // ArQ: an image is cut along its longer side only, into as few pieces as fit in memory, which overlap by 128
++        // pixels. Square tiles that overlap by half compute every pixel more than twice.
++        if (tiling.extra_tiling_args != nullptr && std::strstr(tiling.extra_tiling_args, "arq_pieces=1") != nullptr) {
++            constexpr int64_t LARGEST = 640 * 1024, MOST = 4;  // pixels of a piece
++            const int64_t along = std::max(latent_w, latent_h), across = std::min(latent_w, latent_h);
++            const int64_t shared = 128 / scale_factor, pixels = int64_t(scale_factor) * scale_factor;
++            for (int64_t pieces = 1; pieces <= MOST; ++pieces) {
++                const int64_t size = (along + (pieces - 1) * shared + pieces - 1) / pieces;
++                if (size * across * pixels > LARGEST)
++                    continue;
++                if (pieces > 1)
++                    tile_overlap = 1.f - float(along - size) / float((pieces - 1) * size);
++                tile_size_w = int(latent_w >= latent_h ? size : across);
++                tile_size_h = int(latent_w >= latent_h ? across : size);
++                return true;
++            }
++        }
+         auto get_tile_size     = [&](int requested_size, double factor, int64_t latent_size, int& tile_size) {
+             if (requested_size < 0 || !std::isfinite(factor) || factor < 0.0) {
+                 LOG_ERROR("VAE tile sizes and relative sizes must be finite and non-negative");

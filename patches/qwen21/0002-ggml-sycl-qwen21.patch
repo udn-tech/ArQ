@@ -27,10 +27,10 @@ index 8312a83..943e3ee 100644
  if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
 diff --git a/src/ggml-sycl/arq-fused.cpp b/src/ggml-sycl/arq-fused.cpp
 new file mode 100644
-index 0000000..9bdb1c3
+index 0000000..949c34c
 --- /dev/null
 +++ b/src/ggml-sycl/arq-fused.cpp
-@@ -0,0 +1,2021 @@
+@@ -0,0 +1,2084 @@
 +// ArQ: fused paths for the Qwen-Image 2.1 diffusion transformer on Intel GPUs (SYCL).
 +//
 +// ggml keeps activations in F32, so every element-wise op over a [4096 x tokens] activation costs a full read and write
@@ -70,31 +70,25 @@ index 0000000..9bdb1c3
 +#include "arq-fused.hpp"
 +
 +#include <algorithm>
-+#include <atomic>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstring>
 +#include <initializer_list>
 +#include <memory>
 +#include <string>
++#include <unordered_map>
 +#include <vector>
 +
 +#include "convert.hpp"
 +#include "fattn.hpp"
 +#if GGML_SYCL_DNNL
 +#include "fattn-onednn.hpp"
++#include "fp8.hpp"
++#include "arq-kept.hpp"
 +#include "packed.hpp"
 +#endif
 +
 +extern int g_ggml_sycl_enable_dnn;
-+
-+namespace {
-+std::atomic<uint64_t> g_arq_write_gen{ 1 };
-+}
-+
-+void ggml_sycl_arq_buffer_written() {
-+    g_arq_write_gen.fetch_add(1, std::memory_order_relaxed);
-+}
 +
 +#if GGML_SYCL_DNNL
 +
@@ -344,8 +338,13 @@ index 0000000..9bdb1c3
 +           t == GGML_TYPE_F16 ? (float) ((const sycl::half *) p)[i] : (float) ((const bf16_t *) p)[i];
 +}
 +
-+// [W | up * factor], rows of K + R
-+void join_weights(const linear & l, const void * w, bf16_t * out, queue_ptr stream) {
++// FP8 weights that were not widened by their CPY, because join_weights() reads them as they are: where the CPY would have
++// put the BF16 values (which no other node uses until the linear has run), and the FP8 ones (skip_joined_cast() has checked
++// that no node writes over them until then)
++thread_local std::unordered_map<const void *, const uint8_t *> g_unwidened;
++
++// [W | up * factor], rows of K + R. w8: W in FP8 instead (every value is exact in BF16)
++void join_weights(const linear & l, const void * w, const uint8_t * w8, bf16_t * out, queue_ptr stream) {
 +    const int64_t   K = l.K, R = l.R, L = K + R, P = L + l.wpad;
 +    const bool      half = l.xtype() == GGML_TYPE_F16;
 +    const void *    up   = l.up->data;
@@ -357,6 +356,19 @@ index 0000000..9bdb1c3
 +    const int64_t n = (L + 31) / 32;
 +    stream->parallel_for(sycl::range<2>((size_t) l.N, (size_t) n), [=](sycl::id<2> id) {
 +        const int64_t row = id[0], c0 = id[1] * 32;
++        if (w8 != nullptr && c0 + 32 <= K) {
++            for (int half_of = 0; half_of < 32; half_of += 16) {
++                const auto             from = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(w8 + row * K + c0 + half_of);
++                sycl::vec<uint32_t, 8> to;
++                for (int k = 0; k < 8; ++k) {
++                    const uint32_t two = from[k / 2] >> (16 * (k % 2));
++                    to[k] = sycl::bit_cast<uint32_t>(ggml_sycl_f8_e4m3_to_f32((uint8_t) two)) >> 16 |
++                            (sycl::bit_cast<uint32_t>(ggml_sycl_f8_e4m3_to_f32((uint8_t) (two >> 8))) & 0xffff0000u);
++                }
++                *reinterpret_cast<sycl::vec<uint32_t, 8> *>(out + row * P + c0 + half_of) = to;
++            }
++            return;
++        }
 +        if (c0 + 32 <= K) {
 +            *reinterpret_cast<sycl::vec<uint16_t, 32 / 2> *>(out + row * P + c0) =
 +                *reinterpret_cast<const sycl::vec<uint16_t, 32 / 2> *>(src + row * K + c0);
@@ -366,7 +378,7 @@ index 0000000..9bdb1c3
 +        }
 +        for (int64_t c = c0; c < sycl::min(c0 + 32, L); ++c) {
 +            if (c < K) {
-+                out[row * P + c] = src[row * K + c];
++                out[row * P + c] = w8 != nullptr ? bf16_t(ggml_sycl_f8_e4m3_to_f32(w8[row * K + c])) : src[row * K + c];
 +                continue;
 +            }
 +            const float u = load_float(up, t, row * R + c - K) * (div != nullptr ? f / div[0] : f);
@@ -377,6 +389,11 @@ index 0000000..9bdb1c3
 +            }
 +        }
 +    });
++}
++
++void widen_fp8(const uint8_t * w8, void * w, int64_t n, queue_ptr stream) {
++    bf16_t * o = (bf16_t *) w;
++    stream->parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { o[i] = bf16_t(ggml_sycl_f8_e4m3_to_f32(w8[i])); });
 +}
 +
 +void run(ggml_backend_sycl_context & ctx, queue_ptr stream, const linear & l, const bf16_t * x, void * dst) {
@@ -394,9 +411,17 @@ index 0000000..9bdb1c3
 +        w = wide.get();
 +        ggml_sycl_op_stats_split(ctx, "packed->bf16");
 +    }
++    const uint8_t * w8 = nullptr;
++    if (auto it = g_unwidened.find(l.w); it != g_unwidened.end()) {
++        w8 = it->second;
++        g_unwidened.erase(it);
++        if (l.R == 0) {
++            widen_fp8(w8, const_cast<void *>(l.w), l.N * l.K, stream);
++        }
++    }
 +    ggml_sycl_pool_alloc<bf16_t> joined(ctx.pool());
 +    if (l.R > 0) {
-+        join_weights(l, w, joined.alloc(l.N * (l.K + l.R + l.wpad)), stream);
++        join_weights(l, w, w8, joined.alloc(l.N * (l.K + l.R + l.wpad)), stream);
 +        w = joined.get();
 +        ggml_sycl_op_stats_split(ctx, "lora weight");
 +    }
@@ -453,39 +478,8 @@ index 0000000..9bdb1c3
 +    return l;
 +}
 +
-+// The write count comes first: an entry can outlive its graph, and then its tensor is gone. Every graph gets inputs, which move
-+// the count on, before it runs.
-+bool fresh(const ggml_backend_sycl_context::arq_input & c) {
-+    return c.t != nullptr && c.gen == g_arq_write_gen.load(std::memory_order_relaxed) && c.data == c.t->data;
-+}
-+
-+// The entry with the 2-byte copy of tensor x, or null. A tensor is written once per run of its graph, before any reader; a
-+// graph that runs again got new inputs in between, which moves the write count on.
-+ggml_backend_sycl_context::arq_input * find_input(ggml_backend_sycl_context & ctx, const ggml_tensor * x) {
-+    for (auto & c : ctx.arq_inputs) {
-+        if (c.t == x && fresh(c) && c.n == ggml_nelements(x)) {
-+            return &c;
-+        }
-+    }
-+    return nullptr;
-+}
-+
-+// The copy kept for x, for `n` of its readers
-+bf16_t * kept_input(ggml_backend_sycl_context & ctx, const ggml_tensor * x, ggml_type type = GGML_TYPE_BF16, int64_t pad = 0,
-+                    int n = 1) {
-+    auto * c = find_input(ctx, x);
-+    if (c == nullptr || c->type != type || c->pad != pad) {
-+        return nullptr;
-+    }
-+    c->left -= n;
-+    if (c->left <= 0) {
-+        c->t = nullptr;  // that was the last reader
-+    }
-+    return (bf16_t *) c->buf->get();
-+}
-+
 +// Writes the F32 values of a tensor that only got its 2-byte copy, for a reader that needs them after all
-+void write_f32(ggml_backend_sycl_context::arq_input & c, queue_ptr stream) {
++void write_f32(ggml_backend_sycl_context & ctx, ggml_backend_sycl_context::arq_input & c) {
 +    if (c.t == nullptr || !c.only) {
 +        return;
 +    }
@@ -493,40 +487,41 @@ index 0000000..9bdb1c3
 +    const bf16_t *  s = (const bf16_t *) c.buf->get();
 +    const ggml_type t = c.type;
 +    float *         o = (float *) c.t->data;
-+    stream->parallel_for(sycl::range<2>((size_t) (c.n / C), (size_t) C), [=](sycl::id<2> id) {
++    ctx.stream()->parallel_for(sycl::range<2>((size_t) (ggml_nelements(c.t) / C), (size_t) C), [=](sycl::id<2> id) {
 +        o[id[0] * C + id[1]] = load_float(s, t, id[0] * P + id[1]);
 +    });
 +    c.only = false;
++    ggml_sycl_op_stats_split(ctx, "bf16->f32");
++}
++
++// The copy kept for x, for `n` of its readers. Null when there is none like that: x has its F32 values then.
++bf16_t * kept_input(ggml_backend_sycl_context & ctx, const ggml_tensor * x, ggml_type type = GGML_TYPE_BF16, int64_t pad = 0,
++                    int n = 1) {
++    auto * c = ctx.arq_inputs.find(x);
++    if (c == nullptr) {
++        return nullptr;
++    }
++    if (c->type != type || c->pad != pad) {
++        write_f32(ctx, *c);
++        return nullptr;
++    }
++    ctx.arq_inputs.read(*c, n);
++    return (bf16_t *) c->buf->get();
 +}
 +
 +// Takes over the oldest entry for a 2-byte copy of x, with pad unused values after each row and with `readers` linears still to
 +// come; the caller writes the copy. only: x itself is not written.
 +bf16_t * keep_input(ggml_backend_sycl_context & ctx, const ggml_tensor * x, int readers,
 +                    ggml_type type = GGML_TYPE_BF16, int64_t pad = 0, bool only = false) {
-+    auto * e = &ctx.arq_inputs[0];
-+    for (auto & c : ctx.arq_inputs) {
-+        if (c.used < e->used) {
-+            e = &c;
-+        }
-+    }
-+    if (fresh(*e)) {
-+        write_f32(*e, ctx.stream());
-+    }
++    auto &       e     = ctx.arq_inputs.take(x, readers, only, [&](auto & c) { write_f32(ctx, c); });
 +    const size_t bytes = (size_t) (ggml_nelements(x) + ggml_nrows(x) * pad) * sizeof(bf16_t);
-+    if (!e->buf || e->buf->actual_size < bytes) {
-+        e->buf.reset();
-+        e->buf = std::make_unique<ggml_sycl_pool_alloc<uint8_t>>(ctx.pool(), bytes);
++    if (!e.buf || e.buf->actual_size < bytes) {
++        e.buf.reset();
++        e.buf = std::make_unique<ggml_sycl_pool_alloc<uint8_t>>(ctx.pool(), bytes);
 +    }
-+    e->t    = x;
-+    e->data = x->data;
-+    e->type = type;
-+    e->n    = ggml_nelements(x);
-+    e->gen  = g_arq_write_gen.load(std::memory_order_relaxed);
-+    e->used = ++ctx.arq_tick;
-+    e->left = readers;
-+    e->pad  = pad;
-+    e->only = only;
-+    return (bf16_t *) e->buf->get();
++    e.type = type;
++    e.pad  = pad;
++    return (bf16_t *) e.buf->get();
 +}
 +
 +void to_bf16(const float * x, bf16_t * y, int64_t M, int64_t K, int64_t pad, queue_ptr stream,
@@ -816,10 +811,10 @@ index 0000000..9bdb1c3
 +
 +int fuse_video_linear(ggml_backend_sycl_context & ctx, queue_ptr stream, ggml_cgraph * g, int i) {
 +    const ggml_tensor * x    = g->nodes[i]->src[1];
-+    auto *              kept = find_input(ctx, x);
++    auto *              kept = ctx.arq_inputs.find(x);
 +    video_linear        v;
 +    if (kept != nullptr && kept->type != linear_of(g->nodes[i]).xtype()) {
-+        write_f32(*kept, stream);
++        write_f32(ctx, *kept);
 +        kept = nullptr;
 +    }
 +    if (!plan_video_linear(ctx, stream, g, i, kept != nullptr ? kept->pad : -1, v)) {
@@ -884,8 +879,8 @@ index 0000000..9bdb1c3
 +    }
 +    if (video(mm)) {
 +        if (l.xtype() == GGML_TYPE_F32) {
-+            if (auto * c = find_input(ctx, mm->src[1])) {
-+                write_f32(*c, stream);
++            if (auto * c = ctx.arq_inputs.find(mm->src[1])) {
++                write_f32(ctx, *c);
 +            }
 +        }
 +        return fuse_video_linear(ctx, stream, g, i);
@@ -1049,8 +1044,8 @@ index 0000000..9bdb1c3
 +    float *       xo   = nullptr;
 +    const float * s = nullptr;       // factors: a row for all, or one per frame
 +    const float * d = nullptr;       // summands, likewise
-+    int64_t       gate_stride = 0, gate_rows = 1;
-+    int64_t       s_stride = 0, d_stride = 0, rows_per_frame = 1;
++    int           gate_stride = 0, gate_rows = 1;  // 32-bit: a row's frame is found by a division
++    int           s_stride = 0, d_stride = 0, rows_per_frame = 1;
 +    float *       out  = nullptr;    // F32 result
 +    bf16_t *      copy = nullptr;    // its 2-byte copy
 +    int64_t       pad  = 0;          // unused values after each row of the copy
@@ -1071,10 +1066,12 @@ index 0000000..9bdb1c3
 +            sycl::nd_range<3>(sycl::range<3>(1, 1, p.rows * ROW_WG), sycl::range<3>(1, 1, ROW_WG)),
 +            [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
 +                const int     C   = (int) p.C;
-+                const int64_t row = it.get_group(2), o = row * C, oc = row * (C + p.pad), t = row / p.rows_per_frame;
++                const int     row = (int) it.get_group(2), t = row / p.rows_per_frame;
++                const int64_t o = (int64_t) row * C, oc = row * (C + p.pad);
 +                const int     tid = it.get_local_id(2);
-+                const float * s   = p.s + t * p.s_stride;
-+                const float * d   = p.d + t * p.d_stride;
++                const float * s   = p.s + (int64_t) t * p.s_stride;
++                const float * d   = p.d + (int64_t) t * p.d_stride;
++                const float * gate = GATED ? p.gate + (int64_t) (row / p.gate_rows) * p.gate_stride : nullptr;
 +                float         kept[NORM_PARTS][VIDEO_PER_PART];
 +                sycl::float2  part[NORM_PARTS];
 +                for (int q = 0; q < NORM_PARTS; ++q) {
@@ -1082,7 +1079,7 @@ index 0000000..9bdb1c3
 +                    for (int c = tid + q * ROW_WG, k = 0; c < C; c += NORM_WG, ++k) {
 +                        float xi = p.x[o + c];
 +                        if constexpr (GATED) {
-+                            const float a = p.a[o + c], v = p.gate[row / p.gate_rows * p.gate_stride + c];
++                            const float a = p.a[o + c], v = gate[c];
 +                            xi = p.gate_fma ? rounded(sycl::fma(a, v, xi), p.zero) : rounded(xi + rounded(a * v, p.zero), p.zero);
 +                            p.xo[o + c]   = xi;
 +                        }
@@ -1300,8 +1297,8 @@ index 0000000..9bdb1c3
 +    return v->type == GGML_TYPE_F32 && v->ne[0] == t->ne[0] && v->ne[1] == 1 && v->ne[3] == 1 && v->nb[0] == sizeof(float) &&
 +           v->nb[2] % sizeof(float) == 0 && (v->ne[2] == 1 || (v->ne[2] == t->ne[2] && t->ne[3] == 1));
 +}
-+int64_t frame_stride(const ggml_tensor * v) {
-+    return v->ne[2] > 1 ? v->nb[2] / sizeof(float) : 0;
++int frame_stride(const ggml_tensor * v) {
++    return v->ne[2] > 1 ? (int) (v->nb[2] / sizeof(float)) : 0;
 +}
 +
 +// The ADD node when fuse_gated takes the MUL node i and what follows it, else -1
@@ -1402,7 +1399,7 @@ index 0000000..9bdb1c3
 +    r.d              = (const float *) st->data;
 +    r.s_stride       = frame_stride(sc);
 +    r.d_stride       = frame_stride(st);
-+    r.rows_per_frame = rows / sc->ne[2];
++    r.rows_per_frame = (int) (rows / sc->ne[2]);
 +    r.s_fma          = gated_nodes(g, ju) >= 0;
 +    r.out            = (float *) sh->data;
 +    r.C              = C;
@@ -1425,10 +1422,10 @@ index 0000000..9bdb1c3
 +            }
 +        }
 +    };
-+    survive(r.s, sc, (sc->ne[2] - 1) * r.s_stride + C, scale);
-+    survive(r.d, st, (st->ne[2] - 1) * r.d_stride + C, shift);
++    survive(r.s, sc, (sc->ne[2] - 1) * (int64_t) r.s_stride + C, scale);
++    survive(r.d, st, (st->ne[2] - 1) * (int64_t) r.d_stride + C, shift);
 +    if (gated) {
-+        survive(r.gate, nullptr, (rows / r.gate_rows - 1) * r.gate_stride + C, gate);
++        survive(r.gate, nullptr, (rows / r.gate_rows - 1) * (int64_t) r.gate_stride + C, gate);
 +    }
 +    for (int k : side) {
 +        forward(g->nodes[k]);
@@ -1484,7 +1481,7 @@ index 0000000..9bdb1c3
 +    r.gate        = (const float *) e->data;
 +    r.xo          = (float *) x->data;
 +    r.gate_stride = frame_stride(e);
-+    r.gate_rows   = ggml_nrows(mu) / e->ne[2];
++    r.gate_rows   = (int) (ggml_nrows(mu) / e->ne[2]);
 +    r.gate_fma    = gated_nodes(g, i) >= 0;
 +    // the norm after it, past nodes that only make its small operands
 +    std::vector<int> side;
@@ -1495,11 +1492,15 @@ index 0000000..9bdb1c3
 +            return k + n - i;
 +        }
 +    }
-+    const int64_t C = mu->ne[0], rows = ggml_nrows(mu);
-+    ctx.stream()->parallel_for(sycl::range<2>((size_t) rows, (size_t) C), [=](sycl::id<2> id) {
-+        const int64_t o = id[0] * C + id[1];
-+        const float   v = r.gate[(int64_t) id[0] / r.gate_rows * r.gate_stride + id[1]];
-+        r.xo[o]         = r.gate_fma ? sycl::fma(r.a[o], v, r.x[o]) : r.x[o] + rounded(r.a[o] * v, r.zero);
++    const int     C    = (int) mu->ne[0];
++    const int64_t rows = ggml_nrows(mu);
++    ctx.stream()->parallel_for(sycl::nd_range<1>(rows * ROW_WG, ROW_WG), [=](sycl::nd_item<1> it) {
++        const int     row  = (int) it.get_group(0);
++        const int64_t o    = (int64_t) row * C;
++        const float * gate = r.gate + (int64_t) (row / r.gate_rows) * r.gate_stride;
++        for (int c = (int) it.get_local_id(0); c < C; c += ROW_WG) {
++            r.xo[o + c] = r.gate_fma ? sycl::fma(r.a[o + c], gate[c], r.x[o + c]) : r.x[o + c] + rounded(r.a[o + c] * gate[c], r.zero);
++        }
 +    });
 +    ggml_sycl_op_stats_split(ctx, "video gate");
 +    return j - i;
@@ -1932,6 +1933,40 @@ index 0000000..9bdb1c3
 +    return -1;
 +}
 +
++// CPY of FP8 weights to BF16 for a linear of this graph that multiplies them together with a LoRA. Returns 0, or -1.
++int skip_joined_cast(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, int i) {
++    static const bool   on = ggml_sycl_get_env("GGML_SYCL_ARQ_JOIN_FP8", 1) != 0;
++    const ggml_tensor * w  = g->nodes[i];
++    const ggml_tensor * w8 = w->src[0];
++    if (!on || !lora_on() || w->type != GGML_TYPE_BF16 || w8->type != GGML_TYPE_F8_E4M3 || !ggml_is_contiguous(w) ||
++        !ggml_is_contiguous(w8) || !ggml_are_same_shape(w, w8) || (uintptr_t) w8->data % 32 != 0 || w->ne[0] % 32 != 0 ||
++        (w->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(g, i) != 1 + (w->src[1] == w)) {  // ggml_cast() names itself
++        return -1;
++    }
++    for (int k = i + 1; k < std::min(i + 128, g->n_nodes); ++k) {
++        const ggml_tensor * mm = g->nodes[k];
++        if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != w) {
++            continue;
++        }
++        video_linear v;
++        if (!video(mm) || ggml_get_op_params_i32(mm, MARK) != MARK_JOINED || !linear_ok(ctx, mm) ||
++            !plan_video_linear(ctx, ctx.stream(), g, k, -1, v) || v.l.R == 0) {
++            return -1;
++        }
++        // settle() may have given some of the absorbed nodes back; count them all
++        int last = k;
++        for (const linear_end & e : v.ends) {
++            last = std::max(last, e.out != nullptr ? e.node : k);
++        }
++        if (!ggml_sycl_arq_kept(*g, w8, i, last, 64, [](const ggml_tensor * t) { return !is_noop(t); }, overlaps)) {
++            return -1;  // the FP8 values may be gone before the linear reads them
++        }
++        g_unwidened[w->data] = (const uint8_t *) w8->data;
++        return 0;
++    }
++    return -1;
++}
++
 +int fuse_lora(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
 +    lora_chain c;
 +    int        cast = -1;
@@ -2010,6 +2045,23 @@ index 0000000..9bdb1c3
 +    return true;
 +}
 +
++void ggml_sycl_arq_graph_begin(ggml_backend_sycl_context & ctx) {
++    ctx.arq_inputs.graph_begin();
++}
++
++void ggml_sycl_arq_graph_end(ggml_backend_sycl_context & ctx, bool ok) {
++    ctx.arq_inputs.graph_end(ok, [&](auto & c) { write_f32(ctx, c); });
++}
++
++void ggml_sycl_arq_piece_begin(ggml_backend_sycl_context & ctx) {
++    ctx.arq_inputs.piece_begin();
++    g_unwidened.clear();
++}
++
++void ggml_sycl_arq_piece_end(ggml_backend_sycl_context & ctx) {
++    ctx.arq_inputs.piece_end([&](auto & c) { write_f32(ctx, c); });
++}
++
 +int ggml_sycl_arq_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i, const ggml_sycl_arq_forward & forward) {
 +    if (!g_ggml_sycl_enable_fusion) {
 +        return -1;
@@ -2020,8 +2072,13 @@ index 0000000..9bdb1c3
 +            n     = n >= 0 ? n : fuse_mlp(ctx, g, i);
 +            n     = n >= 0 ? n : fuse_linear(ctx, g, i);
 +            if (n < 0) {
-+                if (auto * c = find_input(ctx, g->nodes[i]->src[1])) {
-+                    write_f32(*c, ctx.stream());  // the general path reads the F32 values
++                if (auto * c = ctx.arq_inputs.find(g->nodes[i]->src[1])) {
++                    write_f32(ctx, *c);  // the general path reads the F32 values
++                }
++                const ggml_tensor * w = g->nodes[i]->src[0];
++                if (auto it = g_unwidened.find(w->data); it != g_unwidened.end()) {
++                    widen_fp8(it->second, w->data, ggml_nelements(w), ctx.stream());
++                    g_unwidened.erase(it);
 +                }
 +            }
 +            return n;
@@ -2034,12 +2091,18 @@ index 0000000..9bdb1c3
 +        }
 +        case GGML_OP_FLASH_ATTN_EXT: return fuse_fa_linear(ctx, g, i);
 +        case GGML_OP_CONCAT:         return fuse_concat(ctx, g, i);
-+        case GGML_OP_CPY:            return fuse_heads_to_f16(ctx, g, i) == 0 ? 0 : skip_lora_cast(ctx, g, i);
++        case GGML_OP_CPY:
++            return fuse_heads_to_f16(ctx, g, i) == 0 || skip_joined_cast(ctx, g, i) == 0 ? 0 : skip_lora_cast(ctx, g, i);
 +        default:                     return -1;
 +    }
 +}
 +
 +#else
++
++void ggml_sycl_arq_graph_begin(ggml_backend_sycl_context &) {}
++void ggml_sycl_arq_graph_end(ggml_backend_sycl_context &, bool) {}
++void ggml_sycl_arq_piece_begin(ggml_backend_sycl_context &) {}
++void ggml_sycl_arq_piece_end(ggml_backend_sycl_context &) {}
 +
 +int ggml_sycl_arq_fuse(ggml_backend_sycl_context &, ggml_cgraph *, int, const ggml_sycl_arq_forward &) {
 +    return -1;
@@ -2054,10 +2117,10 @@ index 0000000..9bdb1c3
 +#endif  // GGML_SYCL_DNNL
 diff --git a/src/ggml-sycl/arq-fused.hpp b/src/ggml-sycl/arq-fused.hpp
 new file mode 100644
-index 0000000..26fb845
+index 0000000..2744259
 --- /dev/null
 +++ b/src/ggml-sycl/arq-fused.hpp
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,35 @@
 +// ArQ: fused paths for the Qwen-Image 2.1 diffusion transformer on Intel GPUs (arq-fused.cpp).
 +#pragma once
 +
@@ -2071,8 +2134,11 @@ index 0000000..26fb845
 +using ggml_sycl_arq_forward = std::function<void(ggml_tensor *)>;
 +int ggml_sycl_arq_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i, const ggml_sycl_arq_forward & forward);
 +
-+// Something outside the graph wrote to device memory (an upload, a copy, a clear): kept BF16 inputs are not used again.
-+void ggml_sycl_arq_buffer_written();
++// The 2-byte copies of activations live as long as a graph (arq-inputs.hpp). Around all of it, and around every piece of it.
++void ggml_sycl_arq_graph_begin(ggml_backend_sycl_context & ctx);
++void ggml_sycl_arq_graph_end(ggml_backend_sycl_context & ctx, bool ok);
++void ggml_sycl_arq_piece_begin(ggml_backend_sycl_context & ctx);
++void ggml_sycl_arq_piece_end(ggml_backend_sycl_context & ctx);
 +
 +// A video model's query or key: RMS_NORM over a token's [heads * 2 * half_dim] values, MUL(., w), RoPE and the cast to F16 with
 +// the heads turned to [2 * half_dim, tokens, heads]. sd.cpp's operator kernel (sycl_extensions.cpp) finds it by the name
@@ -3329,10 +3395,26 @@ index 44cfede..34c5852 100644
  
  void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
 diff --git a/src/ggml-sycl/common.hpp b/src/ggml-sycl/common.hpp
-index f19b063..387d5e2 100644
+index f19b063..192eae9 100644
 --- a/src/ggml-sycl/common.hpp
 +++ b/src/ggml-sycl/common.hpp
-@@ -143,6 +143,10 @@ extern int g_ggml_sycl_enable_flash_attention;
+@@ -30,6 +30,7 @@
+ #include "type.hpp"
+ #include "sycl_hw.hpp"
+ #include "memtrace.hpp"
++#include "arq-inputs.hpp"
+ 
+ namespace syclexp = sycl::ext::oneapi::experimental;
+ 
+@@ -70,6 +71,7 @@ void ggml_sycl_host_free(void* ptr);
+ extern int g_ggml_sycl_debug;
+ extern int g_ggml_sycl_enable_optimize;
+ extern int g_ggml_sycl_enable_fusion;
++extern int g_ggml_sycl_fp8_vec_cpy;
+ extern int g_ggml_sycl_enable_esimd;
+ extern int g_ggml_sycl_mmvq_wide;
+ extern int g_ggml_sycl_enable_xmx_esimd;
+@@ -143,6 +145,10 @@ extern int g_ggml_sycl_enable_flash_attention;
  extern int g_ggml_sycl_dev2dev_memcpy;
  extern int g_ggml_sycl_fa_onednn;
  extern int g_ggml_sycl_fa_onednn_max_kv;
@@ -3343,7 +3425,7 @@ index f19b063..387d5e2 100644
  extern int g_ggml_sycl_enable_mkl_fa;
  extern int g_ggml_sycl_fa_dpas;
  extern int g_ggml_sycl_memtrace;
-@@ -375,8 +379,19 @@ struct ggml_sycl_pool {
+@@ -375,8 +381,19 @@ struct ggml_sycl_pool {
  
      virtual void * alloc(size_t size, size_t * actual_size) = 0;
      virtual void free(void * ptr, size_t size) = 0;
@@ -3363,7 +3445,7 @@ index f19b063..387d5e2 100644
  template<typename T>
  struct ggml_sycl_pool_alloc {
      ggml_sycl_pool * pool = nullptr;
-@@ -493,6 +508,14 @@ struct sdpa_partition {
+@@ -493,6 +510,14 @@ struct sdpa_partition {
      size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0;
      bool   ok = false;
  };
@@ -3378,7 +3460,7 @@ index f19b063..387d5e2 100644
  #endif
  
  struct ggml_backend_sycl_context {
-@@ -502,6 +525,10 @@ struct ggml_backend_sycl_context {
+@@ -502,6 +527,10 @@ struct ggml_backend_sycl_context {
  
      queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
  
@@ -3389,7 +3471,7 @@ index f19b063..387d5e2 100644
      explicit ggml_backend_sycl_context(int device) :
          device(device),
          name(GGML_SYCL_NAME + std::to_string(device)) {
-@@ -565,6 +592,7 @@ struct ggml_backend_sycl_context {
+@@ -565,6 +594,7 @@ struct ggml_backend_sycl_context {
      }
  
      std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
@@ -3397,7 +3479,7 @@ index f19b063..387d5e2 100644
  #endif
  
      // pool
-@@ -631,8 +659,28 @@ struct ggml_backend_sycl_context {
+@@ -631,8 +661,24 @@ struct ggml_backend_sycl_context {
      }
  
      ggml_sycl_pool & host_pool() { return host_pool(device); }
@@ -3406,17 +3488,13 @@ index f19b063..387d5e2 100644
 +    struct arq_input {
 +        std::unique_ptr<ggml_sycl_pool_alloc<uint8_t>> buf;
 +        const ggml_tensor * t    = nullptr;  // the F32 tensor; null when the entry is free
-+        const void *        data = nullptr;
 +        ggml_type           type = GGML_TYPE_BF16;  // of the copy: F16 beside F16 weights
-+        int64_t             n    = 0;        // elements
-+        uint64_t            gen  = 0;        // count of writes from outside the graph when it was made
 +        uint64_t            used = 0;
 +        int                 left = 0;        // readers still to come
 +        int64_t             pad  = 0;        // unused values after each row
 +        bool                only = false;    // t itself was not written
 +    };
-+    arq_input arq_inputs[2];
-+    uint64_t  arq_tick = 0;
++    ggml_sycl_arq_inputs<ggml_tensor, arq_input, 2> arq_inputs;
  };
  
 +// ArQ: with GGML_SYCL_OP_STATS_SHAPES=1, closes the running phase of the current op as "<label> | phase"
@@ -3427,7 +3505,7 @@ index f19b063..387d5e2 100644
  
  static __dpct_inline__ float warp_reduce_sum(float x,
 diff --git a/src/ggml-sycl/cpy.cpp b/src/ggml-sycl/cpy.cpp
-index 8e1f1d5..5cba13d 100644
+index 8e1f1d5..51c6ef7 100644
 --- a/src/ggml-sycl/cpy.cpp
 +++ b/src/ggml-sycl/cpy.cpp
 @@ -4,6 +4,7 @@
@@ -3438,7 +3516,7 @@ index 8e1f1d5..5cba13d 100644
  #include "ggml-sycl/common.hpp"
  #include "ggml-sycl/presets.hpp"
  #include "ggml.h"
-@@ -1248,6 +1249,33 @@ static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, c
+@@ -1248,6 +1249,111 @@ static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, c
  }
  #endif
  
@@ -3467,12 +3545,90 @@ index 8e1f1d5..5cba13d 100644
 +                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
 +                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
 +                                  const int nb12, const int nb13, queue_ptr stream);
-+template <typename T> static void ggml_cpy_f8_e4m3_contiguous(const char * cx, char * cdst, int64_t n, queue_ptr stream);
++// ArQ: contiguous FP8 E4M3 widening (the weights of every linear layer, each step), 8 values per work-item:
++// one 8-byte load and 16 or 32 bytes of vector stores. The generic kernel moves one byte per work-item with
++// the full 4-D index math and reaches only a fraction of the memory bandwidth.
++// KIND: 0 = F32, 1 = F16, 2 = BF16. Returns the bits of the widened value (exact for every E4M3 value).
++template <int KIND> static inline uint32_t ggml_sycl_f8_e4m3_widen_bits(uint32_t x) {
++    const float f = ggml_sycl_f8_e4m3_to_f32((uint8_t) (x & 0xFF));
++    if constexpr (KIND == 0) {
++        return sycl::bit_cast<uint32_t>(f);
++    } else if constexpr (KIND == 1) {
++        return sycl::bit_cast<uint16_t>(sycl::half(f));
++    } else {
++        // E4M3 has at most 4 significant bits, so the low half of the f32 is zero and truncation is exact
++        return sycl::bit_cast<uint32_t>(f) >> 16;
++    }
++}
++
++template <int KIND>
++static void ggml_cpy_f8_e4m3_contiguous_kernel(const uint64_t * __restrict__ x, sycl::vec<uint32_t, 4> * __restrict__ dst,
++                                               const int64_t n8, const sycl::nd_item<1> & item) {
++    const int64_t i = item.get_global_linear_id();
++    if (i >= n8) {
++        return;
++    }
++    const uint64_t v = x[i];
++    if constexpr (KIND == 0) {
++        sycl::vec<uint32_t, 4> lo, hi;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            lo[j] = ggml_sycl_f8_e4m3_widen_bits<0>((uint32_t) (v >> (8 * j)));
++            hi[j] = ggml_sycl_f8_e4m3_widen_bits<0>((uint32_t) (v >> (8 * (j + 4))));
++        }
++        dst[2 * i]     = lo;
++        dst[2 * i + 1] = hi;
++    } else {
++        sycl::vec<uint32_t, 4> out;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            out[j] = ggml_sycl_f8_e4m3_widen_bits<KIND>((uint32_t) (v >> (16 * j))) |
++                     (ggml_sycl_f8_e4m3_widen_bits<KIND>((uint32_t) (v >> (16 * j + 8))) << 16);
++        }
++        dst[i] = out;
++    }
++}
++
++// Returns false (and queues nothing) when the layout or alignment does not fit; the caller then uses the
++// generic kernel.
++static bool ggml_cpy_f8_e4m3_contiguous_sycl(const char * cx, char * cdst, const int64_t ne, const ggml_type dst_type,
++                                             queue_ptr stream) {
++    const int kind = dst_type == GGML_TYPE_F32 ? 0 : dst_type == GGML_TYPE_F16 ? 1 : dst_type == GGML_TYPE_BF16 ? 2 : -1;
++    if (!g_ggml_sycl_fp8_vec_cpy || kind < 0 || ne <= 0 || ne % 8 != 0 || (uintptr_t) cx % 8 != 0 ||
++        (uintptr_t) cdst % 16 != 0) {
++        return false;
++    }
++    const int64_t           n8 = ne / 8;
++    constexpr int64_t       wg = 256;
++    const sycl::nd_range<1> range(sycl::range<1>((n8 + wg - 1) / wg * wg), sycl::range<1>(wg));
++    const uint64_t *        x   = (const uint64_t *) cx;
++    auto *                  dst = (sycl::vec<uint32_t, 4> *) cdst;
++    switch (kind) {
++        case 0:
++            stream->parallel_for(range, [=](sycl::nd_item<1> item) { ggml_cpy_f8_e4m3_contiguous_kernel<0>(x, dst, n8, item); });
++            break;
++        case 1:
++            stream->parallel_for(range, [=](sycl::nd_item<1> item) { ggml_cpy_f8_e4m3_contiguous_kernel<1>(x, dst, n8, item); });
++            break;
++        default:
++            stream->parallel_for(range, [=](sycl::nd_item<1> item) { ggml_cpy_f8_e4m3_contiguous_kernel<2>(x, dst, n8, item); });
++            break;
++    }
++    return true;
++}
++
++// FP8 E4M3 -> F32 / F16 / BF16 of a whole contiguous tensor: the same values as the kernels above, without their
++// element positions
++template <typename T> static void ggml_cpy_f8_e4m3_contiguous(const char * cx, char * cdst, int64_t n, queue_ptr stream) {
++    const uint8_t * x = (const uint8_t *) cx;
++    T *             y = (T *) cdst;
++    stream->parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = T(ggml_sycl_f8_e4m3_to_f32(x[i])); });
++}
 +
  void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) try {
      // Unlike other operators ggml_sycl_cpy takes 2 distinct tensors instead of a dst ggml_tensor and rely on its src field
      GGML_SYCL_DEBUG("ggml_sycl_cpy: src0->type=%s, src1->type=%s\n",
-@@ -1418,6 +1446,31 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
+@@ -1418,6 +1524,34 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
      } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F16) {
          ggml_cpy_bf16_f16_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10,
                                nb11, nb12, nb13, main_stream);
@@ -3480,6 +3636,9 @@ index 8e1f1d5..5cba13d 100644
 +    } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F8_E4M3) {
 +        ggml_cpy_f8_e4m3_sycl<cpy_1_f32_f8_e4m3>(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10,
 +                                                 ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
++    } else if (src0->type == GGML_TYPE_F8_E4M3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++               ggml_cpy_f8_e4m3_contiguous_sycl(src0_ddc, src1_ddc, ne, src1->type, main_stream)) {
++        // ArQ: queued by the vectorized kernel above
 +    } else if (src0->type == GGML_TYPE_F8_E4M3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
 +               src1->type == GGML_TYPE_F32) {
 +        ggml_cpy_f8_e4m3_contiguous<float>(src0_ddc, src1_ddc, ne, main_stream);
@@ -3504,18 +3663,10 @@ index 8e1f1d5..5cba13d 100644
  #endif
      } else {
          GGML_LOG_ERROR("%s: unsupported type combination (%s to %s)\n", __func__, ggml_type_name(src0->type),
-@@ -1429,6 +1482,29 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
+@@ -1429,6 +1563,21 @@ void ggml_sycl_cpy(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, co
      std::exit(1);
  }
  
-+// FP8 E4M3 -> F32 / F16 / BF16 of a whole contiguous tensor: the same values as the kernels above, without their
-+// element positions
-+template <typename T> static void ggml_cpy_f8_e4m3_contiguous(const char * cx, char * cdst, int64_t n, queue_ptr stream) {
-+    const uint8_t * x = (const uint8_t *) cx;
-+    T *             y = (T *) cdst;
-+    stream->parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = T(ggml_sycl_f8_e4m3_to_f32(x[i])); });
-+}
-+
 +template <cpy_kernel_t cpy_1>
 +static void ggml_cpy_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
 +                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
@@ -3536,16 +3687,18 @@ index 8e1f1d5..5cba13d 100644
      ggml_sycl_cpy(ctx, dst->src[0], dst);
 diff --git a/src/ggml-sycl/fattn-esimd.cpp b/src/ggml-sycl/fattn-esimd.cpp
 new file mode 100644
-index 0000000..80caf07
+index 0000000..5a6bf70
 --- /dev/null
 +++ b/src/ggml-sycl/fattn-esimd.cpp
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,346 @@
 +// ArQ: flash attention forward for head size 128 in ESIMD (XMX dpas + 2D block loads) for Xe2 (Battlemage).
 +// Q, K, V: f16, head-major [H][T][128] (dense). Output: f16, token-major [Tq][H][128] (oneDNN's tok_major layout).
 +// No mask. scores = (q . k) * kq_scale, softmax in F32 with an online max and sum, P in f16, O accumulated in F32.
 +// One thread (ESIMD work-item) owns MQ = 16 query rows of one head and walks all keys BK = 32 at a time; the
 +// NT = 32 threads of a work-group (one Xe core with 256 GRF) take 512 consecutive rows of the same head, so they share
 +// the K/V blocks in L1.
++// With a window of frames (a video's self-attention in fast mode) a thread's rows belong to one frame, and it walks only the key
++// frames that one attends to, as runs of consecutive frames.
 +#include "fattn-esimd.hpp"
 +
 +#include <sycl/ext/intel/esimd.hpp>
@@ -3576,6 +3729,8 @@ index 0000000..80caf07
 +    int          Tk;  // key/value tokens
 +    int          H;   // heads
 +    float        c;   // kq_scale * log2(e)
++    int          L, F;    // window: tokens per frame, frames
++    int          W, S;    // window: neighbours on each side, distance of the key frames
 +};
 +
 +// compile-time loop: f(std::integral_constant<int, i>) for i in [0, N)
@@ -3608,16 +3763,17 @@ index 0000000..80caf07
 +// O tile (row half mh, d chunk dc) = [8 rows][16 d] at offset (mh * 8 + dc) * 128 of o.
 +// S tile (row half mh, key tile nt) = [8 rows][16 keys] at offset (mh * 2 + nt) * 128 of s (and of the f16 P).
 +
-+// One block of BK keys starting at key0. TAIL masks the keys >= Tk.
++// One block of BK keys starting at key0, of a run of keys that ends before `end`. TAIL masks the keys >= end. Hq: the last row of
++// the query surface.
 +template <bool TAIL>
 +ESIMD_INLINE void step(const Params & p, const fp16 * qb, const uint32_t * kb, const fp16 * vb, int q0, int key0,
-+                       simd<float, 2048> & o, simd<float, 16> & m, simd<float, 16> & l, int tid) {
++                       simd<float, 2048> & o, simd<float, 16> & m, simd<float, 16> & l, int tid, int end, unsigned Hq) {
 +    constexpr unsigned W  = D * 2 - 1, P = D * 2 - 1;  // surface width and pitch minus 1, in bytes
-+    const unsigned     Hq = (unsigned) p.Tq - 1, Hk = (unsigned) p.Tk - 1;
++    const unsigned     Hk = (unsigned) p.Tk - 1;
 +    {
 +        // cooperative prefetch to L1 of the next K and V block: 8 threads, each 32 rows x 64 B
 +        const int kn = key0 + BK;
-+        if (tid < 8 && kn < p.Tk) {
++        if (tid < 8 && kn < end) {
 +            const fp16 * base = tid < 4 ? (const fp16 *) kb : vb;
 +            esimd::prefetch_2d<fp16, 32, 32, 1>(base, W, Hk, P, (tid & 3) * 32, kn,
 +                                                esimd::properties{ esimd::cache_hint_L1<esimd::cache_hint::cached>,
@@ -3654,7 +3810,7 @@ index 0000000..80caf07
 +            simd<int, 16>  kid  = lane + (key0 + NT * 16);
 +            simd<int, 128> kidr = kid.template replicate<8>();
 +            unroll<2>([&](auto MH) {
-+                s.template select<128, 1>((MH * 2 + NT) * 128).merge(simd<float, 128>(-1e30f), kidr >= p.Tk);
++                s.template select<128, 1>((MH * 2 + NT) * 128).merge(simd<float, 128>(-1e30f), kidr >= end);
 +            });
 +        });
 +    }
@@ -3710,26 +3866,51 @@ index 0000000..80caf07
 +}
 +
 +// The kernel body for one thread: head h, query rows q0..q0+15 (rows past Tq are not used: the 2D block loads return
-+// zeros outside the surface and the stores drop those rows).
-+ESIMD_INLINE void run(const Params & p, int h, int q0, int tid) {
++// zeros outside the surface and the stores drop those rows). WINDOW: the rows are of frame f, and end with it.
++template <bool WINDOW>
++ESIMD_INLINE void run(const Params & p, int h, int q0, int tid, int f = 0) {
 +    const fp16 *      qb    = p.q + (size_t) h * p.Tq * D;
 +    const uint32_t *  kb    = (const uint32_t *) (p.k + (size_t) h * p.Tk * D);
 +    const fp16 *      vb    = p.v + (size_t) h * p.Tk * D;
 +    simd<float, 2048> o     = 0.f;
 +    simd<float, 16>   m     = -1e30f;
 +    simd<float, 16>   l     = 0.f;
-+    const int         nfull = p.Tk / BK;
-+    for (int j = 0; j < nfull; ++j) {
-+        step<false>(p, qb, kb, vb, q0, j * BK, o, m, l, tid);
-+    }
-+    if (nfull * BK < p.Tk) {
-+        step<true>(p, qb, kb, vb, q0, nfull * BK, o, m, l, tid);
++    const unsigned    Hq    = (unsigned) (WINDOW ? (f + 1) * p.L : p.Tq) - 1;
++    if constexpr (WINDOW) {
++        const auto seen = [&](int g) {
++            return g == 0 || g == p.F - 1 || (g >= f - p.W && g <= f + p.W) || g % p.S == 0;
++        };
++        for (int g = 0; g < p.F;) {
++            if (!seen(g)) {
++                ++g;
++                continue;
++            }
++            int key = g * p.L;
++            while (g < p.F && seen(g)) {
++                ++g;
++            }
++            const int end = g * p.L;
++            for (; key + BK <= end; key += BK) {
++                step<false>(p, qb, kb, vb, q0, key, o, m, l, tid, end, Hq);
++            }
++            if (key < end) {
++                step<true>(p, qb, kb, vb, q0, key, o, m, l, tid, end, Hq);
++            }
++        }
++    } else {
++        const int nfull = p.Tk / BK;
++        for (int j = 0; j < nfull; ++j) {
++            step<false>(p, qb, kb, vb, q0, j * BK, o, m, l, tid, p.Tk, Hq);
++        }
++        if (nfull * BK < p.Tk) {
++            step<true>(p, qb, kb, vb, q0, nfull * BK, o, m, l, tid, p.Tk, Hq);
++        }
 +    }
 +    // O / l -> f16, token-major: surface rows = tokens (pitch H*D*2 B), width D*2 B, at head h
 +    simd<float, 16>    inv = 1.0f / l;
 +    fp16 *             ob  = p.o + (size_t) h * D;
 +    constexpr unsigned W   = D * 2 - 1;
-+    const unsigned     Hq = (unsigned) p.Tq - 1, P = (unsigned) (p.H * D * 2) - 1;
++    const unsigned     P   = (unsigned) (p.H * D * 2) - 1;
 +    unroll<2>([&](auto MH) {
 +        simd<float, 128> ib = inv.template replicate_vs_w_hs<8, 1, 16, 0>(MH * 8);
 +        unroll<4>([&](auto DP) {
@@ -3771,6 +3952,17 @@ index 0000000..80caf07
 +    return ((uintptr_t) p & 63) == 0;
 +}
 +
++ggml_sycl_fa_window ggml_sycl_fattn_window(const ggml_tensor * dst) {
++    constexpr int       last = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
++    ggml_sycl_fa_window w;
++    if (ggml_get_op_params_i32(dst, last) == 0x56517244) {
++        w.frame_rows = ggml_get_op_params_i32(dst, last - 1);
++        w.window     = ggml_get_op_params_i32(dst, last - 2);
++        w.stride     = ggml_get_op_params_i32(dst, last - 3);
++    }
++    return w;
++}
++
 +bool ggml_sycl_fattn_esimd_wanted(int device, const ggml_tensor * dst) {
 +    static const bool on = ggml_sycl_get_env("GGML_SYCL_ARQ_FA_ESIMD", 1) != 0;
 +    if (!on || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
@@ -3801,17 +3993,33 @@ index 0000000..80caf07
 +}
 +
 +bool ggml_sycl_fattn_esimd(int device, dpct::queue_ptr stream, const sycl::half * q, const sycl::half * k,
-+                           const sycl::half * v, sycl::half * out, int64_t Tq, int64_t Tk, int64_t H, float kq_scale) {
++                           const sycl::half * v, sycl::half * out, int64_t Tq, int64_t Tk, int64_t H, float kq_scale,
++                           const ggml_sycl_fa_window & w) {
 +    if (!aligned64(out) || !fattn_esimd_device_ok(device, stream->get_device())) {
 +        return false;
 +    }
 +    constexpr int NT   = 32;  // threads per work-group
 +    constexpr int rows = NT * MQ;
 +    const int     nqb  = (int) ((Tq + rows - 1) / rows);
-+    const Params  p{ q, k, v, out, (int) Tq, (int) Tk, (int) H, kq_scale * 1.4426950408889634f };
++    const bool    window = w.frame_rows > 0 && w.window >= 0 && w.stride > 0 && Tq == Tk && Tq % w.frame_rows == 0;
++    const Params  p{ q, k, v, out, (int) Tq, (int) Tk, (int) H, kq_scale * 1.4426950408889634f,
++                     w.frame_rows, window ? (int) Tq / w.frame_rows : 1, w.window, w.stride };
 +    try {
 +        sycl::nd_range<1>  r(sycl::range<1>((size_t) H * nqb * NT), sycl::range<1>(NT));
 +        syclex::properties props{ sycl::ext::intel::experimental::grf_size<256> };
++        if (window) {
++            // The threads of a head take the frames one after the other, so that no work-group is left half empty
++            const int nth = (p.L + MQ - 1) / MQ, ngr = (p.F * nth + NT - 1) / NT;
++            stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) H * ngr * NT), sycl::range<1>(NT)), props,
++                                 [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++                                     const int g = (int) it.get_group(0), tid = (int) it.get_local_id(0);
++                                     const int h = g / ngr, t = (g - h * ngr) * NT + tid, f = t / nth;
++                                     if (f < p.F) {
++                                         run<true>(p, h, f * p.L + (t - f * nth) * MQ, tid, f);
++                                     }
++                                 });
++            return true;
++        }
 +        stream->parallel_for(r, props, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
 +            const int g = (int) it.get_group(0), tid = (int) it.get_local_id(0);
 +            const int h = g / nqb, qb = g - h * nqb;
@@ -3819,7 +4027,7 @@ index 0000000..80caf07
 +            if (q0 >= p.Tq) {
 +                return;
 +            }
-+            run(p, h, q0, tid);
++            run<false>(p, h, q0, tid);
 +        });
 +    } catch (const sycl::exception & e) {
 +        g_fattn_esimd_state[device].store(2, std::memory_order_relaxed);
@@ -3831,10 +4039,10 @@ index 0000000..80caf07
 +}
 diff --git a/src/ggml-sycl/fattn-esimd.hpp b/src/ggml-sycl/fattn-esimd.hpp
 new file mode 100644
-index 0000000..617c8a2
+index 0000000..6326b98
 --- /dev/null
 +++ b/src/ggml-sycl/fattn-esimd.hpp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,30 @@
 +#ifndef GGML_SYCL_FATTN_ESIMD_HPP
 +#define GGML_SYCL_FATTN_ESIMD_HPP
 +
@@ -3848,16 +4056,25 @@ index 0000000..617c8a2
 +// this device (not a Battlemage GPU, or a failed launch).
 +bool ggml_sycl_fattn_esimd_wanted(int device, const ggml_tensor * dst);
 +
++// Self-attention of a video in which each frame looks only at some of the frames: itself and `window` frames on each side, every
++// `stride`-th frame, the first and the last one. sd.cpp writes it into the op's last parameters (wan.hpp); the other attention
++// paths do not read it and attend to every frame. frame_rows: tokens of one frame, 0 when every token is attended to.
++struct ggml_sycl_fa_window {
++    int frame_rows = 0, window = 0, stride = 0;
++};
++ggml_sycl_fa_window ggml_sycl_fattn_window(const ggml_tensor * dst);
++
 +// Writes softmax(q k^T * kq_scale) v as f16 to out, token-major ([Tq][H][128], like oneDNN's tok_major output).
 +// q: [H][Tq][128], k and v: [H][Tk][128], all f16; every pointer 64-byte aligned. Returns false (and turns the path
 +// off on this device) when the device is not a Battlemage GPU or the kernel cannot be launched; nothing is written
 +// then.
 +bool ggml_sycl_fattn_esimd(int device, dpct::queue_ptr stream, const sycl::half * q, const sycl::half * k,
-+                           const sycl::half * v, sycl::half * out, int64_t Tq, int64_t Tk, int64_t H, float kq_scale);
++                           const sycl::half * v, sycl::half * out, int64_t Tq, int64_t Tk, int64_t H, float kq_scale,
++                           const ggml_sycl_fa_window & w = {});
 +
 +#endif  // GGML_SYCL_FATTN_ESIMD_HPP
 diff --git a/src/ggml-sycl/fattn-onednn.cpp b/src/ggml-sycl/fattn-onednn.cpp
-index 66ff32f..3810bd4 100644
+index 66ff32f..44bb7bc 100644
 --- a/src/ggml-sycl/fattn-onednn.cpp
 +++ b/src/ggml-sycl/fattn-onednn.cpp
 @@ -9,6 +9,7 @@
@@ -4130,7 +4347,7 @@ index 66ff32f..3810bd4 100644
  
      // f16 contiguous SDPA out [mb,H,q,d]
      std::optional<ggml_sycl_pool_alloc<sycl::half>> outf_pool;
-@@ -368,48 +500,88 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
+@@ -368,48 +500,89 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
          outf_ptr = outf_pool->get();
      }
  
@@ -4159,7 +4376,8 @@ index 66ff32f..3810bd4 100644
 +    const bool   direct    = rows && rows->f16 && rows->pad == 0;
 +    sycl::half * esimd_out = direct ? (sycl::half *) rows->data : outf_ptr;
 +    if (ggml_sycl_fattn_esimd_wanted(ctx.device, dst) &&
-+        ggml_sycl_fattn_esimd(ctx.device, stream, Qf_ptr, K_ptr, V_ptr, esimd_out, q, seq, H, kq_scale)) {
++        ggml_sycl_fattn_esimd(ctx.device, stream, Qf_ptr, K_ptr, V_ptr, esimd_out, q, seq, H, kq_scale,
++                              ggml_sycl_fattn_window(dst))) {
 +        outf_ptr   = esimd_out;
 +        esimd_done = true;
 +        tok_major  = true;
@@ -4259,7 +4477,7 @@ index 66ff32f..3810bd4 100644
      }
  }
  catch (const std::exception & e) {
-@@ -417,7 +589,19 @@ catch (const std::exception & e) {
+@@ -417,7 +590,19 @@ catch (const std::exception & e) {
      if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
          GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to TILE kernel\n", __func__, e.what());
      }
@@ -4430,7 +4648,7 @@ index 7b53e3d..f60736f 100644
              get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
              src1_i32, (float *)dst->data, ctx.stream());
 diff --git a/src/ggml-sycl/ggml-sycl.cpp b/src/ggml-sycl/ggml-sycl.cpp
-index f9013ad..fed185b 100644
+index f9013ad..a5690bc 100644
 --- a/src/ggml-sycl/ggml-sycl.cpp
 +++ b/src/ggml-sycl/ggml-sycl.cpp
 @@ -24,6 +24,7 @@
@@ -4450,7 +4668,7 @@ index f9013ad..fed185b 100644
  #include "ggml-sycl/add-id.hpp"
  #include "ggml-sycl/backend.hpp"
  #include "ggml-sycl/common.hpp"
-@@ -104,6 +107,8 @@ int g_ggml_sycl_enable_graph = 0;
+@@ -104,12 +107,15 @@ int g_ggml_sycl_enable_graph = 0;
  int g_ggml_sycl_enable_dnn = 1;
  int g_ggml_sycl_fa_onednn = 1;
  int g_ggml_sycl_fa_onednn_max_kv = 0;
@@ -4459,7 +4677,14 @@ index f9013ad..fed185b 100644
  int g_ggml_sycl_enable_mkl_fa = 1;
  int g_ggml_sycl_fa_dpas = 1;
  int g_ggml_sycl_memtrace = 0;
-@@ -151,6 +156,10 @@ int g_ggml_sycl_bmg_vram_check = 1;
+ int g_ggml_sycl_memtrace_step = 64;
+ int g_ggml_sycl_enable_vmm = 1;
+ int g_ggml_sycl_enable_fusion = 1;
++int g_ggml_sycl_fp8_vec_cpy = 1;
+ int g_ggml_sycl_enable_esimd = 1;
+ int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+@@ -151,6 +157,10 @@ int g_ggml_sycl_bmg_vram_check = 1;
  int g_ggml_sycl_enable_host_pinned_mem = 1;
  int g_ggml_sycl_host_pinned_mem_2g = 0;
  int g_ggml_sycl_upload_staging_slots = 4;
@@ -4470,7 +4695,7 @@ index f9013ad..fed185b 100644
  int g_ggml_sycl_get_mem_api = MEMORY_API_TYPE_LEVEL_ZERO;
  int g_ggml_sycl_enable_sparse_fa = 0;
  int g_ggml_sycl_debug_sparse_fa = 0;
-@@ -437,6 +446,7 @@ static void ggml_check_sycl() try {
+@@ -437,12 +447,14 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
@@ -4478,7 +4703,14 @@ index f9013ad..fed185b 100644
          g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
          g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
          g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
-@@ -485,6 +495,9 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
+         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
+         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
++        g_ggml_sycl_fp8_vec_cpy = ggml_sycl_get_env("GGML_SYCL_FP8_VEC_CPY", 1);
+         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
+         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+@@ -485,6 +497,9 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_host_pinned_mem_2g =
              ggml_sycl_get_env("GGML_SYCL_HOST_PINNED_MEM_2G", 0) & g_ggml_sycl_enable_host_pinned_mem;
          g_ggml_sycl_upload_staging_slots = std::max(0, ggml_sycl_get_env("GGML_SYCL_UPLOAD_STAGING_SLOTS", 4));
@@ -4488,7 +4720,7 @@ index f9013ad..fed185b 100644
  
          g_ggml_sycl_enable_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA", 0);
          g_ggml_sycl_debug_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA_DEBUG", 0);
-@@ -557,6 +570,7 @@ static void ggml_check_sycl() try {
+@@ -557,6 +572,7 @@ static void ggml_check_sycl() try {
          GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
  #endif
          GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
@@ -4496,7 +4728,15 @@ index f9013ad..fed185b 100644
          GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
          GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
          GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
-@@ -620,6 +634,8 @@ static void ggml_check_sycl() try {
+@@ -591,6 +607,7 @@ static void ggml_check_sycl() try {
+ #endif
+ 
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FUSION: %d\n", g_ggml_sycl_enable_fusion);
++        GGML_LOG_INFO("  GGML_SYCL_FP8_VEC_CPY: %d\n", g_ggml_sycl_fp8_vec_cpy);
+         GGML_LOG_INFO("  GGML_SYCL_UPLOAD_STAGING_SLOTS: %d\n", g_ggml_sycl_upload_staging_slots);
+ 
+ #if defined(__INTEL_LLVM_COMPILER)
+@@ -620,6 +637,8 @@ static void ggml_check_sycl() try {
          GGML_LOG_INFO("  GGML_SYCL_BMG_VRAM_CHECK: %d\n", g_ggml_sycl_bmg_vram_check);
          GGML_LOG_INFO("  GGML_SYCL_ENABLE_HOST_PINNED_MEM: %d\n", g_ggml_sycl_enable_host_pinned_mem);
          GGML_LOG_INFO("  GGML_SYCL_HOST_PINNED_MEM_2G: %d\n", g_ggml_sycl_host_pinned_mem_2g);
@@ -4505,63 +4745,7 @@ index f9013ad..fed185b 100644
  
          GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA: %d\n", g_ggml_sycl_enable_sparse_fa);
          GGML_LOG_INFO("  GGML_SYCL_SPARSE_FA_DEBUG: %d\n", g_ggml_sycl_debug_sparse_fa);
-@@ -876,6 +892,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-                                                 ggml_tensor *tensor,
-                                                 const void *data, size_t offset,
-                                                 size_t size) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
-     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
-@@ -931,6 +948,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
-                                                    const void * data, size_t offset, size_t size,
-                                                    size_t n_copies, size_t stride_tensor,
-                                                    size_t stride_data) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-     const char * src = (const char *) data;
-     ggml_sycl_set_device(ctx->device);
-@@ -1059,6 +1077,7 @@ static bool
- ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
-                                     const ggml_tensor *src,
-                                     ggml_tensor *dst) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     bool is_cpy_supported = ggml_backend_buffer_is_sycl(src->buffer);
-     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
-@@ -1121,6 +1140,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
- 
- static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
-                                            uint8_t value) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_SYCL_DEBUG("[SYCL] call %s: size=%zu\n", __func__, buffer->size);
-     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
- 
-@@ -1147,6 +1167,7 @@ catch (sycl::exception const &exc) {
- 
- static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
-                                                    size_t offset, size_t size) {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
-     GGML_SYCL_DEBUG(" size=%zu offset=%zu value=%u\n", size, offset, value);
-@@ -1578,6 +1599,7 @@ static void
- ggml_backend_sycl_split_buffer_set_tensor(ggml_backend_buffer_t buffer,
-                                           ggml_tensor *tensor, const void *data,
-                                           size_t offset, size_t size) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
-     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
-@@ -1687,6 +1709,7 @@ catch (sycl::exception const &exc) {
- }
- 
- static void ggml_backend_sycl_split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_UNUSED(buffer);
-     GGML_UNUSED(value);
- }
-@@ -1955,9 +1978,36 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+@@ -1955,9 +1974,36 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
      ggml_sycl_buffer buffer_pool[MAX_SYCL_BUFFERS] = {};
      size_t pool_size = 0;
  
@@ -4599,7 +4783,7 @@ index f9013ad..fed185b 100644
  #ifdef DEBUG_SYCL_POOL
          int    n_cached    = 0;
          size_t bytes_cached = 0;
-@@ -2006,6 +2056,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+@@ -2006,6 +2052,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
  #endif
  
      void * alloc(size_t size, size_t * actual_size) override {
@@ -4607,7 +4791,7 @@ index f9013ad..fed185b 100644
  #ifdef DEBUG_sycl_MALLOC
          int nnz = 0;
          size_t max_size = 0;
-@@ -2065,6 +2116,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
+@@ -2065,6 +2112,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
      }
  
      void free(void * ptr, size_t size) override {
@@ -4615,7 +4799,7 @@ index f9013ad..fed185b 100644
          for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
              ggml_sycl_buffer& b = buffer_pool[i];
              if (b.ptr == nullptr) {
-@@ -2100,14 +2152,38 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+@@ -2100,14 +2148,38 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
      };
      std::vector<mapping> mappings;
  
@@ -4655,7 +4839,7 @@ index f9013ad..fed185b 100644
          if (pool_addr == 0) {
              return;
          }
-@@ -2124,6 +2200,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+@@ -2124,6 +2196,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
      }
  
      void * alloc(size_t size, size_t * actual_size) override {
@@ -4663,7 +4847,7 @@ index f9013ad..fed185b 100644
          // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
          size = GGML_PAD(size, SYCL_BUFFER_ALIGNMENT);
  
-@@ -2194,6 +2271,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
+@@ -2194,6 +2267,7 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
          GGML_LOG_INFO("sycl pool[%d]: freed %llu bytes at %p\n", device, (unsigned long long) size, ptr);
  #endif
  
@@ -4671,7 +4855,7 @@ index f9013ad..fed185b 100644
          pool_used -= size;
  
          // all deallocations must be in reverse order of the allocations
-@@ -6475,6 +6553,15 @@ bool sycl_get_mem_info(int device, size_t * free, size_t * total) {
+@@ -6475,6 +6549,15 @@ bool sycl_get_mem_info(int device, size_t * free, size_t * total) {
  #endif
      bool res = get_memory_size(dpct::dev_mgr::instance().get_device(device),
          *free, *total, mem_api_type);
@@ -4687,7 +4871,7 @@ index f9013ad..fed185b 100644
      GGML_SYCL_DEBUG("[SYCL] [%s] total = %zu free = %zu\n", __func__, *total, *free);
      return res;
  }
-@@ -6504,6 +6591,10 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
+@@ -6504,6 +6587,10 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
  static void ggml_backend_sycl_free(ggml_backend_t backend) {
      ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
  
@@ -4698,23 +4882,7 @@ index f9013ad..fed185b 100644
      delete sycl_ctx;
      delete backend;
  }
-@@ -6512,6 +6603,7 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
-                                                ggml_tensor *tensor,
-                                                const void *data, size_t offset,
-                                                size_t size) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
-     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
-@@ -6553,6 +6645,7 @@ catch (sycl::exception const &exc) {
- static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
-                                                const ggml_tensor *src,
-                                                ggml_tensor *dst) try {
-+    ggml_sycl_arq_buffer_written();  // ArQ: kept BF16 inputs are stale
-     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-     bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
-                             ggml_backend_buffer_is_sycl(src->buffer);
-@@ -6672,7 +6765,145 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+@@ -6672,8 +6759,154 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
      return skip;
  }
  
@@ -4857,10 +5025,19 @@ index f9013ad..fed185b 100644
 +}
 +
 +static void ggml_backend_sycl_graph_compute_nodes(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
++    // ArQ: GGML_SYCL_ARQ_SLOW_SUBMIT=N waits N microseconds before every node (testing only): weights read from the disk on
++    // another thread then reach the GPU while a graph is being submitted, which hardly ever happens otherwise
++    static const int slow = ggml_sycl_get_env("GGML_SYCL_ARQ_SLOW_SUBMIT", 0);
++    ggml_sycl_arq_piece_begin(*sycl_ctx);  // ArQ
      for (int i = 0; i < cgraph->n_nodes; i++) {
++        if (slow > 0) {
++            for (const int64_t t = ggml_time_us(); ggml_time_us() - t < slow;) {
++            }
++        }
          ggml_tensor * node = cgraph->nodes[i];
          if (ggml_sycl_is_view_or_noop(node)) {
-@@ -6681,12 +6912,38 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             continue;
+@@ -6681,12 +6914,38 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
          if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
              continue;
          }
@@ -4899,7 +5076,15 @@ index f9013ad..fed185b 100644
  #ifndef NDEBUG
          assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
          for (int j = 0; j < GGML_MAX_SRC; j++) {
-@@ -7354,6 +7611,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -6784,6 +7043,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         }
+         GGML_ASSERT(ok);
+     }
++    ggml_sycl_arq_piece_end(*sycl_ctx);  // ArQ
+ }
+ 
+ #ifdef GGML_SYCL_GRAPH
+@@ -7354,6 +7614,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
  
                  ggml_type src0_type = op->src[0]->type;
  
@@ -4912,7 +5097,7 @@ index f9013ad..fed185b 100644
                  // TODO: The configuration below needs more work to be supported with oneDNN
                  if (ggml_is_permuted(a) && !ggml_is_contiguous(a) &&
                      a->ne[2] > 1 && a->ne[3] > 1 && src0_type == GGML_TYPE_F16) {
-@@ -7386,6 +7649,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7386,6 +7652,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_GET_ROWS:
              {
                  switch (op->src[0]->type) {
@@ -4921,7 +5106,7 @@ index f9013ad..fed185b 100644
                      case GGML_TYPE_I32:
                      case GGML_TYPE_F16:
                      case GGML_TYPE_BF16:
-@@ -7466,6 +7731,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -7466,6 +7734,21 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  ggml_type src0_type = op->src[0]->type;
                  ggml_type src1_type = op->src[1]->type;
  
@@ -4943,7 +5128,7 @@ index f9013ad..fed185b 100644
                  if (src0_type == GGML_TYPE_F16) {
                      if (src1_type == GGML_TYPE_Q2_K ||
                          src1_type == GGML_TYPE_Q3_K ||
-@@ -8161,9 +8441,78 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
+@@ -8161,9 +8444,97 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
  catch (const sycl::exception &) { return false; }
  catch (...)                     { return false; }
  
@@ -4989,6 +5174,19 @@ index f9013ad..fed185b 100644
 +    return false;
 +}
 +
++// ArQ: sd.cpp calls these before and after it gives one graph to the scheduler, which hands it over in pieces. What a kernel
++// leaves for later nodes of the graph is kept from one to the other (arq-inputs.hpp). ok: whether the graph was computed.
++static void ggml_backend_sycl_graph_begin(ggml_backend_t backend) {
++    if (backend != nullptr && ggml_backend_is_sycl(backend)) {
++        ggml_sycl_arq_graph_begin(*(ggml_backend_sycl_context *) backend->context);
++    }
++}
++static void ggml_backend_sycl_graph_end(ggml_backend_t backend, bool ok) {
++    if (backend != nullptr && ggml_backend_is_sycl(backend)) {
++        ggml_sycl_arq_graph_end(*(ggml_backend_sycl_context *) backend->context, ok);
++    }
++}
++
 +// ArQ: the backend's in-order queue, for sd.cpp's registered SYCL kernels (ggml-ext). Work queued on it
 +// is ordered with the backend's own ops. Returns a sycl::queue * as void *, or null for other backends.
 +static void * ggml_backend_sycl_ext_queue(ggml_backend_t backend) {
@@ -5017,6 +5215,12 @@ index f9013ad..fed185b 100644
 +    // ArQ: sd.cpp's weight prefetch asks for this to overlap uploads with compute
 +    if (strcmp(name, "ggml_backend_sycl_use_transfer_queue") == 0) {
 +        return (void *)ggml_backend_sycl_use_transfer_queue;
++    }
++    if (strcmp(name, "ggml_backend_sycl_graph_begin") == 0) {
++        return (void *)ggml_backend_sycl_graph_begin;
++    }
++    if (strcmp(name, "ggml_backend_sycl_graph_end") == 0) {
++        return (void *)ggml_backend_sycl_graph_end;
 +    }
 +
      if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
@@ -5226,3 +5430,136 @@ index 0000000..cba07e7
 +        default: GGML_ABORT("not a packed weight");
 +    }
 +}
+diff --git a/src/ggml-sycl/arq-kept.hpp b/src/ggml-sycl/arq-kept.hpp
+new file mode 100644
+index 0000000..fe63d2b
+--- /dev/null
++++ b/src/ggml-sycl/arq-kept.hpp
+@@ -0,0 +1,22 @@
++// ArQ: whether a tensor's memory still holds its values when a later node reads it (standard library only: tests build it)
++#ifndef GGML_SYCL_ARQ_KEPT_HPP
++#define GGML_SYCL_ARQ_KEPT_HPP
++
++#include <algorithm>
++#include <cstdint>
++
++// Leaving out the copy at node i makes node `last` read the copy's source t instead. The graph's memory plan ends the life of
++// t at the copy, so a node after it may be given the same memory. True when no node from i + 1 to `last` writes there, and
++// none of the `ahead` nodes after them either: a fused kernel can write the output of a node a little further on.
++template <typename Graph, typename Tensor, typename Runs, typename Overlaps>
++bool ggml_sycl_arq_kept(const Graph & g, const Tensor * t, int i, int last, int ahead, const Runs & runs, const Overlaps & overlaps) {
++    const int end = std::min<int>(g.n_nodes, last + 1 + ahead);
++    for (int k = i + 1; k < end; ++k) {
++        if (runs(g.nodes[k]) && overlaps(g.nodes[k], t)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++#endif  // GGML_SYCL_ARQ_KEPT_HPP
+diff --git a/src/ggml-sycl/arq-inputs.hpp b/src/ggml-sycl/arq-inputs.hpp
+new file mode 100644
+index 0000000..3cf29b4
+--- /dev/null
++++ b/src/ggml-sycl/arq-inputs.hpp
+@@ -0,0 +1,99 @@
++// ArQ: the activations that also exist as a 2-byte copy for the linear layers after them (standard library only: tests build it)
++#ifndef GGML_SYCL_ARQ_INPUTS_HPP
++#define GGML_SYCL_ARQ_INPUTS_HPP
++
++#include <cstdint>
++
++// A copy can be all there is of a tensor's values (only), so it must not get lost while readers are still to come. It lives as
++// long as one graph on one backend, and only the thread that computes the graph touches it. A write to other device memory in
++// the meantime, such as the next weights that a thread uploads as soon as it has read them, says nothing about it.
++//
++// The scheduler hands a graph over in pieces (around every op that sd.cpp runs with a kernel of its own), so sd.cpp says where the
++// graph begins and ends: graph_begin() and graph_end(). A piece that nobody has announced counts as a graph of its own. The
++// beginning forgets what a graph that failed has left without looking at it: its tensors can be gone. Where an entry has to make
++// room, or the end comes, before the last reader did, `write` puts the values where the tensor itself belongs.
++//
++// Entry: t (the tensor, null when free), used, left (readers to come), only
++template <typename Tensor, typename Entry, int N>
++struct ggml_sycl_arq_inputs {
++    Entry    entries[N];
++    uint64_t tick   = 0;
++    bool     pieces = false;  // between graph_begin() and graph_end()
++
++    void graph_begin() {
++        forget();
++        pieces = true;
++    }
++    // ok: false when the graph failed
++    template <typename Write> void graph_end(bool ok, const Write & write) {
++        pieces = false;
++        if (ok) {
++            piece_end(write);
++        } else {
++            forget();
++        }
++    }
++
++    void piece_begin() {
++        if (!pieces) {
++            forget();
++        }
++    }
++    template <typename Write> void piece_end(const Write & write) {
++        if (!pieces) {
++            for (Entry & e : entries) {
++                give_up(e, write);
++            }
++        }
++    }
++
++    Entry * find(const Tensor * x) {
++        for (Entry & e : entries) {
++            if (x != nullptr && e.t == x) {
++                return &e;
++            }
++        }
++        return nullptr;
++    }
++
++    // n of the readers have been served
++    void read(Entry & e, int n) {
++        e.left -= n;
++        if (e.left <= 0) {
++            e.t = nullptr;
++        }
++    }
++
++    // The entry used longest ago, for a copy of x with `readers` readers to come. only: x itself is not written.
++    template <typename Write> Entry & take(const Tensor * x, int readers, bool only, const Write & write) {
++        Entry * e = &entries[0];
++        for (Entry & c : entries) {
++            if (c.used < e->used) {
++                e = &c;
++            }
++        }
++        give_up(*e, write);
++        e->t    = x;
++        e->used = ++tick;
++        e->left = readers;
++        e->only = only;
++        return *e;
++    }
++
++private:
++    void forget() {
++        for (Entry & e : entries) {
++            e.t = nullptr;
++        }
++    }
++
++    template <typename Write> static void give_up(Entry & e, const Write & write) {
++        if (e.t != nullptr && e.only) {
++            write(e);
++        }
++        e.only = false;
++        e.t    = nullptr;
++    }
++};
++
++#endif  // GGML_SYCL_ARQ_INPUTS_HPP

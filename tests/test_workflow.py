@@ -356,8 +356,11 @@ def test_fast_drops_the_negative_prompt_at_the_end(exe, models, eta, steps, guid
     values = {"steps": steps, "cfg": 4.0, "seed": 1}
     on, off = (build(exe, models, load(name), values=values, options={"fast": f})["source"] for f in (True, False))
     assert (f", schedule = [{row}])" in on) is (guided is not None) and "schedule" not in off
-    one = build(exe, models, load(name), values={**values, "cfg": 1.0}, options={"fast": True})["source"]
-    assert "schedule" not in one
+    for cfg in (1.0, 0.8):  # a CFG below 1 is not raised to 1
+        low = build(exe, models, load(name), values={**values, "cfg": cfg}, options={"fast": True})["source"]
+        assert "schedule" not in low and f"cfg_scale = {cfg}" in low
+        p = qwen_edit.EditParams(steps=steps, cfg=cfg, eta=0, sampler="euler", fast=True)
+        assert "schedule" not in qwen_edit.render_script(p)
 
 
 def test_fast_with_the_ancestral_sampler(exe, models):

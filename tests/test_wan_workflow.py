@@ -163,6 +163,9 @@ def test_odd_sizes_and_lengths_are_rounded_with_a_warning(exe, models):
      "enabled = true, tile_size_w = 704, tile_size_h = 448, target_overlap = 0.0714, "),
     ("14b_t2v", 1280, 720, "enabled = true, tile_size_w = 512, tile_size_h = 720, target_overlap = 0.2500, ",
      "enabled = true, tile_size_w = 448, tile_size_h = 720, target_overlap = 0.0714, "),
+    # too large for pieces along one side: squares
+    ("5b_t2v", 2048, 2048, "enabled = true, tile_size_w = 640, tile_size_h = 640, target_overlap = 0.1500, ",
+     "enabled = true, tile_size_w = 640, tile_size_h = 640, target_overlap = 0.0500, "),
 ])
 @pytest.mark.parametrize("fast", [False, True])
 def test_the_vae_divides_only_the_longer_side(exe, models, name, width, height, pieces, fast_pieces, fast):
@@ -208,19 +211,22 @@ def guidance(source: str, steps: int) -> list[list[float]]:
     return out
 
 
+FRAMES = re.compile(r", frame_window = 2, frame_stride = 2, frame_window_from = (\d+)")
+
+
 def without_tiling(source: str) -> str:
     """test_the_vae_divides_only_the_longer_side has the numbers of the pieces."""
     return re.sub(r"tile_size_w = \d+, tile_size_h = \d+,\s+target_overlap = [\d.]+", "", source)
 
 
 # ArQ.UI.Tests has the same numbers for Videos.Skipped, which the estimate of the time uses
-@pytest.mark.parametrize("name, steps, skips", [
-    ("5b_t2v", 12, []),
-    ("5b_t2v", 20, [[6, 7, 9, 10, 12, 13, 15, 16, 18]]),
-    ("5b_i2v", 30, [[9, 10, 12, 13, 15, 16, 18, 19, 21, 22, 24, 25, 27, 28]]),
-    ("14b_t2v", 20, [[7, 8], [1, 2, 4, 5, 7, 8]]),  # the second model counts its own steps
+@pytest.mark.parametrize("name, steps, full, skips", [
+    ("5b_t2v", 12, 4, []),
+    ("5b_t2v", 20, 6, [[6, 7, 9, 10, 12, 13, 15, 16, 18]]),
+    ("5b_i2v", 30, 9, [[9, 10, 12, 13, 15, 16, 18, 19, 21, 22, 24, 25, 27, 28]]),
+    ("14b_t2v", 20, 7, [[7, 8], [1, 2, 4, 5, 7, 8]]),  # the second model counts its own steps
 ])
-def test_fast_mode_leaves_out_steps_in_the_middle(exe, models, name, steps, skips):
+def test_fast_mode_leaves_out_steps_in_the_middle(exe, models, name, steps, full, skips):
     wf = official(name)
     plain = build(exe, models, wf, values={"steps": steps})
     fast = build(exe, models, wf, values={"steps": steps}, options={"fast": True})
@@ -239,22 +245,37 @@ def test_fast_mode_leaves_out_steps_in_the_middle(exe, models, name, steps, skip
         assert flat == [cfg[0]] * first + [1.0] * (steps - first)
     else:
         assert guided == [[]] * len(cfg)
+    # the steps before the first one that can be left out see all frames; both sides of the CFG do the same
+    starts = [int(v) for v in FRAMES.findall(fast["source"])]
+    assert starts == [full + 1] * 2 + [1, 1] * (len(cfg) - 1) and not FRAMES.search(plain["source"])
     # nothing else changes, and what is loaded stays the same
-    bare = re.sub(r",\n +cache = cache\(.*?\)\)", ")", fast["source"], flags=re.S)
+    bare = FRAMES.sub("", re.sub(r",\n +cache = cache\(.*?\)\)", ")", fast["source"], flags=re.S))
     assert without_tiling(re.sub(r", schedule = \[[^\]]*\]", "", bare)) == without_tiling(plain["source"])
     assert fast["preload"] == plain["preload"]
     off = build(exe, models, wf, values={"steps": steps}, options={"fast": False})
     assert off["source"] == plain["source"] and "cache(" not in plain["source"]
 
 
+@pytest.mark.parametrize("name", ["5b_t2v", "14b_t2v"])
+def test_fast_mode_does_not_raise_a_cfg_below_1(exe, models, name):
+    wf = official(name)
+    for n in wf.values():
+        if "cfg" in n["inputs"]:
+            n["inputs"]["cfg"] = 0.8
+    fast = build(exe, models, wf, options={"fast": True})
+    assert fast["ok"], fast.get("error")
+    assert "scale = 0.8)" in fast["source"] and "schedule" not in fast["source"]
+
+
 @pytest.mark.parametrize("name", ["14b_t2v_4steps", "14b_i2v_4steps"])
 def test_fast_mode_computes_all_of_4_steps(exe, models, name):
-    """Only the LoRA is computed in another way."""
+    """Only the LoRA and the attention over the frames are computed in another way."""
     plain = build(exe, models, official(name))
     fast = build(exe, models, official(name), options={"fast": True})
     assert fast["values"]["skipped_steps"] == 0
     assert plain["source"].count('mode = "forward"') == 2
-    assert fast["source"] == plain["source"].replace('mode = "forward"', 'mode = "joined"')
+    assert [int(v) for v in FRAMES.findall(fast["source"])] == [2, 1]
+    assert FRAMES.sub("", fast["source"]) == plain["source"].replace('mode = "forward"', 'mode = "joined"')
     assert check_dgl.check(fast["source"]) == []
 
 

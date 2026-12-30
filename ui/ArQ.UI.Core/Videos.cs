@@ -95,7 +95,21 @@ public static class Videos
 
     /// <summary>How many computed steps fast mode takes at CFG 1, the last ones (fast_unguided_from of arq_wan_workflow.hpp).
     /// Each of them is computed once instead of twice.</summary>
-    public static int Unguided(VideoWay w, int steps) => steps < 16 || Cfg(w) == 1.0 ? 0 : Is14B(w) ? 3 : 2;
+    public static int Unguided(VideoWay w, int steps) => steps < 16 || Cfg(w) <= 1.0 ? 0 : Is14B(w) ? 3 : 2;
+
+    /// <summary>How many of the first steps look at all frames in fast mode (fast_full_steps of arq_wan_workflow.hpp).</summary>
+    public static int FullSteps(VideoWay w, int steps) => steps < 8 ? 1 : (steps * (Is14B(w) ? 35 : 30) + 99) / 100;
+
+    /// <summary>The part of the attention that is left in the other steps. There a latent frame looks at itself, two neighbours on
+    /// each side, every 2nd frame and the last one, but at all of them in the first, the last and every tenth layer
+    /// (mark_frame_window in wan.hpp of the engine).</summary>
+    public static double AttentionLeft(VideoWay w, int frames)
+    {
+        var (count, layers) = ((frames - 1) / 4 + 1, Is14B(w) ? 40 : 30);
+        var seen = Enumerable.Range(0, count).Average(t => Enumerable.Range(0, count).Count(u => Math.Abs(u - t) <= 2 || u % 2 == 0 || u == count - 1));
+        var whole = Enumerable.Range(0, layers).Count(l => l == 0 || l == layers - 1 || l % 10 == 9);
+        return (whole + (layers - whole) * seen / count) / layers;
+    }
 
     public static double Cfg(VideoWay w) => w switch { VideoWay.Quick14B => 1.0, VideoWay.Full14B => 3.5, _ => 5.0 };
 
@@ -317,21 +331,24 @@ public static class VideoTime
 
     /// <summary>The time of one video with loading, on the B50. A step has a part that grows with the tokens (the linear
     /// layers) and one with their square (attention); CFG above 1 computes each step twice.
-    /// Fast mode leaves out steps and the second half of the last ones, or with the LoRA of the 4 steps computes it together
-    /// with the layer.</summary>
+    /// Fast mode leaves out steps, the second half of the last ones and a part of the attention, and computes the LoRA of the
+    /// 4 steps together with the layer.</summary>
     public static TimeSpan Estimate(VideoWay w, ImageSize size, int frames, int steps, bool fast = false)
     {
         var k = Tokens(w, size, frames) / 1000;
         var pair = Videos.Is14B(w);
-        var pass = pair ? Linear14B * k + Square14B * k * k : Linear5B * k + Square5B * k * k;
+        var (linear, attention) = pair ? (Linear14B * k, Square14B * k * k) : (Linear5B * k, Square5B * k * k);
         if (w == VideoWay.Quick14B && !fast)
-            pass += Lora14B * k;
-        var passes = (steps - (fast ? Videos.Skipped(w, steps) : 0)) * (Videos.Cfg(w) != 1.0 ? 2 : 1) - (fast ? Videos.Unguided(w, steps) : 0);
+            linear += Lora14B * k;
+        var sides = Videos.Cfg(w) != 1.0 ? 2 : 1;
+        double passes = (steps - (fast ? Videos.Skipped(w, steps) : 0)) * sides - (fast ? Videos.Unguided(w, steps) : 0);
+        var full = fast ? Math.Min(passes, Videos.FullSteps(w, steps) * sides) : passes;
+        var attended = full + (passes - full) * Videos.AttentionLeft(w, frames);
         var megapixels = size.Pixels / 1e6 * frames;
-        return TimeSpan.FromSeconds((pair ? Load14B : Load5B) + passes * pass + (pair ? Vae14B : Vae5B) * megapixels);
+        return TimeSpan.FromSeconds((pair ? Load14B : Load5B) + passes * linear + attended * attention + (pair ? Vae14B : Vae5B) * megapixels);
     }
 
-    const double Load14B = 22, Linear14B = 0.70, Square14B = 0.0266, Lora14B = 0.19, Vae14B = 0.9;
+    const double Load14B = 30, Linear14B = 0.69, Square14B = 0.0250, Lora14B = 0.27, Vae14B = 0.75;
     const double Load5B = 15, Linear5B = 0.314, Square5B = 0.0100, Vae5B = 0.9;
 
     /// <summary>The pace after a video that took this long: the first one tells it, later ones move it halfway.</summary>

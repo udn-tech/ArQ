@@ -184,6 +184,18 @@ def test_release_readme_links_to_files_that_are_sent():
     assert local - set(files) == set()
 
 
+def test_the_video_chart_the_table_and_the_alt_text_have_the_same_numbers():
+    readme = (ROOT / "release_repo" / "README.md").read_text(encoding="utf-8")
+    alt = re.search(r"!\[([^\]]*)\]\(docs/video-time\.svg\)", readme)
+    svg = (ROOT / "docs" / "video-time.svg").read_text(encoding="utf-8")
+    chart = re.findall(r"(?:1st|2nd): (\d+) s \((\d+\.\d) min\)", svg)
+    assert alt and len(chart) == 18  # three models, each with fast mode off and on, and the other card
+    assert re.findall(r"(\d+) s\b", alt.group(1)) == [s for s, _ in chart]
+    table = readme[alt.end():].split("\n\n")[1]
+    arq = [pair for i, pair in enumerate(chart) if i % 6 < 4]
+    assert re.findall(r"(\d+\.\d) min \((\d+) s\)", table) == [(m, s) for s, m in arq]
+
+
 @pytest.mark.parametrize("data", [
     WIN_HOME.encode(), MAC_HOME.encode(), LINUX_HOME.encode(),
     *[f"http://{ip}:3000/x".encode() for ip in LAN_IPS], f"mail {EMAIL}".encode(), f"{SSH} -N".encode(),

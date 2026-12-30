@@ -1,6 +1,6 @@
 diff --git a/examples/server/arq_workflow.hpp b/examples/server/arq_workflow.hpp
 new file mode 100644
-index 0000000..205f01e
+index 0000000..02fea6b
 --- /dev/null
 +++ b/examples/server/arq_workflow.hpp
 @@ -0,0 +1,1989 @@
@@ -1436,7 +1436,7 @@ index 0000000..205f01e
 +
 +        inline std::string fast_schedule(const Plan& p) {
 +            const size_t steps = p.sigmas.size() - 1;
-+            if (!p.options.fast || steps < FAST_MIN_STEPS)
++            if (!p.options.fast || p.sampler.cfg <= 1.0 || steps < FAST_MIN_STEPS)
 +                return "";
 +            std::string out;
 +            for (size_t i = 0; i < steps; ++i)
@@ -2566,10 +2566,10 @@ index 1c44e9c..3d85887 100644
          peak_scheduler_bytes_.clear();
          return true;
 diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
-index 0990923..4290e19 100644
+index 0990923..7bcb6ae 100644
 --- a/src/core/execution_engine.cpp
 +++ b/src/core/execution_engine.cpp
-@@ -1,6 +1,8 @@
+@@ -1,9 +1,13 @@
  #include "core/execution_engine.h"
  
  #include <algorithm>
@@ -2578,10 +2578,47 @@ index 0990923..4290e19 100644
  #include <deque>
  #include <exception>
  #include <unordered_set>
-@@ -24,7 +26,41 @@ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine()
++#include <utility>
++#include <vector>
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_tensor_utils.h"
+@@ -24,7 +28,73 @@ std::shared_ptr<sd::ExecutionEngine> DeviceResidencyManager::execution_engine()
  }
  
  namespace sd {
++    // ArQ: tells the SYCL backends which graph computes belong together. The scheduler hands a graph over in pieces, around every
++    // op that has a kernel of ours, and the backend can keep a value of one piece in 2 bytes only for the layers of the next.
++    class WholeGraph {
++        using begin_t = void (*)(ggml_backend_t);
++        using end_t   = void (*)(ggml_backend_t, bool);
++        std::vector<std::pair<ggml_backend_t, end_t>> open_;
++
++    public:
++        explicit WholeGraph(ggml_backend_sched_t scheduler) {
++            for (int i = 0; i < ggml_backend_sched_get_n_backends(scheduler); ++i) {
++                const auto backend = ggml_backend_sched_get_backend(scheduler, i);
++                const auto device  = ggml_backend_get_device(backend);
++                const auto reg     = device ? ggml_backend_dev_backend_reg(device) : nullptr;
++                const auto begin   = reg ? reinterpret_cast<begin_t>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_graph_begin")) : nullptr;
++                const auto end     = reg ? reinterpret_cast<end_t>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_graph_end")) : nullptr;
++                if (begin && end) {
++                    open_.emplace_back(backend, end);
++                    begin(backend);
++                }
++            }
++        }
++        WholeGraph(const WholeGraph&)            = delete;
++        WholeGraph& operator=(const WholeGraph&) = delete;
++        ~WholeGraph() { end(false); }
++
++        void end(bool ok) {
++            for (const auto& [backend, end] : open_)
++                end(backend, ok);
++            open_.clear();
++        }
++    };
++
 +    // ArQ: ARQ_SEGMENT_STATS=1 logs, per graph, where its time went outside and inside the device's work.
 +    struct SegmentStats {
 +        enum Phase { PLAN, BIND, CAPACITY, WEIGHTS, ALLOC, INPUTS, SUBMIT, WAIT, CAPTURE, FINISH, N };
@@ -2620,7 +2657,17 @@ index 0990923..4290e19 100644
          ExecutionEngine& engine_;
          ExecutionSession& session_;
          const ComputeTask& task_;
-@@ -505,10 +541,12 @@ namespace sd {
+@@ -496,7 +566,9 @@ namespace sd {
+         const bool model_prefetch = session_.prefetch_enabled_ && manager_ && !is_multi_device();
+         if (model_prefetch && sd_backend_is_cpu(session_.backend_))
+             manager_->residency().prefetch_next_model();
++        WholeGraph whole(scheduler);
+         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
++        whole.end(status == GGML_STATUS_SUCCESS);
+ #ifndef SD_USE_UPSTREAM_GGML
+         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+ #endif
+@@ -505,10 +577,12 @@ namespace sd {
              weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
              if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
                  manager_->residency().prefetch_next_model();
@@ -2633,7 +2680,7 @@ index 0990923..4290e19 100644
          if (status != GGML_STATUS_SUCCESS) {
              last_compute_status_ = status;
              LOG_ERROR("%s compute failed: %s", task_.description.c_str(), ggml_status_to_string(status));
-@@ -722,6 +760,7 @@ namespace sd {
+@@ -722,6 +796,7 @@ namespace sd {
              }
          } active{*this, weights, segment_progress};
  
@@ -2641,7 +2688,7 @@ index 0990923..4290e19 100644
          for (size_t index = 0; index < plan.segments.size(); ++index) {
              const auto& segment = plan.segments[index];
              const bool last     = index + 1 == plan.segments.size();
-@@ -805,6 +844,7 @@ namespace sd {
+@@ -805,6 +880,7 @@ namespace sd {
                  sd_backend_is(primary.backend, "CUDA") && manager && manager->residency().weights_ready(weights.params(index))) {
                  checkout_scratch();
              }
@@ -2649,7 +2696,7 @@ index 0990923..4290e19 100644
              const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
              size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
              auto ensure_capacity   = [&]() {
-@@ -842,6 +882,7 @@ namespace sd {
+@@ -842,6 +918,7 @@ namespace sd {
                  }
                  return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
              };
@@ -2657,7 +2704,7 @@ index 0990923..4290e19 100644
              const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
              if (prepared != AllocStatus::Success) {
                  record_failure(prepared);
-@@ -851,6 +892,7 @@ namespace sd {
+@@ -851,6 +928,7 @@ namespace sd {
                  ready = weights.ready_prefix(index + 1);
                  segment_progress.weights_ready(ready);
              }
@@ -2665,7 +2712,7 @@ index 0990923..4290e19 100644
              // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
              if (!session_.workspace_.prepare(measurement)) {
                  last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
-@@ -861,6 +903,7 @@ namespace sd {
+@@ -861,6 +939,7 @@ namespace sd {
                  record_failure(capacity);
                  return fail_segment("workspace capacity check");
              }
@@ -2673,7 +2720,7 @@ index 0990923..4290e19 100644
              // The retained scheduler size includes the previous plan's scratch. Even
              // an exact match can require arena growth, so let allocations trim the pool.
              const bool had_cached_scratch = scratch != nullptr;
-@@ -903,12 +946,15 @@ namespace sd {
+@@ -903,12 +982,15 @@ namespace sd {
              if (session_.workspace_.scheduler() != nullptr) {
                  track_compute_buffer(session_.workspace_.cpu_backend());
              }
@@ -2689,7 +2736,7 @@ index 0990923..4290e19 100644
              auto scheduler        = session_.workspace_.scheduler();
              const bool defer_sync = overlap && !last && !sd_get_backend_eval_callback() && new_cache_bytes == 0 &&
                                      !cache_outputs.empty() && cache_outputs.size() == segment.output_node_indices.size() &&
-@@ -949,6 +995,7 @@ namespace sd {
+@@ -949,6 +1031,7 @@ namespace sd {
                  return fail_segment("output caching");
              }
              sync_runtime_residency();
@@ -2697,7 +2744,7 @@ index 0990923..4290e19 100644
              if (last) {
                  if (read_outputs && !read_outputs()) {
                      return fail_segment("output finalization");
-@@ -966,6 +1013,7 @@ namespace sd {
+@@ -966,6 +1049,7 @@ namespace sd {
                  return fail_segment("workspace synchronization");
              }
              segment_progress.computed(index + 1);
@@ -2705,7 +2752,7 @@ index 0990923..4290e19 100644
              // Final outputs and callbacks can still refer to cuts until this point.
              if (last) {
                  release_cuts(session_.cut_cache_.prune(segment.future_cut_names));
-@@ -982,6 +1030,7 @@ namespace sd {
+@@ -982,6 +1066,7 @@ namespace sd {
              session_.logged_segment_count_ = plan.segments.size();
          }
          segment_progress.finish();
@@ -2713,7 +2760,7 @@ index 0990923..4290e19 100644
          return true;
      }
  
-@@ -1134,6 +1183,19 @@ namespace sd {
+@@ -1134,6 +1219,19 @@ namespace sd {
          sync_residency(session);
      }
  
@@ -3484,7 +3531,7 @@ index 0000000..d6d6b98
 +
 +#endif
 diff --git a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
-index f586207..c5d72f0 100644
+index f586207..4750ea9 100644
 --- a/src/dgl/bindings/registration.cpp
 +++ b/src/dgl/bindings/registration.cpp
 @@ -1,5 +1,6 @@
@@ -3570,6 +3617,17 @@ index f586207..c5d72f0 100644
  
          auto dit_loader = component_loader<models::DiffusionModel>(SDBackendModule::DIFFUSION, family, load_dit);
          dit_loader.arguments.push_back(model_path("weights_override", false));
+@@ -639,7 +671,9 @@ namespace sd::dgl {
+              integer("audio_length", 0, INT_MAX, 0),
+              number("fps", 0.01, 100000, 24), number("video_sigma_shift", 0.001, 1000, 12), number("audio_sigma_shift", 0.001, 1000, 3),
+              optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
+-             std::move(transform), optional("transform_args", Kind::Dict)},
++             std::move(transform), optional("transform_args", Kind::Dict),
++             // ArQ: new ones go last, so arguments given by position stay where they were
++             integer("frame_window", -1, 1000, -1), integer("frame_stride", 1, 1000, 4), integer("frame_window_from", 1, 100000, 1)},
+             {Kind::Predictor}, make_predictor);
+         const std::vector<Argument> guidance_branches{
+             required("positive", Kind::Predictor), required("negative", Kind::Predictor), number("scale", 0, 1000),
 diff --git a/src/dgl/models/vae.cpp b/src/dgl/models/vae.cpp
 index 4512631..f3e2470 100644
 --- a/src/dgl/models/vae.cpp
@@ -5680,10 +5738,10 @@ index 3b86032..582d454 100644
      inline constexpr const char* schedulers[] = {
 diff --git a/examples/server/arq_wan_workflow.hpp b/examples/server/arq_wan_workflow.hpp
 new file mode 100644
-index 0000000..10a48cf
+index 0000000..a76d81a
 --- /dev/null
 +++ b/examples/server/arq_wan_workflow.hpp
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,873 @@
 +// ArQ: turn a ComfyUI workflow (API format) that makes a video with Wan 2.2 into a DGL program.
 +//
 +// The part of arq_workflow.hpp for videos (it is included at its end and shares its graph reader). It knows the shapes of
@@ -6033,15 +6091,18 @@ index 0000000..10a48cf
 +        constexpr long long FAST_VIDEO_MIN_STEPS = 16;
 +        constexpr long long FAST_VIDEO_ROW       = 2;
 +
++        // How many of the first steps those are
++        inline long long deciding_steps(long long steps, bool two_models) { return (steps * (two_models ? 35 : 30) + 99) / 100; }
++
 +        inline std::set<long long> fast_skips(const std::vector<Pass>& passes) {
 +            std::set<long long> out;
-+            const long long steps = passes.back().steps, first = passes.size() > 1 ? 35 : 30;  // %
++            const long long steps = passes.back().steps, first = deciding_steps(steps, passes.size() > 1);
 +            if (steps < FAST_VIDEO_MIN_STEPS)
 +                return out;
 +            for (const auto& pass : passes) {
 +                long long skipped = FAST_VIDEO_ROW;  // the first step of a model is computed
 +                for (long long k = pass.from; k < pass.to; ++k) {
-+                    if (100 * k >= first * steps && k + 1 < steps && skipped < FAST_VIDEO_ROW) {
++                    if (k >= first && k + 1 < steps && skipped < FAST_VIDEO_ROW) {
 +                        out.insert(k);
 +                        ++skipped;
 +                    } else {
@@ -6064,14 +6125,30 @@ index 0000000..10a48cf
 +            return steps;
 +        }
 +
-+        // The schedule argument of cfg(), or "" when the pass keeps its CFG.
++        // The schedule argument of cfg(), or "" when the pass keeps its CFG (a CFG below 1 is not raised to 1).
 +        inline std::string fast_schedule(const Pass& pass, long long unguided_from) {
-+            if (unguided_from >= pass.to)
++            if (unguided_from >= pass.to || pass.cfg <= 1.0)
 +                return "";
 +            std::string out;
 +            for (long long k = pass.from; k < pass.to; ++k)
 +                out += (out.empty() ? "" : ", ") + py_float(k < unguided_from ? pass.cfg : 1.0);
 +            return ", schedule = [" + out + "]";
++        }
++
++        // Fast mode: in most layers a frame looks at itself, its neighbours and every 2nd frame only, not at all of them. That
++        // is where most of the time goes, and frames that lie further apart have little to tell each other. All frames are
++        // seen in the steps that decide the scene and the motion (with the 4-step LoRAs that is the first one), and always in
++        // the first, the last and every tenth layer. Videos.FullSteps of ArQ UI has the same numbers.
++        constexpr long long FAST_FRAME_WINDOW = 2;  // latent frames to each side
++        constexpr long long FAST_FRAME_STRIDE = 2;  // with 4, the letters of a sign change while it passes by
++
++        inline long long fast_full_steps(long long steps, bool two_models) { return steps < 8 ? 1 : deciding_steps(steps, two_models); }
++
++        // The arguments of predictor() for it
++        inline std::string fast_frames(const Pass& pass, bool two_models, bool fast) {
++            const auto from = std::max(1LL, fast_full_steps(pass.steps, two_models) - pass.from + 1);
++            return !fast ? "" : ", frame_window = " + std::to_string(FAST_FRAME_WINDOW) + ", frame_stride = " + std::to_string(FAST_FRAME_STRIDE) +
++                                ", frame_window_from = " + std::to_string(from);
 +        }
 +
 +        // The step cache of a pass as the last argument of sample(), or "" when it computes every step.
@@ -6169,7 +6246,11 @@ index 0000000..10a48cf
 +                       std::to_string(width >= height ? size : across) + ", tile_size_h = " + std::to_string(width >= height ? across : size) +
 +                       ",\n                                        target_overlap = " + shared + ", " + in_time + ")";
 +            }
-+            return "";
++            // too large to be cut along one side only: squares
++            char shared[16];
++            std::snprintf(shared, sizeof(shared), "%.4f", double(overlap) / 640.0);
++            return ",\n                        tiling = tiling(enabled = true, tile_size_w = 640, tile_size_h = 640"
++                   ",\n                                        target_overlap = " + std::string(shared) + ", " + in_time + ")";
 +        }
 +
 +        inline std::string render(const Plan& p) {
@@ -6227,10 +6308,11 @@ index 0000000..10a48cf
 +            for (size_t i = 0; i < p.passes.size(); ++i) {
 +                const auto& pass       = p.passes[i];
 +                const std::string name = p.name(i), predict = name + "_predict", sigmas = name + "_sigmas";
++                const std::string rest = concat + fast_frames(pass, p.two_models, p.options.fast);
 +                if (pass.cfg != 1.0)
-+                    out += "    " + predict + " = cfg(predictor(" + name + ", positive_cond" + concat + "), predictor(" + name + ", negative_cond" + concat + "), scale = " + py_float(pass.cfg) + fast_schedule(pass, unguided) + ")\n";
++                    out += "    " + predict + " = cfg(predictor(" + name + ", positive_cond" + rest + "), predictor(" + name + ", negative_cond" + rest + "), scale = " + py_float(pass.cfg) + fast_schedule(pass, unguided) + ")\n";
 +                else
-+                    out += "    " + predict + " = predictor(" + name + ", positive_cond" + concat + ")\n";
++                    out += "    " + predict + " = predictor(" + name + ", positive_cond" + rest + ")\n";
 +                out += "    " + sigmas + " = tensor::vector([" + sigma_list(pass_sigmas(pass)) + "])\n";
 +                if (i == 0) {
 +                    out += "    start = add_noise(" + predict + ", base, tensor::randn_like(base, rng = rng), sigma = " + sigmas + "[0])\n";
@@ -6927,7 +7009,7 @@ index edf86eb..a876eaf 100644
          const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
          ggml_tensor* w    = params["weight"];
 diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
-index 185e1af..462009e 100644
+index 185e1af..ff2f25b 100644
 --- a/src/model/diffusion/wan.hpp
 +++ b/src/model/diffusion/wan.hpp
 @@ -2,6 +2,7 @@
@@ -6938,7 +7020,23 @@ index 185e1af..462009e 100644
  #include <cinttypes>
  #include <map>
  #include <memory>
-@@ -360,7 +361,9 @@ namespace WAN {
+@@ -12,6 +13,7 @@
+ 
+ #include "model/common/block.hpp"
+ #include "model/common/rope.hpp"
++#include "model/diffusion/arq_frame_window.hpp"
+ #include "model/diffusion/flux.hpp"
+ #include "model/diffusion/model.hpp"
+ #include "model_loader.h"
+@@ -154,6 +156,7 @@ namespace WAN {
+             v = ggml_reshape_4d(ctx->ggml_ctx, v, head_dim, num_heads, n_token, N);  // [N, n_token, n_head, d_head]
+ 
+             x = Rope::attention(ctx, q, k, v, pe, mask, 1.f, true, 0);  // [N, n_token, dim]
++            arq::frames::mark_self_attention(x);
+ 
+             x = o_proj->forward(ctx, x);  // [N, n_token, dim]
+             return x;
+@@ -360,7 +363,9 @@ namespace WAN {
  
              auto modulation = params["modulation"];
              e               = ggml_add(ctx->ggml_ctx, e, modulation);  // [N, 6, dim] or [N, T, 6, dim]
@@ -6949,7 +7047,7 @@ index 185e1af..462009e 100644
  
              auto norm1      = std::dynamic_pointer_cast<LayerNorm>(blocks["norm1"]);
              auto self_attn  = std::dynamic_pointer_cast<WanSelfAttention>(blocks["self_attn"]);
-@@ -879,6 +882,51 @@ namespace WAN {
+@@ -879,8 +884,54 @@ namespace WAN {
          }
      };
  
@@ -7000,16 +7098,33 @@ index 185e1af..462009e 100644
 +
      struct WanRunner : public DiffusionModelRunner {
          sd::PECache pe_cache_;
++        int arq_frame_window = -1, arq_frame_stride = 4;  // of the call that is running: set by compute() every time
  
-@@ -1048,6 +1096,8 @@ namespace WAN {
+     public:
+         std::string desc = "wan";
+@@ -1048,6 +1099,13 @@ namespace WAN {
  
              ggml_build_forward_expand(gf, out);
  
 +            mark_video_nodes(gf, weight_adapter != nullptr && weight_adapter->arq_joined);
++            if (arq_frame_window >= 0 && config.vace_layers == 0 && ref_latent == nullptr && time_dim_concat == nullptr) {
++                const int64_t patch_t = std::get<0>(config.patch_size), patch_h = std::get<1>(config.patch_size), patch_w = std::get<2>(config.patch_size);
++                arq::frames::mark_frame_window(gf, ((x->ne[0] + patch_w - 1) / patch_w) * ((x->ne[1] + patch_h - 1) / patch_h),
++                                               (x->ne[2] + patch_t - 1) / patch_t, config.num_layers, arq_frame_window, arq_frame_stride);
++            }
 +
              return gf;
          }
  
+@@ -1080,6 +1138,8 @@ namespace WAN {
+                                           : no_ref_latents;
+             const sd::Tensor<float> empty_tensor;
+             const sd::Tensor<float>& ref_latent = ref_latents.empty() ? empty_tensor : ref_latents[0];
++            arq_frame_window = extra->frame_window;
++            arq_frame_stride = extra->frame_stride;
+             return compute(n_threads,
+                            *diffusion_params.x,
+                            *diffusion_params.timesteps,
 diff --git a/src/runtime/arq_uni_pc.hpp b/src/runtime/arq_uni_pc.hpp
 new file mode 100644
 index 0000000..8aaea0a
@@ -7292,3 +7407,120 @@ index 34e0e24..98521b0 100644
          const auto compute_backend = candidates.front().entry.state->compute_backend;
          // Sampling host memory costs more than the rest of a plan whose weights are all resident.
          size_t file_budget = 0;
+diff --git a/src/dgl/bindings/predictor.cpp b/src/dgl/bindings/predictor.cpp
+index 49cf20e..f65d0e1 100644
+--- a/src/dgl/bindings/predictor.cpp
++++ b/src/dgl/bindings/predictor.cpp
+@@ -42,6 +42,9 @@ namespace sd::dgl {
+         }
+         options.fps               = float(get_number(args, "fps"));
+         options.audio_length      = int(get_int(args, "audio_length"));
++        options.frame_window      = int(get_int(args, "frame_window"));
++        options.frame_stride      = int(get_int(args, "frame_stride"));
++        options.frame_window_from = int(get_int(args, "frame_window_from"));
+         options.video_sigma_shift = float(get_number(args, "video_sigma_shift"));
+         options.audio_sigma_shift = float(get_number(args, "audio_sigma_shift"));
+         options.vace_strength     = float(get_number(args, "vace_strength"));
+diff --git a/src/dgl/models/diffusion_prediction.h b/src/dgl/models/diffusion_prediction.h
+index 97ea997..0dee3a4 100644
+--- a/src/dgl/models/diffusion_prediction.h
++++ b/src/dgl/models/diffusion_prediction.h
+@@ -41,6 +41,11 @@ namespace sd::dgl::models {
+         float video_sigma_shift             = 12.f;
+         float audio_sigma_shift             = 3.f;
+         int audio_length                    = 0;
++        // ArQ: a video's self-attention sees frame_window neighbours on each side and every frame_stride-th frame, from step
++        // frame_window_from of the sampling on. -1: all frames.
++        int frame_window                    = -1;
++        int frame_stride                    = 4;
++        int frame_window_from               = 1;
+         Rope::RefIndexMode ref_index_mode   = Rope::RefIndexMode::FIXED;
+         Rope::RefRoPEAnchor ref_rope_anchor = Rope::RefRoPEAnchor::MODEL_DEFAULT;
+         bool force_ref_timestep_zero        = false;
+diff --git a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
+index 4787133..1b227f9 100644
+--- a/src/dgl/models/dit.cpp
++++ b/src/dgl/models/dit.cpp
+@@ -416,7 +416,8 @@ namespace sd::dgl::models {
+         } else if (sd_version_is_anima(version())) {
+             params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
+         } else if (sd_version_is_wan(version())) {
+-            params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding)};
++            params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding),
++                                             step.index >= options.frame_window_from ? options.frame_window : -1, options.frame_stride};
+         } else if (sd_version_is_hunyuan_video(version())) {
+             params.extra = HunyuanVideoDiffusionExtra{&guidance, first(condition.extra_c_crossattns), params.y, present(lookahead_time)};
+         } else if (version() == VERSION_HIDREAM_O1) {
+diff --git a/src/model/diffusion/arq_frame_window.hpp b/src/model/diffusion/arq_frame_window.hpp
+new file mode 100644
+index 0000000..16eddda
+--- /dev/null
++++ b/src/model/diffusion/arq_frame_window.hpp
+@@ -0,0 +1,53 @@
++#ifndef __SD_MODEL_DIFFUSION_ARQ_FRAME_WINDOW_HPP__
++#define __SD_MODEL_DIFFUSION_ARQ_FRAME_WINDOW_HPP__
++
++#include <cstdint>
++
++// ArQ: which attention ops of a Wan video model see only some of the frames (fast mode). The marks are in the last op
++// parameters, which GGML_OP_FLASH_ATTN_EXT does not use; fattn-esimd.cpp (SYCL) reads FRAME_WINDOW and what stands before it.
++// Include ggml.h first (the tests build this with a few lines in its place).
++
++namespace arq::frames {
++    constexpr int LAST               = GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1;
++    constexpr int32_t FRAME_WINDOW   = 0x56517244;
++    constexpr int32_t SELF_ATTENTION = 0x56517245;
++
++    // Called where a block builds its self-attention, with what it returned. The lengths do not tell the two kinds apart: a
++    // small video can have as many tokens as the text (512), and its cross-attention looks the same then.
++    inline void mark_self_attention(ggml_tensor* out) {
++        for (int up = 0; out != nullptr && up < 8; ++up, out = out->src[0]) {
++            if (out->op == GGML_OP_FLASH_ATTN_EXT) {
++                out->op_params[LAST] = SELF_ATTENTION;
++                return;
++            }
++        }
++    }
++
++    // A few layers from the first to the last keep all frames, which holds the motion together.
++    inline bool sees_all_frames(int layer, int num_layers) {
++        return layer % 10 == 9 || layer == 0 || layer == num_layers - 1;
++    }
++
++    // In the other layers, a frame's tokens attend to `window` frames on each side, to every `stride`-th frame, and to the
++    // first and the last one. Returns the number of self-attentions found.
++    inline int mark_frame_window(ggml_cgraph* gf, int64_t frame_tokens, int64_t frames, int num_layers, int window, int stride) {
++        int layer = 0;
++        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++            ggml_tensor* node = ggml_graph_node(gf, i);
++            if (node->op != GGML_OP_FLASH_ATTN_EXT || node->op_params[LAST] != SELF_ATTENTION ||
++                node->src[0]->ne[1] != frame_tokens * frames || node->src[1]->ne[1] != frame_tokens * frames) {
++                continue;
++            }
++            if (!sees_all_frames(layer, num_layers)) {
++                node->op_params[LAST]     = FRAME_WINDOW;
++                node->op_params[LAST - 1] = static_cast<int32_t>(frame_tokens);
++                node->op_params[LAST - 2] = window;
++                node->op_params[LAST - 3] = stride;
++            }
++            ++layer;
++        }
++        return layer;
++    }
++}  // namespace arq::frames
++
++#endif  // __SD_MODEL_DIFFUSION_ARQ_FRAME_WINDOW_HPP__
+diff --git a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+index 79d22ed..58871fb 100644
+--- a/src/model/diffusion/model.hpp
++++ b/src/model/diffusion/model.hpp
+@@ -70,6 +70,9 @@ struct WanDiffusionExtra {
+     float vace_strength                   = 1.f;
+     // S2V audio, sd::Tensor layout: [dim, T_latent*4, layers].
+     const sd::Tensor<float>* audio_embed = nullptr;
++    // ArQ: frames each frame's self-attention looks at (see arq_frame_window.hpp); a window below 0 is all of them
++    int frame_window = -1;
++    int frame_stride = 4;
+ };
+ 
+ struct HiDreamO1DiffusionExtra {

@@ -83,11 +83,11 @@ public class VideoTests
         Assert.True(Of(VideoWay.Quick14B, 33) < Of(VideoWay.Quick14B, 81));
         Assert.True(Of(VideoWay.Quick14B, 81, new ImageSize(480, 480)) < Of(VideoWay.Quick14B, 81));
         Assert.True(Of(VideoWay.Full14B, 81) > 6 * Of(VideoWay.Quick14B, 81));
-        // fast mode leaves out steps only where there are enough of them
+        // fast mode shortens the attention, and leaves out steps where there are enough of them
         TimeSpan Fast(VideoWay w) => VideoTime.Estimate(w, size, 81, Videos.Steps(w), true);
-        Assert.InRange(Fast(VideoWay.Quick14B) / Of(VideoWay.Quick14B, 81), 0.85, 0.99);
+        Assert.InRange(Fast(VideoWay.Quick14B) / Of(VideoWay.Quick14B, 81), 0.7, 0.85);
         foreach (var w in new[] { VideoWay.Full14B, VideoWay.Small5B })
-            Assert.InRange(Fast(w) / Of(w, 81), 0.5, 0.75);
+            Assert.InRange(Fast(w) / Of(w, 81), 0.45, 0.7);
         var about = TimeSpan.FromMinutes(10);
         Assert.Equal(0.5, VideoTime.Learn(1, about, TimeSpan.FromMinutes(5)));
         Assert.Equal(0.75, VideoTime.Learn(0.5, about, TimeSpan.FromMinutes(10)));
@@ -117,24 +117,33 @@ public class VideoTests
     [InlineData(VideoWay.Small5B, 20, 2)]
     public void FastModeEndsAtCfg1(VideoWay way, int steps, int unguided) => Assert.Equal(unguided, Videos.Unguided(way, steps));
 
+    /// <summary>tests/test_wan_workflow.py has the same numbers for fast_full_steps.</summary>
+    [Theory]
+    [InlineData(VideoWay.Quick14B, 4, 1)]
+    [InlineData(VideoWay.Full14B, 20, 7)]
+    [InlineData(VideoWay.Small5B, 12, 4)]
+    [InlineData(VideoWay.Small5B, 20, 6)]
+    [InlineData(VideoWay.Small5B, 30, 9)]
+    public void FastModeStartsWithStepsThatSeeAllFrames(VideoWay way, int steps, int full) => Assert.Equal(full, Videos.FullSteps(way, steps));
+
     /// <summary>The estimate against videos measured on the Arc Pro B50, in seconds.</summary>
     [Theory]
-    [InlineData(VideoWay.Quick14B, 832, 480, 81, false, 273)]
-    [InlineData(VideoWay.Quick14B, 832, 480, 81, true, 245)]
-    [InlineData(VideoWay.Quick14B, 736, 560, 81, false, 306)]
-    [InlineData(VideoWay.Quick14B, 736, 560, 81, true, 268)]
-    [InlineData(VideoWay.Full14B, 640, 368, 49, false, 528)]
-    [InlineData(VideoWay.Full14B, 640, 368, 49, true, 286)]
-    [InlineData(VideoWay.Full14B, 832, 480, 81, false, 2034)]
-    [InlineData(VideoWay.Full14B, 832, 480, 81, true, 1241)]
-    [InlineData(VideoWay.Small5B, 640, 352, 33, false, 48)]
-    [InlineData(VideoWay.Small5B, 640, 352, 33, true, 37)]
-    [InlineData(VideoWay.Small5B, 1280, 704, 121, false, 757)]
-    [InlineData(VideoWay.Small5B, 1280, 704, 121, true, 431)]
+    [InlineData(VideoWay.Quick14B, 832, 480, 81, false, 281)]
+    [InlineData(VideoWay.Quick14B, 832, 480, 81, true, 222)]
+    [InlineData(VideoWay.Quick14B, 736, 560, 81, false, 304)]
+    [InlineData(VideoWay.Quick14B, 736, 560, 81, true, 233)]
+    [InlineData(VideoWay.Full14B, 640, 368, 49, false, 521)]
+    [InlineData(VideoWay.Full14B, 640, 368, 49, true, 279)]
+    [InlineData(VideoWay.Full14B, 832, 480, 81, false, 2013)]
+    [InlineData(VideoWay.Full14B, 832, 480, 81, true, 1011)]
+    [InlineData(VideoWay.Small5B, 640, 352, 33, false, 47)]
+    [InlineData(VideoWay.Small5B, 640, 352, 33, true, 34)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, false, 763)]
+    [InlineData(VideoWay.Small5B, 1280, 704, 121, true, 410)]
     public void TheEstimateIsNearTheMeasuredTime(VideoWay way, int width, int height, int frames, bool fast, double measured)
     {
         var estimate = VideoTime.Estimate(way, new ImageSize(width, height), frames, Videos.Steps(way), fast).TotalSeconds;
-        Assert.InRange(estimate / measured, 0.9, 1.1);
+        Assert.InRange(estimate / measured, 0.95, 1.05);
     }
 
     /// <summary>tests/test_arqui_workflows.py has sd-server's reader build the same files.</summary>

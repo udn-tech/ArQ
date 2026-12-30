@@ -173,25 +173,45 @@ The steps, CFG, shift and frames a second are those of ComfyUI's official Wan 2.
 | 14B | 20 | 3.5 | 16 | 832 x 480 | 640 x 368 |
 | 5B | 20 | 5 | 24 | 1280 x 704 | 832 x 480 |
 
-Time for one video on an Arc Pro B50 with 64 GB of RAM, with loading, measured with v1.16.0. With fast mode off the videos are the same, bit for bit, as those of v1.14.0 and v1.15.0:
+Time for one video from text, 5 seconds long, on a PC with 64 GB of RAM (measured with v1.17.0; v1.17.1 fixes a bug and is as fast):
 
-| Model | Video | v1.14.0 | Fast mode off | Fast mode on |
+![Time to make one video of 5 seconds from text, first and second run. 14B, 4 steps at 832×480, 81 frames: Arc Pro B50 with ArQ, fast mode off 281 s and 249 s; Arc Pro B50 with ArQ, fast mode on 222 s and 192 s; RTX 5080 with ComfyUI 73 s and 56 s. 14B, 20 steps at 832×480, 81 frames: Arc Pro B50 with ArQ, fast mode off 2013 s and 1991 s; Arc Pro B50 with ArQ, fast mode on 1011 s and 993 s; RTX 5080 with ComfyUI 491 s and 476 s. 5B, 20 steps at 1280×704, 121 frames: Arc Pro B50 with ArQ, fast mode off 763 s and 748 s; Arc Pro B50 with ArQ, fast mode on 410 s and 395 s; RTX 5080 with ComfyUI 236 s and 226 s.](docs/video-time.svg)
+
+| Time on an Arc Pro B50 | Fast mode off: 1st run | 2nd run | Fast mode on: 1st run | 2nd run |
 |---|---|---|---|---|
-| 14B, 4 steps, from text | 832 x 480, 81 frames (5 s) | 5.3 min | 4.5 min | 4.1 min |
-| 14B, 4 steps, from an image | 736 x 560, 81 frames (5 s) | 6.0 min | 5.1 min | 4.5 min |
-| 14B, 20 steps, from text | 640 x 368, 49 frames (3 s) | 10.6 min | 8.8 min | 4.8 min |
-| 14B, 20 steps, from text | 832 x 480, 81 frames (5 s) | - | 34 min | 18 min |
-| 5B, 20 steps, from text | 1280 x 704, 121 frames (5 s) | 15.6 min | 12.6 min | 7.2 min |
-| 5B, 20 steps, from text | 640 x 352, 33 frames (1.4 s) | 60 s | 48 s | 34 s |
+| 14B, 4 steps (832×480, 81 frames) | 4.7 min (281 s) | 4.2 min (249 s) | 3.7 min (222 s) | 3.2 min (192 s) |
+| 14B, 20 steps (832×480, 81 frames) | 33.5 min (2013 s) | 33.2 min (1991 s) | 16.9 min (1011 s) | 16.5 min (993 s) |
+| 5B, 20 steps (1280×704, 121 frames) | 12.7 min (763 s) | 12.5 min (748 s) | 6.8 min (410 s) | 6.6 min (395 s) |
 
-A video from text takes about as long as one from an image. Shorter and smaller videos are much faster: 2 seconds at the size "small" take about a minute and a half with 14B in 4 steps.
+- **1st run**: the first video right after the start, with the weights read from the disk. **2nd run**: the next video with another prompt, while ArQ keeps running.
+- The time is for the whole video, until the file is saved. With 4 steps, each time is one of 2 to 4 runs, which were within 1 % of each other; with 20 steps, each time is from one run.
+- The RTX 5080 is here for comparison only; ArQ does not run on it. It ran ComfyUI 0.50.0 with the same model files, steps, CFG, size and length.
+
+Other sizes, 1st run on the Arc Pro B50 (the average of two runs):
+
+| Model | Video | Fast mode off | Fast mode on |
+|---|---|---|---|
+| 14B, 4 steps, from an image | 736 x 560, 81 frames (5 s) | 5.1 min (305 s) | 3.9 min (233 s) |
+| 14B, 20 steps, from text | 640 x 368, 49 frames (3 s) | 8.6 min (518 s) | 4.6 min (279 s) |
+| 5B, 20 steps, from text | 640 x 352, 33 frames (1.4 s) | 47 s | 34 s |
+
+With fast mode off, v1.17.0 gave the same videos as v1.16.0, with every pixel of every frame equal, in the four cases compared: 14B in 4 steps from text (832 x 480)
+and from an image (736 x 560), 14B in 20 steps (832 x 480) and 5B in 20 steps (1280 x 704). Older versions were not compared again.
+v1.17.1 was compared with v1.17.0 in the same way, with fast mode off and on: 14B in 4 steps from text (832 x 480) and 5B in 20 steps (1280 x 704) are the same.
+
+**Fixed in v1.17.1**: from v1.15.0 to v1.17.0, now and then a video came out as another, slightly coarse scene, although nothing in the request had changed.
+It could happen while the weights were still being read from the disk, so mostly to the first video after the start. If you have such a video, make it again with the same seed.
+
+Shorter and smaller videos are much faster: 2 seconds at the size "small" take 70 seconds with 14B in 4 steps, also right after the start and with fast mode off.
 
 **Fast mode (the video changes a little)** is a check box in the Video tab, off at first (since v1.15.0):
 
 - With 20 steps, 9 of them (5B) or 8 (14B) are left out: they take the result of the step before. The first 6 (5B) or 7 (14B) steps, the last one and
   the first one of the second 14B model are always computed. Since v1.16.0 the last computed steps (2 with 5B, 3 with 14B) also leave out the negative prompt.
-  The scene and the motion stay close; signs change, and people at the side of the scene can appear or be gone, and fine hair can look a little softer.
-- With 4 steps nothing is left out, because each step counts too much. Only the LoRA and the decoding are computed in a shorter way. The video looks the same apart from tiny details.
+- With 4 steps no step is left out, because each one counts too much. The LoRA and the decoding are computed in a shorter way.
+- Since v1.17.0, once the scene is settled (after the first step of 4, or after the first 6 or 7 of 20), most layers look only at the nearby frames and at every
+  second one of the others, instead of at all of them. This is what shortens the 4-step videos.
+- The people, the scene and the motion stay close. Clothes, signs, trees and people in the background can come out differently, and fine hair can look a little softer.
 
 Download the files yourself, from [Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged)
 (in the folder `split_files`). The Video tab lists the ones that are missing. You need only those of the model you use:
@@ -270,7 +290,7 @@ composition with small differences in fine detail.
 - Steps skipped with Qwen-Image 2.1: 2 of 8, 12 of 25. With 25xx models: 3 of 8 with an AIO checkpoint (2 before v1.15.0), 8 of 20. With fewer than 6 steps nothing is skipped.
   The first and the last steps are always computed. The engine log shows the count.
 - With a CFG above 1 (a negative prompt), the steps from 55% on also leave out the negative prompt since v1.16.0. It has done its work by then, and
-  these steps take half the time. Not with an AIO checkpoint, where it saves nothing. In sampling, 1024 x 1024 and CFG 4: a 2.1 edit in 25 steps went from
+  these steps take half the time. Not with a sampler that adds new noise at every step, such as the one of the AIO checkpoints, where it saves nothing. In sampling, 1024 x 1024 and CFG 4: a 2.1 edit in 25 steps went from
   57 to 50 s, a 2511 BF16 edit in 20 steps from 98 to 80 s.
 - Qwen-Image 2.1 with a quantized `.gguf` model: fast mode also converts the weights to BF16 when it loads them, because the
   matrix units of the GPU take BF16 directly. The file does not change. It needs about 14 GB of RAM for the model instead of 8 GB.
@@ -282,7 +302,7 @@ composition with small differences in fine detail.
 | 2.1 edit, 1024 x 1024, 25 steps | 57 s | 31 s |
 | 2.1 text to image, 1024 x 1024, 25 steps | 52 s | 29 s |
 | 2.1 edit with a Q8_0 GGUF, 8 steps | 77-84 s | 28-30 s |
-| 25xx edit (AIO), 1024 x 1024, 8 steps | 40 s | 26 s |
+| 25xx edit (AIO), 1024 x 1024, 8 steps | 39 s | 24 s |
 | 25xx text to image (2512), 1024 x 1024, 20 steps, CFG 4 | 79 s | 37 s |
 
 | Where | How to turn it on |
